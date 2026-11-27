@@ -17,7 +17,11 @@ same instructions again with:
   * guest memory read and written through memcpy (no volatile: the function's
     own stack slots can stay in registers between a store and a reload).
 
-  py -3 tools/x86_lift.py <xbe> <start hex> <end hex> <name> <out.c> [callee=fpdelta ...]
+  py -3 tools/x86_lift.py <xbe> <start hex> <end hex> <name> <out.c> [callee=fpdelta ...] [--ordered]
+
+--ordered keeps every guest memory access volatile and in program order, as
+the generated code does: for the Xbox D3D library's functions, which write
+push-buffer commands the GPU thread reads as they are written.
 
 A callee that returns a float leaves one more value on the x87 stack; name it
 with its delta (cf0c0=1). The lifter stops at any instruction it does not
@@ -50,7 +54,8 @@ JCC = {'je': 'zf', 'jne': '!zf', 'jb': 'cf', 'jae': '!cf', 'jbe': '(cf || zf)', 
 FP_POP1 = {'fstp', 'fcomp', 'fucomp', 'faddp', 'fsubp', 'fmulp', 'fdivp', 'fsubrp', 'fdivrp', 'fistp'}
 
 class Lift:
-    def __init__(self, read, start, end, name, deltas, trace=()):
+    def __init__(self, read, start, end, name, deltas, trace=(), ordered=False):
+        self.ordered = ordered
         self.start, self.end, self.name, self.deltas = start, end, name, deltas
         self.trace = set(trace)
         md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
@@ -432,6 +437,7 @@ class Lift:
             body.append('    %s /* %08x %s %s [x87 %d] */' % (self.emit(i, depth[k]), i.address, i.mnemonic, i.op_str, depth[k]))
         head = ['/* %s: lifted from guest 0x%08X-0x%08X by tools/x86_lift.py -- regenerate, do not edit. */'
                 % (self.name, self.start, self.end)]
+        if self.ordered: head.append('#define NL_ORDERED 1   /* --ordered: guest accesses in program order */')
         head.append('#include "native/native_lift.h"')
         if self.trace:
             head.append('void lift_trace(uint32_t at, uint32_t a, uint32_t c, uint32_t d, uint32_t b, uint32_t s, '
@@ -457,14 +463,17 @@ class Lift:
 
 def main():
     xbe, start, end, name, out = sys.argv[1:6]
-    deltas, trace = {}, []
+    deltas, trace, ordered = {}, [], False
     for a in sys.argv[6:]:
+        if a == '--ordered':
+            ordered = True
+            continue
         if a.startswith('--trace='):
             trace = [int(x, 16) for x in open(a[8:]).read().split()]
             continue
         k, v = a.split('=')
         deltas[int(k, 16)] = int(v)
-    lift = Lift(load_xbe(xbe), int(start, 16), int(end, 16), name, deltas, trace)
+    lift = Lift(load_xbe(xbe), int(start, 16), int(end, 16), name, deltas, trace, ordered)
     text = lift.run()
     open(out, 'w', newline='\n').write(text)
     print('%s: %d instructions, calls %s' % (name, len(lift.ins), ' '.join('%X' % c for c in sorted(lift.calls))))

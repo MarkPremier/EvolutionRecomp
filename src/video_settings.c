@@ -65,6 +65,7 @@ extern void nv2a_gpu_set_shadow_indoor(int indoor);
 extern void nv2a_gpu_set_pixel_lighting(int mode);
 extern void nv2a_gpu_allow_dlaa(int allowed);
 extern void nv2a_gpu_set_scene_width(int screen);
+extern void mcpx_apu_set_resample_quality(int high);
 
 /* ── Settings ─────────────────────────────────────────────────── */
 
@@ -76,8 +77,9 @@ enum { SET_RESOLUTION, SET_ASPECT, SET_CUTSCENES, SET_DISPLAY, SET_VSYNC, SET_FR
        SET_HEAT_HAZE, SET_SHADOWS, SET_LIGHTING, SET_ICONS,
        SET_MOUSE_LOOK, SET_MOUSE_SPEED, SET_FLIGHT_MOUSE, SET_FLIGHT_SPEED, SET_FLIGHT_INVERT,
        SET_CONTROLLER_AIM, SET_LADDER_FREELOOK, SET_LOOK_LIMIT, SET_CLUB_HOLD, SET_KEEP_WEAPONS,
-       SET_AUDIO_OUTPUT, SETTING_COUNT };
-/* PC Settings' rows end here; Audio out is on Sound Options (add_audio_row). */
+       SET_AUDIO_OUTPUT, SET_RESAMPLING, SETTING_COUNT };
+/* PC Settings' rows end here; Audio out and Resampling are on Sound Options
+ * (add_audio_rows). */
 #define SETTINGS_ROWS_END SET_AUDIO_OUTPUT
 
 typedef struct VideoSetting {
@@ -86,9 +88,11 @@ typedef struct VideoSetting {
     int count, fallback;
 } VideoSetting;
 
-static const char *const k_resolutions[] = {"auto", "480p", "960p", "1440p", "1920p", "2160p"};
+/* "auto" is the monitor's own lines (the toolkit's automatic_render_scale).
+ * 720p, a 720p laptop's own, without the shrinking 960p takes (issue #37). */
+static const char *const k_resolutions[] = {"auto", "480p", "720p", "960p", "1440p", "1920p", "2160p"};
 /* Each as the render scale: lines over the console's 480 (0 automatic). */
-static const float k_resolution_scales[] = {0, 1, 2, 3, 4, 4.5f};
+static const float k_resolution_scales[] = {0, 1, 1.5f, 2, 3, 4, 4.5f};
 static const char *const k_aspects[] = {"4:3", "16:10", "16:9", "21:9", "auto"};
 /* Cutscenes (the in-engine ones, StartCinema to EndCinema): "original" shows
  * them in 4:3, as they were framed, with the game's own bars above and below
@@ -142,6 +146,12 @@ static const char *const k_scene_widths[] = {"double", "screen"};
  * charged strike follows the swing) or "charge" (a tap swings when released,
  * a hold goes straight to the charged strike; video_settings_club_charge). */
 static const char *const k_club_holds[] = {"original", "charge"};
+/* Resampling: how the emulated audio chip takes each sound (most are 11 to
+ * 32 kHz) to 48 kHz. "standard" is xemu's, libsamplerate's fastest sinc,
+ * flat to about 72% of a sound's own top frequency; "high" a longer sinc
+ * (the toolkit's tools/gen_sinc_coeffs.py), flat to about 92%, for about
+ * three times the audio CPU (mcpx_apu_set_resample_quality). */
+static const char *const k_resamplings[] = {"standard", "high"};
 /* Audio output, read at start-up (main.c): its index is the toolkit's
  * XA2_OUTPUT_* -- auto (7.1 or 5.1 when the Windows device has the
  * speakers), stereo, 5.1 (the console set to Dolby Digital, its six channels
@@ -186,6 +196,8 @@ static const VideoSetting k_settings[SETTING_COUNT] = {
     {"keep_weapons", "keep weapons", k_switches, COUNT(k_switches), 0},
     /* On Sound Options. Stereo by default, as the console's own default. */
     {"audio_output", "audio out", k_audio_outputs, COUNT(k_audio_outputs), 1},
+    /* On Sound Options, under Audio out. */
+    {"audio_resampling", "resampling", k_resamplings, COUNT(k_resamplings), 0},
 };
 
 static int s_values[SETTING_COUNT];
@@ -881,6 +893,7 @@ static int values_of(int setting)
 #define GAME_TEXT_CUTSCENES 64   /* after the weapon labels */
 #define GAME_TEXT_LOD_RANGE 67   /* after Cutscenes' two values */
 #define GAME_TEXT_LIGHTING 72    /* after LOD range's four */
+#define GAME_TEXT_RESAMPLING 75  /* after PPL's two */
 
 static int in_game_text(int setting)
 {
@@ -888,7 +901,7 @@ static int in_game_text(int setting)
            setting == SET_KEEP_WEAPONS || setting == SET_FOLIAGE_AA || setting == SET_TAA ||
            setting == SET_LOOK_LIMIT || setting == SET_CLUB_HOLD || setting == SET_AUDIO_OUTPUT ||
            setting == SET_HEAT_HAZE || setting == SET_SCENE_WIDTH || setting == SET_CUTSCENES ||
-           setting == SET_LOD_RANGE || setting == SET_LIGHTING;
+           setting == SET_LOD_RANGE || setting == SET_LIGHTING || setting == SET_RESAMPLING;
 }
 
 static int text_label(int setting)
@@ -908,6 +921,7 @@ static int text_label(int setting)
     if (setting == SET_CUTSCENES) return GAME_TEXT_CUTSCENES;
     if (setting == SET_LOD_RANGE) return GAME_TEXT_LOD_RANGE;
     if (setting == SET_LIGHTING) return GAME_TEXT_LIGHTING;
+    if (setting == SET_RESAMPLING) return GAME_TEXT_RESAMPLING;
     for (s = 0; s < setting; s++)
         if (!in_game_text(s)) key += 1 + (values_of(s) == s ? k_settings[s].count : 0);
     return key;
@@ -1407,16 +1421,21 @@ static int any_button_starts(Node *screen, const char *unused)
     return 1;
 }
 
-/* Sound Options (the front end's and the pause menu's): Audio out as a
- * third row under sfx and music volume, where the GameCube release put its
- * sound mode. The row is the page's hidden aspect ratio row (the console's
- * own, kept off the screen): its label at the volume rows' place and size,
- * one row below music, and its value box, a text one, beside it -- both
- * renamed, showing GameOptions.txm's Audio out text and the setting's
- * Video.hst item. The page's controller keeps the value in range, as it does
- * the others ("audio out > 4"), and names the row at setup and fade as it
- * names sfx volume. */
-static int add_audio_row(Node *screen, const char *unused)
+/* Sound Options (the front end's and the pause menu's): Audio out and
+ * Resampling as the third and fourth rows under sfx and music volume, where
+ * the GameCube release put its sound mode. Each is a copy of the page's
+ * hidden aspect ratio row (the console's own, kept off the screen): its
+ * label at the volume rows' place and size, a row further below music each,
+ * and its value box, a text one, beside it -- both renamed, showing
+ * GameOptions.txm's text and the setting's Video.hst item. The page's
+ * controller keeps each value in range, as it does the others ("audio out >
+ * 4"), and names the rows at setup and fade as it names sfx volume. */
+static const struct { int setting; const char *row, *box, *range; } k_sound_rows[] = {
+    {SET_AUDIO_OUTPUT, "SelectionMenuWidgetaudio", "audiooutputvalueWidget", "audio out"},
+    {SET_RESAMPLING, "SelectionMenuWidgetresample", "resamplingvalueWidget", "resampling"},
+};
+
+static int add_audio_rows(Node *screen, const char *unused)
 {
     uint32_t at = 0, i, j;
     Node *row = actor_named(screen, "SelectionMenuWidgetaspect", NULL);
@@ -1426,7 +1445,7 @@ static int add_audio_row(Node *screen, const char *unused)
     Node *sfx = actor_named(screen, "SelectionMenuWidgetsfx", NULL);
     Node *deity = actor_named(screen, "DeityNoFade", NULL), *limit = NULL, *label, *value, *vars;
     float music_at[3], sfx_at[3], music_size[3], box_at[3], position[3];
-    int id = 0, label_id, value_id, item = SET_AUDIO_OUTPUT + 1, last = k_settings[SET_AUDIO_OUTPUT].count - 1;
+    int id = 0, r, label_ids[COUNT(k_sound_rows)];
     char name[48];
     (void)unused;
     if (!row || !box || !music || !music_box || !sfx || !deity || !get_vector(child(music, "POS"), music_at) ||
@@ -1446,75 +1465,84 @@ static int add_audio_row(Node *screen, const char *unused)
         fprintf(stderr, "[VIDEO] sound options: no range rule to copy; Audio out left off it\n");
         return 1;
     }
+    limit = node_clone(limit);    /* the pattern for each row's range rule */
     for (i = 0; i < screen->count; i++)
         if (actor_id(screen->children[i]) > id) id = actor_id(screen->children[i]);
-    label_id = ++id;
-    value_id = ++id;
 
-    label = node_clone(row);
-    set_byte(child(label, "ID"), label_id);
-    set_text(child(label, "NAME"), "SelectionMenuWidgetaudio");
-    memcpy(position, music_at, sizeof position);
-    position[1] = music_at[1] - (sfx_at[1] - music_at[1]);
-    set_vector(child(label, "POS"), position);
-    set_vector(child(label, "SCALE"), music_size);
-    vars = child(label, "ACTOR_VARIABLES");
-    set_text(child(vars, "W_TMF"), GAME_TXM);
-    set_byte(child(vars, "W_TMN"), GAME_TEXT_AUDIO_OUTPUT);
-    for (i = 0; i < label->count; i++) {
-        Node *events = child(label->children[i], "EVENTS");
-        for (j = 0; events && j < events->count; j++) retarget(events->children[j], "audiooutputvalueWidget", value_id);
+    for (r = 0; r < COUNT(k_sound_rows); r++) {
+        int setting = k_sound_rows[r].setting, item = setting + 1, last = k_settings[setting].count - 1;
+        int label_id = ++id, value_id = ++id;
+        Node *range;
+        label_ids[r] = label_id;
+
+        label = node_clone(row);
+        set_byte(child(label, "ID"), label_id);
+        set_text(child(label, "NAME"), k_sound_rows[r].row);
+        memcpy(position, music_at, sizeof position);
+        position[1] = music_at[1] - (r + 1) * (sfx_at[1] - music_at[1]);
+        set_vector(child(label, "POS"), position);
+        set_vector(child(label, "SCALE"), music_size);
+        vars = child(label, "ACTOR_VARIABLES");
+        set_text(child(vars, "W_TMF"), GAME_TXM);
+        set_byte(child(vars, "W_TMN"), text_label(setting));
+        for (i = 0; i < label->count; i++) {
+            Node *events = child(label->children[i], "EVENTS");
+            for (j = 0; events && j < events->count; j++) retarget(events->children[j], k_sound_rows[r].box, value_id);
+        }
+
+        value = node_clone(box);
+        set_byte(child(value, "ID"), value_id);
+        set_text(child(value, "NAME"), k_sound_rows[r].box);
+        box_at[1] = position[1];
+        set_vector(child(value, "POS"), box_at);
+        vars = child(value, "ACTOR_VARIABLES");
+        set_text(child(vars, "W_TMF"), GAME_TXM);
+        set_byte(child(vars, "W_TMN"), text_values(setting));
+        set_text(child(vars, "W_THF"), VIDEO_HST);
+        set_byte(child(vars, "W_THI"), item);
+        set_text(child(vars, "A_HIF"), VIDEO_HST);
+        set_byte(child(vars, "A_HII"), item);
+        for (i = 0; i < vars->count; i++)      /* as the Video Options rows' boxes: no W_SUHI */
+            if (!strcmp(vars->children[i]->name, "W_SUHI")) { node_remove(vars, i); break; }
+
+        node_insert(screen, ++at, label);
+        node_insert(screen, ++at, value);
+
+        range = node_clone(limit);
+        snprintf(name, sizeof name, "%s > %d", k_sound_rows[r].range, last);
+        set_text(range, name);
+        set_text(child(child(range, "CAUSE"), "HSTF"), VIDEO_HST);
+        set_byte(child(child(range, "CAUSE"), "ITM"), item);
+        set_byte(child(child(range, "CAUSE"), "VAL"), last);
+        {
+            Node *events = child(range, "EVENTS");
+            for (j = 0; events && j < events->count; j++)
+                if (is_event(events->children[j], "Hist")) {
+                    set_text(child(events->children[j], "HSTF"), VIDEO_HST);
+                    set_byte(child(events->children[j], "ITM"), item);
+                    set_byte(child(events->children[j], "VAL"), last);
+                }
+        }
+        node_insert(deity, deity->count, range);
     }
+    node_free(limit);
 
-    value = node_clone(box);
-    set_byte(child(value, "ID"), value_id);
-    set_text(child(value, "NAME"), "audiooutputvalueWidget");
-    box_at[1] = position[1];
-    set_vector(child(value, "POS"), box_at);
-    vars = child(value, "ACTOR_VARIABLES");
-    set_text(child(vars, "W_TMF"), GAME_TXM);
-    set_byte(child(vars, "W_TMN"), GAME_TEXT_AUDIO_OUTPUT + 1);
-    set_text(child(vars, "W_THF"), VIDEO_HST);
-    set_byte(child(vars, "W_THI"), item);
-    set_text(child(vars, "A_HIF"), VIDEO_HST);
-    set_byte(child(vars, "A_HII"), item);
-    for (i = 0; i < vars->count; i++)      /* as the Video Options rows' boxes: no W_SUHI */
-        if (!strcmp(vars->children[i]->name, "W_SUHI")) { node_remove(vars, i); break; }
-
-    node_insert(screen, at + 1, label);
-    node_insert(screen, at + 2, value);
-
-    limit = node_clone(limit);
-    snprintf(name, sizeof name, "audio out > %d", last);
-    set_text(limit, name);
-    set_text(child(child(limit, "CAUSE"), "HSTF"), VIDEO_HST);
-    set_byte(child(child(limit, "CAUSE"), "ITM"), item);
-    set_byte(child(child(limit, "CAUSE"), "VAL"), last);
-    {
-        Node *events = child(limit, "EVENTS");
-        for (j = 0; events && j < events->count; j++)
-            if (is_event(events->children[j], "Hist")) {
-                set_text(child(events->children[j], "HSTF"), VIDEO_HST);
-                set_byte(child(events->children[j], "ITM"), item);
-                set_byte(child(events->children[j], "VAL"), last);
-            }
-    }
-    node_insert(deity, deity->count, limit);
-
-    /* Named with sfx volume at setup ("init") and fade ("fade"). */
+    /* Named with sfx volume at setup ("init") and fade ("fade"), in order. */
     for (i = 0; i < deity->count; i++) {
         Node *events = child(deity->children[i], "EVENTS");
         for (j = 0; events && j < events->count; j++) {
             Node *event = events->children[j];
             const char *target = target_of(event, name, sizeof name);
             if (is_event(event, "Name.") && target && !strcmp(target, "SelectionMenuWidgetsfx")) {
-                Node *copy = node_clone(event);
-                retarget(copy, "SelectionMenuWidgetaudio", label_id);
-                node_insert(events, ++j, copy);
+                for (r = 0; r < COUNT(k_sound_rows); r++) {
+                    Node *copy = node_clone(event);
+                    retarget(copy, k_sound_rows[r].row, label_ids[r]);
+                    node_insert(events, ++j, copy);
+                }
             }
         }
     }
-    fprintf(stderr, "[VIDEO] sound options: Audio out added\n");
+    fprintf(stderr, "[VIDEO] sound options: Audio out and Resampling added\n");
     return 1;
 }
 
@@ -2175,9 +2203,9 @@ static int write_patch(const char *game_dir)
     snprintf(from, sizeof from, SCREENS "mainmenu\\mainmenu.ati");
     if (!patch_screen(&trees, from, from, &files[MAIN_MENU], add_quit_entry, NULL)) goto done;
     snprintf(from, sizeof from, SCREENS "soundvideo\\soundvideo.ati");
-    if (!patch_screen(&trees, from, from, &files[SOUND_OPTIONS], add_audio_row, NULL)) goto done;
+    if (!patch_screen(&trees, from, from, &files[SOUND_OPTIONS], add_audio_rows, NULL)) goto done;
     snprintf(from, sizeof from, SCREENS "ingamesoundvideo\\ingamesoundvideo.ati");
-    if (!patch_screen(&trees, from, from, &files[PAUSE_SOUND_OPTIONS], add_audio_row, NULL)) goto done;
+    if (!patch_screen(&trees, from, from, &files[PAUSE_SOUND_OPTIONS], add_audio_rows, NULL)) goto done;
     snprintf(from, sizeof from, SCREENS "gameoptions\\gameoptions.ati");
     if (!patch_screen(&trees, from, from, &files[GAME_OPTIONS], show_language_row, NULL)) goto done;
     snprintf(from, sizeof from, SCREENS "ingameoptions\\ingameoptions.ati");
@@ -2638,6 +2666,7 @@ static void apply_setting(int setting)
     case SET_CLUB_HOLD:
     case SET_AUDIO_OUTPUT:           /* read at start-up: the next start's */
     case SET_KEEP_WEAPONS: break;    /* read at each level's start */
+    case SET_RESAMPLING: mcpx_apu_set_resample_quality(s_values[SET_RESAMPLING]); break;
     }
 }
 
@@ -3834,6 +3863,7 @@ void video_settings_start(const char *game_dir)
     apply_setting(SET_SHADOWS);   /* its map scale and exact depth (else only when changed) */
     apply_setting(SET_HEAT_HAZE); /* apply the saved haze mode before the first frame */
     apply_setting(SET_LIGHTING);
+    apply_setting(SET_RESAMPLING);
     apply_setting(SET_ICONS);
     apply_setting(SET_MOUSE_LOOK);
     apply_bindings();

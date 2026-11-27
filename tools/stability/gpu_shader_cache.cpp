@@ -71,7 +71,7 @@ int main()
     pixel_jobs_done.push_back(pixel_failed); pixel_jobs_finished = 1;
     install_compiled_pixel_shaders();
     misses = gpu_timing.pixel_shader_misses;
-    for (int i = 0; i < 100; i++) assert(get_pixel_shader(state, 0) == generic_pixel_shader.Get());
+    for (int i = 0; i < 100; i++) assert(get_pixel_shader(state, 0, false) == generic_pixel_shader.Get());
     assert(gpu_timing.pixel_shader_misses == misses);
     std::puts("PASS: failed shaders are not retried; pending layouts stay distinct; pixel fallback remains available");
     return 0;

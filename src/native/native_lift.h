@@ -24,6 +24,28 @@ extern const ptrdiff_t g_xbox_mem_offset_fixed;
 #endif
 
 #define NL_P(a) ((uint8_t *)((uintptr_t)(uint32_t)(a) + NL_BASE))
+#ifdef NL_ORDERED
+/* x86_lift.py --ordered (the D3D library's push-buffer writers): every guest
+ * access is volatile, as in the generated code, so the GPU thread sees the
+ * commands and the put pointer stored in program order and a poll of the
+ * GPU's progress is read each time. The registers and x87 slots stay in
+ * locals, which is where a lift's speed comes from. */
+#define NL_V(type, a) (*(volatile type *)NL_P(a))
+NL_INLINE uint32_t L32(uint32_t a) { return NL_V(uint32_t, a); }
+NL_INLINE uint32_t L16(uint32_t a) { return NL_V(uint16_t, a); }
+NL_INLINE uint32_t L8(uint32_t a) { return NL_V(uint8_t, a); }
+NL_INLINE float LF(uint32_t a) { return NL_V(float, a); }
+NL_INLINE double LD(uint32_t a) { return NL_V(double, a); }
+NL_INLINE int64_t LI64(uint32_t a) { return NL_V(int64_t, a); }
+NL_INLINE void SI64(uint32_t a, int64_t v) { NL_V(int64_t, a) = v; }
+NL_INLINE void S32(uint32_t a, uint32_t v) { NL_V(uint32_t, a) = v; }
+NL_INLINE void S16(uint32_t a, uint32_t v) { NL_V(uint16_t, a) = (uint16_t)v; }
+NL_INLINE void S8(uint32_t a, uint32_t v) { NL_V(uint8_t, a) = (uint8_t)v; }
+NL_INLINE void SF(uint32_t a, float v) { NL_V(float, a) = v; }
+NL_INLINE void SD(uint32_t a, double v) { NL_V(double, a) = v; }
+NL_INLINE void S32N(uint32_t a, uint32_t v) { NL_V(uint32_t, a) = v; }
+NL_INLINE void S8N(uint32_t a, uint32_t v) { NL_V(uint8_t, a) = (uint8_t)v; }
+#else
 NL_INLINE uint32_t L32(uint32_t a) { uint32_t v; memcpy(&v, NL_P(a), 4); return v; }
 NL_INLINE uint32_t L16(uint32_t a) { uint16_t v; memcpy(&v, NL_P(a), 2); return v; }
 NL_INLINE uint32_t L8(uint32_t a) { return *NL_P(a); }
@@ -39,6 +61,7 @@ NL_INLINE void SD(uint32_t a, double v) { memcpy(NL_P(a), &v, 8); }
 /* the same, never traced (rep stos) */
 NL_INLINE void S32N(uint32_t a, uint32_t v) { memcpy(NL_P(a), &v, 4); }
 NL_INLINE void S8N(uint32_t a, uint32_t v) { *NL_P(a) = (uint8_t)v; }
+#endif
 
 /* An indirect call, as the generated code makes it (RECOMP_ICALL_SAFE_AT),
  * with the registers already in the globals. */
