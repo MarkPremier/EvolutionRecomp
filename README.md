@@ -463,7 +463,7 @@ effect at once and are kept in `turok_settings.ini` beside the exe:
 
 | Row | Values | Same as |
 |-----|--------|---------|
-| Resolution | auto, 480p, 960p, 1440p, 1920p, 2160p (lines; the width follows the aspect; auto matches the monitor, 2160 on 4K) | `RECOMP_RENDER_SCALE` |
+| Resolution | auto, 480p, 720p, 960p, 1440p, 1920p, 2160p (lines; the width follows the aspect; auto is the monitor's own: 720 on a 720p laptop, 1080 on 1080p, 800 on a Steam Deck, 2160 on 4K) | `RECOMP_RENDER_SCALE` |
 | Aspect ratio | 4:3, 16:10, 16:9, 21:9, auto (the monitor's) | |
 | Cutscenes | original, wide (original by default: the in-engine cutscenes stay 4:3, as they were framed, with the game's own bars above and below. "wide" gives them the aspect ratio's wider view, as in play; the wider view can show what the camera was meant to leave out of shot) | |
 | Display | windowed, fullscreen (borderless) | Alt+Enter |
@@ -486,6 +486,7 @@ effect at once and are kept in `turok_settings.ini` beside the exe:
 | Look limit | original, extended (original by default: the game's 70 degrees up or down; extended lets the view look up or down to 85 degrees, for enemies below or above; on the PC Settings page) | |
 | Club hold | original, charge (original by default: with the war club a press swings at once and, held a second, the charged strike follows the swing; "charge" makes a tap swing when released -- a moment later -- and a hold go straight to the charged strike, with no swing first; combos are unchanged; on the PC Settings page) | |
 | Keep weapons | off, on (off by default; weapons you own stay yours from level to level; on the PC Settings page) | |
+| Resampling | standard, high (standard by default; on the game's Sound Options page, under Audio out; how sounds are converted to 48 kHz, see below) | `RECOMP_APU_RESAMPLE` (`fast`, `high`) |
 | Draw distance | normal, 2x, 4x, 8x (2x by default) | |
 | LOD range | original, 2x, 4x, max (original by default: characters and other models switch to their less detailed versions at the game's own distances. 2x and 4x keep the detailed ones twice or four times as far, max at any distance, for a little frame rate: about 8% at max in the Chapter 1 jungle. A model with only one version does not change; issue #34's distant guard was one, its lighting coarse because the game lights per vertex. `RECOMP_LOD_TRACE=1` logs what the two detail choices see) | |
 | Heat haze | off, xbox, enhanced, gamecube (enhanced by default; off removes distortion; xbox keeps the original effect; enhanced refracts the full-resolution scene with filtered offsets and feathered edges; gamecube recreates the GameCube release's haze, see below) | |
@@ -632,6 +633,15 @@ saves the kept weapons with your progress as it saves any weapon. Saved as
     display changing mode), or Windows switches to another default device,
     the sound follows: the device is reopened at once and then once a second
     until one is there.
+- **Resampling**: how the emulated audio chip converts each sound to the
+  48 kHz it plays at. Most of the game's sounds are 11 to 32 kHz Xbox ADPCM.
+  **Standard** is xemu's band-limited sinc (libsamplerate's fastest), which
+  keeps about 72% of a sound's own frequency range untouched and is down
+  3 dB at 80%. **High** is a longer sinc that keeps about 92%, so a little
+  more of the top end of low-rate sounds, for about three times the audio
+  CPU (about 0.7% of a core per playing sound). The change is small: an
+  11 kHz sound has nothing above 5.5 kHz either way. It applies as each
+  sound next starts.
 - **Button icons, pc**: the menus' A and B prompts become Enter and Esc
   keycaps. Built-in prompts work with an Xbox-only installation. The PC
   release's icons can optionally be read from a PC install, which you name in
@@ -876,10 +886,25 @@ polygon offset, or a depth range that clamps, keep the old way. The test
 scene at 2160p went from 122 to 185 fps (210 to 295 with 3D width "screen";
 1440p 238 to 283). `RECOMP_EARLY_DEPTH=0` turns it off.
 
+A fifth round lifted 46 more: the next thirty of the game's by time, and
+sixteen functions of the Xbox D3D library that write the GPU's commands
+(texture and render state, draw calls). Those were left alone before,
+because the GPU thread reads the commands while they are written; they are
+now lifted with `--ordered`, which keeps every memory access in the
+original order, as the generated code does. 103 lifted; the test scene at
+480p went from about 308 to 324 fps, and then the GPU thread was the limit.
+Most of that thread's lost time was in the kernel: it handed its queued
+work to the driver (a D3D11 `Flush`) at every one of the game's GPU waits,
+about thirty a frame. It now does so at every eighth, and before waiting on
+one not yet handed over (`RECOMP_SYNC_FLUSH=<n>`, 1 for each). The test
+scene went to about 419 fps at 480p, 340 to 357 at 1440p and 181 to 185 at
+2160p. `RECOMP_LIFT_VERIFY` again found no difference beyond the generated
+code against itself.
+
 | Variable | What it does |
 |----------|--------------|
 | `RECOMP_NATIVE=0` | Runs the generated code for all of them (`run_original_code.bat`), to tell whether one is behind a problem |
-| `RECOMP_NATIVE_ANIM=0`, `RECOMP_NATIVE_MATRIX4=0`, `RECOMP_NATIVE_LIGHTING=0`, `RECOMP_NATIVE_LEAF=0` (the three native leaves), `RECOMP_NATIVE_LIFTED=0` (the 57 lifted ones) | The same for one |
+| `RECOMP_NATIVE_ANIM=0`, `RECOMP_NATIVE_MATRIX4=0`, `RECOMP_NATIVE_LIGHTING=0`, `RECOMP_NATIVE_LEAF=0` (the three native leaves), `RECOMP_NATIVE_LIFTED=0` (the 103 lifted ones) | The same for one |
 | `RECOMP_ANIM_VERIFY=1`, `RECOMP_MATRIX_VERIFY=1` (also the native leaves), `RECOMP_LIGHTING_VERIFY=<n>`, `RECOMP_LIFT_VERIFY=<n>` (the lifted leaves) | Run both and report any difference (lighting and lifted leaves: every nth call, from guest RAM snapshots; `RECOMP_LIGHTING_VERIFY_AFTER=<s>` starts it later, `RECOMP_LIGHTING_TRACE=1` with the traced copies from `tools/lift_trace.py` names the first differing block and store) |
 
 Useful while debugging:

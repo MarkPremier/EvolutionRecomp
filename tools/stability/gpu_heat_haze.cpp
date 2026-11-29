@@ -134,7 +134,7 @@ Pixel heat_vertex(uint id:SV_VertexID) {
         context->PSSetShader(ps.Get(), nullptr, 0);
         if (height == 1440) {
             state.combiners.final_input[0] = 0x0A; state.combiners.final_input[1] = 0x1400;
-            auto *specialized = get_pixel_shader(state, 0);
+            auto *specialized = get_pixel_shader(state, 0, false);
             assert(specialized && pixel_jobs_failed.empty());
             context->PSSetShader(specialized, nullptr, 0);
         }
@@ -245,7 +245,7 @@ Pixel heat_vertex(uint id:SV_VertexID) {
         xbox_impact.combiners.rgb_input[0] = 0xC4C90000; xbox_impact.combiners.alpha_input[0] = 0xD4D91010;
         xbox_impact.combiners.rgb_output[0] = xbox_impact.combiners.alpha_output[0] = 0xC0;
         xbox_impact.combiners.rgb_input[1] = 0xCA200000; xbox_impact.combiners.rgb_output[1] = 0xC0;
-        auto *xbox_shader = get_pixel_shader(xbox_impact, 0); assert(xbox_shader);
+        auto *xbox_shader = get_pixel_shader(xbox_impact, 0, false); assert(xbox_shader);
         context->PSSetShader(xbox_shader, nullptr, 0);
         constants.control[0] = 2; constants.final_input[0] = 0x0E; constants.final_input[1] = 0x1C80;
         constants.final_input[2] = 0x11102;

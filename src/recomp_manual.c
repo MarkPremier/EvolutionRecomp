@@ -5364,6 +5364,16 @@ void sub_0001A980(void)
  * 0x000448D0 0x00044B99 387b0=1 3c9e0=1. sub_0003C9E0's lifted body runs
  * under the draw distance override (sub_0003C9E0_lifted).
  *
+ * The seventh batch is the next thirty of the game's by game-thread time
+ * (0x0008DFB0, 0x00045970 and 0x000412F0 with cf0c0=1 / cf6b0=1 as above),
+ * and sixteen of the Xbox D3D library's (0x00192480-0x001A06C5: SetTexture,
+ * render state and draw-call writers), lifted with --ordered so that their
+ * push-buffer stores reach the GPU thread in program order, as the
+ * generated code's volatile ones do. 480p test spot 308 -> 324 fps; the GPU
+ * thread is the limit after it. Lifting stopped (x87 or MMX the lifter
+ * rejects) at 0x00089580, 0x001974C0, 0x000F4F34, 0x000E7DA0, 0x000E8A20,
+ * 0x00066A90, 0x000893A0, 0x000178F0 and 0x0017E2D0.
+ *
  * Like src/recomp/gen those files are made from the XBE and not kept in the
  * repository; without one, that function's generated code runs.
  * RECOMP_NATIVE_LIFTED=0 (or RECOMP_NATIVE=0) runs the generated code for
@@ -5402,6 +5412,10 @@ static void lifted_load(const LiftedRegs *s)
     g_xmm0 = s->xmm0;
 }
 
+/* 1 once lifted bodies run with nothing checked: each LIFTED_LEAF then
+ * calls its body straight away (this function was 2% of the game thread). */
+static int s_lifted_direct = -1;
+
 static void lifted_run(const char *name, void (*native)(void), void (*original)(void), unsigned *calls)
 {
     static int on = -1, every = -1;
@@ -5410,8 +5424,9 @@ static void lifted_run(const char *name, void (*native)(void), void (*original)(
     LiftedRegs entry, native_regs, original_regs;
     uint32_t page, differ = 0;
     if (on < 0) on = native_enabled("RECOMP_NATIVE_LIFTED");
-    if (!on || !native) { original(); return; }
     if (every < 0) { const char *v = getenv("RECOMP_LIFT_VERIFY"); every = v ? atoi(v) : 0; }
+    if (s_lifted_direct < 0) s_lifted_direct = on && every <= 0;
+    if (!on || !native) { original(); return; }
     if (every <= 0 || ++*calls % (unsigned)every) { native(); return; }
     {   /* RECOMP_LIFT_VERIFY_SELF=1: the generated code against itself, the background's differences */
         static int self = -1;
@@ -5472,7 +5487,9 @@ static void lifted_run(const char *name, void (*native)(void), void (*original)(
     void sub_##addr(void)                                                                    \
     {                                                                                        \
         static unsigned calls;                                                               \
-        lifted_run("sub_" #addr, LIFTED_NATIVE_##addr, sub_##addr##_gen, &calls);            \
+        void (*native)(void) = LIFTED_NATIVE_##addr;                                         \
+        if (native && s_lifted_direct > 0) { native(); return; }                             \
+        lifted_run("sub_" #addr, native, sub_##addr##_gen, &calls);                          \
     }
 
 #ifdef RECOMP_HAVE_LIFTED_00070930
@@ -5891,6 +5908,331 @@ LIFTED_LEAF(00051940)
 LIFTED_LEAF(000387B0)
 LIFTED_LEAF(00088F00)
 LIFTED_LEAF(000F3410)
+
+/* The seventh batch (see "Lifted leaves" above): thirty of the game's, then
+ * sixteen of the Xbox D3D library's, lifted with --ordered. */
+#ifdef RECOMP_HAVE_LIFTED_000CF3B0
+extern void sub_000CF3B0_native(void);
+#define LIFTED_NATIVE_000CF3B0 sub_000CF3B0_native
+#else
+#define LIFTED_NATIVE_000CF3B0 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_000E7880
+extern void sub_000E7880_native(void);
+#define LIFTED_NATIVE_000E7880 sub_000E7880_native
+#else
+#define LIFTED_NATIVE_000E7880 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_0008DFB0
+extern void sub_0008DFB0_native(void);
+#define LIFTED_NATIVE_0008DFB0 sub_0008DFB0_native
+#else
+#define LIFTED_NATIVE_0008DFB0 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_00052140
+extern void sub_00052140_native(void);
+#define LIFTED_NATIVE_00052140 sub_00052140_native
+#else
+#define LIFTED_NATIVE_00052140 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_0002FA30
+extern void sub_0002FA30_native(void);
+#define LIFTED_NATIVE_0002FA30 sub_0002FA30_native
+#else
+#define LIFTED_NATIVE_0002FA30 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_0008DBD0
+extern void sub_0008DBD0_native(void);
+#define LIFTED_NATIVE_0008DBD0 sub_0008DBD0_native
+#else
+#define LIFTED_NATIVE_0008DBD0 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_000F3350
+extern void sub_000F3350_native(void);
+#define LIFTED_NATIVE_000F3350 sub_000F3350_native
+#else
+#define LIFTED_NATIVE_000F3350 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_00072C60
+extern void sub_00072C60_native(void);
+#define LIFTED_NATIVE_00072C60 sub_00072C60_native
+#else
+#define LIFTED_NATIVE_00072C60 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_00045970
+extern void sub_00045970_native(void);
+#define LIFTED_NATIVE_00045970 sub_00045970_native
+#else
+#define LIFTED_NATIVE_00045970 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_00031740
+extern void sub_00031740_native(void);
+#define LIFTED_NATIVE_00031740 sub_00031740_native
+#else
+#define LIFTED_NATIVE_00031740 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_000F02F0
+extern void sub_000F02F0_native(void);
+#define LIFTED_NATIVE_000F02F0 sub_000F02F0_native
+#else
+#define LIFTED_NATIVE_000F02F0 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_0008F240
+extern void sub_0008F240_native(void);
+#define LIFTED_NATIVE_0008F240 sub_0008F240_native
+#else
+#define LIFTED_NATIVE_0008F240 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_00067690
+extern void sub_00067690_native(void);
+#define LIFTED_NATIVE_00067690 sub_00067690_native
+#else
+#define LIFTED_NATIVE_00067690 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_00038B90
+extern void sub_00038B90_native(void);
+#define LIFTED_NATIVE_00038B90 sub_00038B90_native
+#else
+#define LIFTED_NATIVE_00038B90 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_00038480
+extern void sub_00038480_native(void);
+#define LIFTED_NATIVE_00038480 sub_00038480_native
+#else
+#define LIFTED_NATIVE_00038480 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_00039C60
+extern void sub_00039C60_native(void);
+#define LIFTED_NATIVE_00039C60 sub_00039C60_native
+#else
+#define LIFTED_NATIVE_00039C60 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_000E8850
+extern void sub_000E8850_native(void);
+#define LIFTED_NATIVE_000E8850 sub_000E8850_native
+#else
+#define LIFTED_NATIVE_000E8850 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_00070AB0
+extern void sub_00070AB0_native(void);
+#define LIFTED_NATIVE_00070AB0 sub_00070AB0_native
+#else
+#define LIFTED_NATIVE_00070AB0 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_00067D10
+extern void sub_00067D10_native(void);
+#define LIFTED_NATIVE_00067D10 sub_00067D10_native
+#else
+#define LIFTED_NATIVE_00067D10 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_000CFF30
+extern void sub_000CFF30_native(void);
+#define LIFTED_NATIVE_000CFF30 sub_000CFF30_native
+#else
+#define LIFTED_NATIVE_000CFF30 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_000E92B0
+extern void sub_000E92B0_native(void);
+#define LIFTED_NATIVE_000E92B0 sub_000E92B0_native
+#else
+#define LIFTED_NATIVE_000E92B0 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_00053B90
+extern void sub_00053B90_native(void);
+#define LIFTED_NATIVE_00053B90 sub_00053B90_native
+#else
+#define LIFTED_NATIVE_00053B90 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_0001A820
+extern void sub_0001A820_native(void);
+#define LIFTED_NATIVE_0001A820 sub_0001A820_native
+#else
+#define LIFTED_NATIVE_0001A820 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_000412F0
+extern void sub_000412F0_native(void);
+#define LIFTED_NATIVE_000412F0 sub_000412F0_native
+#else
+#define LIFTED_NATIVE_000412F0 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_000F2060
+extern void sub_000F2060_native(void);
+#define LIFTED_NATIVE_000F2060 sub_000F2060_native
+#else
+#define LIFTED_NATIVE_000F2060 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_00100C90
+extern void sub_00100C90_native(void);
+#define LIFTED_NATIVE_00100C90 sub_00100C90_native
+#else
+#define LIFTED_NATIVE_00100C90 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_0003F900
+extern void sub_0003F900_native(void);
+#define LIFTED_NATIVE_0003F900 sub_0003F900_native
+#else
+#define LIFTED_NATIVE_0003F900 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_0002FBC0
+extern void sub_0002FBC0_native(void);
+#define LIFTED_NATIVE_0002FBC0 sub_0002FBC0_native
+#else
+#define LIFTED_NATIVE_0002FBC0 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_000F2000
+extern void sub_000F2000_native(void);
+#define LIFTED_NATIVE_000F2000 sub_000F2000_native
+#else
+#define LIFTED_NATIVE_000F2000 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_0008DB20
+extern void sub_0008DB20_native(void);
+#define LIFTED_NATIVE_0008DB20 sub_0008DB20_native
+#else
+#define LIFTED_NATIVE_0008DB20 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_0019A230
+extern void sub_0019A230_native(void);
+#define LIFTED_NATIVE_0019A230 sub_0019A230_native
+#else
+#define LIFTED_NATIVE_0019A230 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_0019B360
+extern void sub_0019B360_native(void);
+#define LIFTED_NATIVE_0019B360 sub_0019B360_native
+#else
+#define LIFTED_NATIVE_0019B360 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_001975E0
+extern void sub_001975E0_native(void);
+#define LIFTED_NATIVE_001975E0 sub_001975E0_native
+#else
+#define LIFTED_NATIVE_001975E0 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_00195170
+extern void sub_00195170_native(void);
+#define LIFTED_NATIVE_00195170 sub_00195170_native
+#else
+#define LIFTED_NATIVE_00195170 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_001973B0
+extern void sub_001973B0_native(void);
+#define LIFTED_NATIVE_001973B0 sub_001973B0_native
+#else
+#define LIFTED_NATIVE_001973B0 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_00197B60
+extern void sub_00197B60_native(void);
+#define LIFTED_NATIVE_00197B60 sub_00197B60_native
+#else
+#define LIFTED_NATIVE_00197B60 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_001975A0
+extern void sub_001975A0_native(void);
+#define LIFTED_NATIVE_001975A0 sub_001975A0_native
+#else
+#define LIFTED_NATIVE_001975A0 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_0019B2E0
+extern void sub_0019B2E0_native(void);
+#define LIFTED_NATIVE_0019B2E0 sub_0019B2E0_native
+#else
+#define LIFTED_NATIVE_0019B2E0 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_00194980
+extern void sub_00194980_native(void);
+#define LIFTED_NATIVE_00194980 sub_00194980_native
+#else
+#define LIFTED_NATIVE_00194980 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_001924B0
+extern void sub_001924B0_native(void);
+#define LIFTED_NATIVE_001924B0 sub_001924B0_native
+#else
+#define LIFTED_NATIVE_001924B0 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_00192C00
+extern void sub_00192C00_native(void);
+#define LIFTED_NATIVE_00192C00 sub_00192C00_native
+#else
+#define LIFTED_NATIVE_00192C00 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_00196340
+extern void sub_00196340_native(void);
+#define LIFTED_NATIVE_00196340 sub_00196340_native
+#else
+#define LIFTED_NATIVE_00196340 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_00192EF0
+extern void sub_00192EF0_native(void);
+#define LIFTED_NATIVE_00192EF0 sub_00192EF0_native
+#else
+#define LIFTED_NATIVE_00192EF0 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_00192540
+extern void sub_00192540_native(void);
+#define LIFTED_NATIVE_00192540 sub_00192540_native
+#else
+#define LIFTED_NATIVE_00192540 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_001930B0
+extern void sub_001930B0_native(void);
+#define LIFTED_NATIVE_001930B0 sub_001930B0_native
+#else
+#define LIFTED_NATIVE_001930B0 NULL
+#endif
+#ifdef RECOMP_HAVE_LIFTED_0019B0E0
+extern void sub_0019B0E0_native(void);
+#define LIFTED_NATIVE_0019B0E0 sub_0019B0E0_native
+#else
+#define LIFTED_NATIVE_0019B0E0 NULL
+#endif
+LIFTED_LEAF(000CF3B0)
+LIFTED_LEAF(000E7880)
+LIFTED_LEAF(0008DFB0)
+LIFTED_LEAF(00052140)
+LIFTED_LEAF(0002FA30)
+LIFTED_LEAF(0008DBD0)
+LIFTED_LEAF(000F3350)
+LIFTED_LEAF(00072C60)
+LIFTED_LEAF(00045970)
+LIFTED_LEAF(00031740)
+LIFTED_LEAF(000F02F0)
+LIFTED_LEAF(0008F240)
+LIFTED_LEAF(00067690)
+LIFTED_LEAF(00038B90)
+LIFTED_LEAF(00038480)
+LIFTED_LEAF(00039C60)
+LIFTED_LEAF(000E8850)
+LIFTED_LEAF(00070AB0)
+LIFTED_LEAF(00067D10)
+LIFTED_LEAF(000CFF30)
+LIFTED_LEAF(000E92B0)
+LIFTED_LEAF(00053B90)
+LIFTED_LEAF(0001A820)
+LIFTED_LEAF(000412F0)
+LIFTED_LEAF(000F2060)
+LIFTED_LEAF(00100C90)
+LIFTED_LEAF(0003F900)
+LIFTED_LEAF(0002FBC0)
+LIFTED_LEAF(000F2000)
+LIFTED_LEAF(0008DB20)
+LIFTED_LEAF(0019A230)
+LIFTED_LEAF(0019B360)
+LIFTED_LEAF(001975E0)
+LIFTED_LEAF(00195170)
+LIFTED_LEAF(001973B0)
+LIFTED_LEAF(00197B60)
+LIFTED_LEAF(001975A0)
+LIFTED_LEAF(0019B2E0)
+LIFTED_LEAF(00194980)
+LIFTED_LEAF(001924B0)
+LIFTED_LEAF(00192C00)
+LIFTED_LEAF(00196340)
+LIFTED_LEAF(00192EF0)
+LIFTED_LEAF(00192540)
+LIFTED_LEAF(001930B0)
+LIFTED_LEAF(0019B0E0)
 
 /* Functions with a hand-written wrapper: the wrapper calls sub_X_lifted,
  * which runs the lifted body and returns 1, or returns 0 when there is

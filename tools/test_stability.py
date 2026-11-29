@@ -97,6 +97,16 @@ def game_functions(root, output):
         encoding="utf-8")
     (output / "shotgun_origin_generated.inc").write_text(generated_fixture(
         root / "src/recomp/gen/recomp_0005.c", ["void sub_000437E0(void)"], "SHOTGUN_ORIGIN"), encoding="utf-8")
+    # The native lift of the update distance, with its support header inline
+    # (the tests have no include path to the game's src).
+    native = root / "src/native/sub_0003B110.c"
+    lift = (root / "src/native/native_lift.h").read_text(encoding="utf-8").replace(
+        '#include "recomp/gen/recomp_types.h"',
+        '#include "' + (root / "src/recomp/gen/recomp_types.h").as_posix() + '"')
+    (output / "pickup_distance_native.inc").write_text(
+        ('#define HAVE_NATIVE_PICKUP 1\n' + native.read_text(encoding="utf-8").replace(
+            '#include "native/native_lift.h"', lift))
+        if native.exists() else "", encoding="utf-8")
     (output / "pickup_distance_under_test.inc").write_text(
         '#define FLYING_INDIGENOUS_AI_VTABLE 0x0021A240u\n' +
         source[source.index("extern void sub_0003B110_gen(void);"):source.index("/* ── Stick response curve")],

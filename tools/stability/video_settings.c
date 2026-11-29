@@ -31,6 +31,11 @@ int main(void)
     assert(strlen(k_settings[SET_LIGHTING].label) <= 15);
     assert(value_index(SET_LIGHTING, "all") < 0);
     assert(in_game_text(SET_LIGHTING) && text_label(SET_LIGHTING) == GAME_TEXT_LIGHTING);
+    /* Resampling: xemu's by default, on Sound Options. */
+    assert(k_settings[SET_RESAMPLING].count == 2 && k_settings[SET_RESAMPLING].fallback == 0);
+    assert(value_index(SET_RESAMPLING, "standard") == 0 && value_index(SET_RESAMPLING, "High") == 1);
+    assert(SET_RESAMPLING >= SETTINGS_ROWS_END && strlen(k_settings[SET_RESAMPLING].label) <= 15);
+    assert(in_game_text(SET_RESAMPLING) && text_label(SET_RESAMPLING) == GAME_TEXT_RESAMPLING);
     assert(value_index(SET_HEAT_HAZE, "original") == 1);
     assert(value_index(SET_HEAT_HAZE, "smooth") == 2);
     assert(value_index(SET_HEAT_HAZE, "sharp") == 2);
