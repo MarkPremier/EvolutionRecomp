@@ -122,7 +122,9 @@ python3 "$here/run_linux.py" --executable "$here/turok_evolution" "$disc" "$@"
 status=$?
 echo "exit status $status"
 # A quick non-zero exit is a start-up failure: show the tail of the log.
-if [ "$status" -ne 0 ] && [ $((SECONDS - started)) -lt 20 ]; then
+# Not when it was stopped on purpose (SIGTERM from Steam, or Ctrl+C).
+if [ "$status" -ne 0 ] && [ "$status" -ne 143 ] && [ "$status" -ne 130 ] &&
+   [ $((SECONDS - started)) -lt 20 ]; then
     fail "The game stopped while starting (exit status $status). Last lines:"$'\n'"$(tail -n 6 "$log" | head -n 5)"
 fi
 exit "$status"
