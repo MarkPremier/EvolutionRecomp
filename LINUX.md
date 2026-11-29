@@ -141,6 +141,7 @@ Set these in front of the launch command, for example
 |----------|--------|
 | `RECOMP_RENDER_SCALE=<n>` | Internal resolution multiple (launcher default 1; 2 or more is sharper and needs a stronger GPU) |
 | `RECOMP_FPS_CAP=0` | No 60 fps cap (`=<hz>` for a fixed rate) |
+| `RECOMP_APU_RESAMPLE=high` | Higher quality sound resampling, the Windows Resampling option (about three times the audio CPU; default `fast`) |
 | `RECOMP_KBM_SENS=<n>` | Mouse counts for a full turn rate (default 80, lower is faster) |
 | `RECOMP_KBM_INVERT_Y=1` | Invert looking up and down |
 | `RECOMP_FPS_LOG=5` | Log the frame rate every 5 seconds |
