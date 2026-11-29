@@ -30,7 +30,13 @@
  * wins at start-up.
  */
 
+#ifdef _WIN32
 #include <windows.h>
+#define HOST_SEP "\\"
+#else
+#include "video_settings_posix.h"   /* the Linux GPU build */
+#define HOST_SEP "/"
+#endif
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
@@ -384,10 +390,15 @@ void video_settings_load(void)
     const char *env;
     int s;
 
+#ifdef _WIN32
     GetModuleFileNameA(NULL, s_ini_path, sizeof s_ini_path);
     slash = strrchr(s_ini_path, '\\');
     snprintf(slash ? slash + 1 : s_ini_path, sizeof s_ini_path - (slash ? (size_t)(slash + 1 - s_ini_path) : 0),
              "turok_settings.ini");
+#else
+    (void)slash;
+    vs_settings_path(s_ini_path, sizeof s_ini_path);
+#endif
 
     /* A Steam Deck (Steam sets SteamDeck=1 in a game's environment): settings
      * not yet saved start lighter there -- Xbox shadows, the normal draw
@@ -413,6 +424,13 @@ void video_settings_load(void)
         if (s_values[s] < 0 && *text && s == SET_RESOLUTION) s_values[s] = resolution_from_scale(text);
         if (s_values[s] < 0 && *text && (s == SET_DISPLAY || s == SET_VSYNC)) s_values[s] = atoi(text) != 0;
         if (s_values[s] < 0) s_values[s] = k_settings[s].fallback;
+#ifndef _WIN32
+        /* Linux: 480p until one is chosen. "auto" (the monitor's lines)
+         * is 3x on a 1504-line laptop panel, more than the integrated GPUs
+         * this build mostly meets can hold at 60 (scale 2 left one ~96%
+         * busy); the page raises it. */
+        if (s == SET_RESOLUTION && !*text) s_values[s] = 1;
+#endif
     }
 
     /* What the runtime reads at start-up, unless set by hand; set by hand, it
@@ -528,7 +546,7 @@ static int trees_open(Trees *trees, const char *game_dir)
         char path[MAX_PATH];
         uint32_t count, index;
         FILE *file;
-        snprintf(path, sizeof path, "%s\\supertree%d.tre", game_dir, tree);
+        snprintf(path, sizeof path, "%s" HOST_SEP "supertree%d.tre", game_dir, tree);
         file = fopen(path, "rb");
         if (!file) break;
         trees->files[tree] = file;
@@ -1958,7 +1976,7 @@ static int english_movies_in(Node *node, const char *game_dir)
         if (name && _strnicmp(language, "English\\", 8)) {
             *name++ = 0;
             dot = strrchr(name, '.');
-            snprintf(path, sizeof path, "%s\\data\\video\\%s\\%.*s.xmv", game_dir, language,
+            snprintf(path, sizeof path, "%s" HOST_SEP "data" HOST_SEP "video" HOST_SEP "%s" HOST_SEP "%.*s.xmv", game_dir, language,
                      (int)(dot ? dot - name : (ptrdiff_t)strlen(name)), name);
             if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
                 snprintf(path, sizeof path, MOVIE_PREFIX "English\\%s", name);
@@ -2154,7 +2172,7 @@ static int write_patch(const char *game_dir)
     FILE *file;
 
     memset(files, 0, sizeof files);
-    snprintf(path, sizeof path, "%s\\patch0.tre", game_dir);
+    snprintf(path, sizeof path, "%s" HOST_SEP "patch0.tre", game_dir);
     if (!patch_is_ours(path)) {
         fprintf(stderr, "[VIDEO] %s is not ours; Video Options left out\n", path);
         return 0;
@@ -2278,7 +2296,7 @@ static int write_patch(const char *game_dir)
             buffer_put(&out->data, from_text->data.data + base, from_text->data.size - base);
         }
     used += edit_texts(&trees, &files[EDITED_TEXT], TEXT_EDIT_FILES);
-    snprintf(path, sizeof path, "%s\\patch0.tre", game_dir);
+    snprintf(path, sizeof path, "%s" HOST_SEP "patch0.tre", game_dir);
 
     if (!trees_read(&trees, "data\\history\\history.txt", &files[HISTORY_LIST].data)) goto done;
     while (files[HISTORY_LIST].data.size &&
@@ -2325,11 +2343,17 @@ done:
 static int guest_read(uint32_t va, uint32_t *value)
 {
     if (va < 0x10000u) return 0;
+#ifdef _WIN32
     __try {
         *value = *(volatile uint32_t *)((uintptr_t)va + g_xbox_mem_offset);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return 0;
     }
+#else
+    /* No SEH: only inside guest RAM, the one range always mapped. */
+    if (!vs_guest_ram(va, 4)) return 0;
+    *value = *(volatile uint32_t *)((uintptr_t)va + g_xbox_mem_offset);
+#endif
     return 1;
 }
 
@@ -2338,12 +2362,19 @@ static int guest_name_is(uint32_t va, const char *suffix)
     char name[64];
     size_t n = 0, s = strlen(suffix);
     if (va < 0x10000u) return 0;
+#ifdef _WIN32
     __try {
         const char *text = (const char *)((uintptr_t)va + g_xbox_mem_offset);
         while (n + 1 < sizeof name && text[n]) { name[n] = text[n]; n++; }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return 0;
     }
+#else
+    {
+        const char *text = (const char *)((uintptr_t)va + g_xbox_mem_offset);
+        while (n + 1 < sizeof name && vs_guest_ram(va + (uint32_t)n, 1) && text[n]) { name[n] = text[n]; n++; }
+    }
+#endif
     name[n] = 0;
     return n >= s && !_stricmp(name + n - s, suffix);
 }
@@ -2493,7 +2524,7 @@ static uint32_t *pc_texture(const char *directory, const char *path, uint32_t *w
     uint8_t *data;
     long size;
     FILE *file;
-    snprintf(full, sizeof full, "%s\\data\\Textures\\%s", directory, path);
+    snprintf(full, sizeof full, "%s" HOST_SEP "data" HOST_SEP "Textures" HOST_SEP "%s", directory, path);
     if (!(file = fopen(full, "rb"))) return NULL;
     fseek(file, 0, SEEK_END); size = ftell(file); fseek(file, 0, SEEK_SET);
     data = (uint8_t *)malloc(size > 0 ? (size_t)size : 1);
@@ -2567,10 +2598,15 @@ static int load_pc_icons(void)
 
 static void item_write(uint32_t items, int item, int value)
 {
+#ifdef _WIN32
     __try {
         *(volatile int32_t *)((uintptr_t)(items + 8u * (uint32_t)(item - 1)) + g_xbox_mem_offset) = value;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+#else
+    uint32_t va = items + 8u * (uint32_t)(item - 1);
+    if (vs_guest_ram(va, 4)) *(volatile int32_t *)((uintptr_t)va + g_xbox_mem_offset) = value;
+#endif
 }
 
 static DEVMODEA monitor_mode(void)
@@ -2978,7 +3014,7 @@ static int archive_read(const char *path, Buffer *out)
     char patch[MAX_PATH];
     uint32_t count, index, record[4], key = tree_key(path);
     FILE *file;
-    snprintf(patch, sizeof patch, "%s\\patch0.tre", s_game_dir);
+    snprintf(patch, sizeof patch, "%s" HOST_SEP "patch0.tre", s_game_dir);
     if ((file = fopen(patch, "rb")) != NULL) {
         if (fread(&count, 4, 1, file) == 1 && count < 4096)
             for (index = 0; index < count && fread(record, 16, 1, file) == 1; index++) {
@@ -3142,11 +3178,15 @@ static void collect_prompt(uint32_t actor, MenuPrompt prompts[2])
     if (!guest_read(actor + 0x1E, &visible) || !(visible & 255u) ||
             !guest_read(actor + 0x2E4, &color) || !(color >> 24) ||
             !guest_read(actor + 0x5C, &name_ptr) || !name_ptr) return;
+#ifdef _WIN32
     __try {
         snprintf(name, sizeof name, "%s", (const char *)((uintptr_t)name_ptr + g_xbox_mem_offset));
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return;
     }
+#else
+    if (!vs_guest_string(name, sizeof name, name_ptr)) return;
+#endif
     if (!_stricmp(name, "AButton")) prompts[0].icon = actor;
     else if (!_stricmp(name, "BButton")) prompts[1].icon = actor;
     else if (!_stricmp(name, "TextSelect")) prompts[0].label = actor;
@@ -3196,11 +3236,15 @@ static const OptionRow *option_row(uint32_t actor)
     uint32_t text;
     int i;
     if (!actor || !guest_read(actor + 0x5C, &text)) return NULL;
+#ifdef _WIN32
     __try {
         snprintf(name, sizeof name, "%s", (const char *)((uintptr_t)text + g_xbox_mem_offset));
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return NULL;
     }
+#else
+    if (!vs_guest_string(name, sizeof name, text)) return NULL;
+#endif
     for (i = 0; i < s_option_row_count; i++)
         if (!strcmp(name, s_option_rows[i].name)) return &s_option_rows[i];
     return NULL;
@@ -3583,11 +3627,15 @@ static void scroll_collect(uint32_t screen, int count, int controls)
     if (!guest_read(screen + 0x9C, &actor)) return;
     for (n = 0; actor && n < 2048 && s_scroll_count < COUNT(s_scroll); n++, actor = next_actor(actor)) {
         if (!guest_read(actor + 0x5C, &text) || text < 0x10000u) continue;
+#ifdef _WIN32
         __try {
             snprintf(name, sizeof name, "%s", (const char *)((uintptr_t)text + g_xbox_mem_offset));
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             continue;
         }
+#else
+        if (!vs_guest_string(name, sizeof name, text)) continue;
+#endif
         for (k = 0; k < count; k++) {
             const char *key = controls ? k_binds[k].key : k_settings[k].key;
             size_t length = strlen(key);

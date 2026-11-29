@@ -6,11 +6,11 @@ README.md; Windows code paths are unchanged here). It uses the fork's D3D11
 GPU renderer on Vulkan through DXVK-native, vkd3d-shader to compile its
 shaders, SDL2 for the window, sound and input, and the DSP56300 audio engine.
 
-Status: plays through menus, saves and levels. On the development laptop
-(Ryzen 5 with integrated Radeon graphics) the Chapter 1 jungle holds the
-60 fps cap at render scale 1 (about 170 fps uncapped). Not yet available on
-Linux: the enhanced Options menu (Video, PC Controls), native ISO import
-(use an extracted disc), and Codex's noted sky gap in some views.
+Status: plays through menus, saves and levels, with the enhanced Options menu
+(Video Options, PC Controls, PC Settings, Sound's Resampling) and disc image
+import. On the development laptop (Ryzen 5 with integrated Radeon graphics)
+the Chapter 1 jungle holds the 60 fps cap at 480p with the menu's default
+enhancements (about 170 fps uncapped).
 
 ## Playing a release
 
@@ -23,30 +23,36 @@ SDL2 and OpenSSL 3. On Ubuntu or Debian:
 sudo apt install libsdl2-2.0-0 libssl3 mesa-vulkan-drivers python3
 ```
 
-Extract the release and point it at an extracted USA disc (the folder with
-`default.xbe`):
+Extract the release and point it at your USA disc: the extracted folder (the
+one with `default.xbe`) or a disc image of it (`.iso` or `.xiso`):
 
 ```sh
 tar xf EvolutionRecomp-linux-x86_64-*.tar.gz
 cd EvolutionRecomp-linux-x86_64-*/
 ./play.sh "/path/to/Turok - Evolution (USA)"
+./play.sh "/path/to/Turok - Evolution (USA).iso"
 ```
 
-`play.sh` also starts without the folder argument. It then uses, in order:
-- `RECOMP_DISC`
-- the folder from its last run
-- a disc folder next to `play.sh`
-- a folder picker (kdialog or zenity)
+A disc image is checked (its `default.xbe` must be the USA release's) and
+imported once into `~/.local/share/evolutionrecomp/linux-native/disc-files`
+(about 2.3 GB); later runs use that copy while the image file is unchanged.
 
-It remembers the folder in `~/.config/evolutionrecomp/linux-disc-path`. Each
+`play.sh` also starts without the disc argument. It then uses, in order:
+- `RECOMP_DISC`
+- the disc from its last run
+- a disc folder or image next to `play.sh`
+- a folder picker (kdialog or zenity): the disc folder, or the folder that
+  holds the image
+
+It remembers the disc in `~/.config/evolutionrecomp/linux-disc-path`. Each
 run writes its output to `turok_linux.log` beside `play.sh`, and a start-up
 error is shown in a dialog when there is no terminal.
 
 ### Steam Deck / SteamOS
 
 1. In Desktop Mode, extract the release (for example to `~/Games`).
-2. Put the extracted disc folder inside the release folder, or double-click
-   `play.sh` once and choose the disc folder.
+2. Put the extracted disc folder or its `.iso` inside the release folder, or
+   double-click `play.sh` once and choose the folder holding either.
 3. To play in Game Mode, add `play.sh` to Steam as a non-Steam game (Steam,
    Games, Add a Non-Steam Game, Browse, and set the file type to All Files
    to see `play.sh`). Don't force a compatibility tool
@@ -129,19 +135,30 @@ Settings > Mouse & Touchpad > "Disable while typing" stops a touchpad from
 turning while a movement key is held. `RECOMP_KBM=0` returns to the simple
 keyboard pad (`RECOMP_KEYBOARD`): keypad 8/2/4/6 move, I/J/K/L look.
 
-The enhanced Windows settings menu (Options > PC Controls, Video) is not yet
-available. Closing the window exits the game.
+Use Options > PC Controls to change keyboard and mouse bindings. Closing the
+window exits the game.
 
 ## Settings
 
-Set these in front of the launch command, for example
+Most settings are in the game's own Options menu, as on Windows: Video
+Options (resolution, aspect, frame limit, anisotropy, anti-aliasing, draw
+distance, shadows, lighting), PC Controls (keyboard and mouse bindings), PC
+Settings and Sound Options (output, resampling). Changes apply at once and
+are kept in `~/.config/evolutionrecomp/turok_settings.ini` (separate from the
+Windows file; `RECOMP_SETTINGS_INI` names another). Resolution starts at 480p
+on Linux; raise it on a stronger GPU. The menu pages are made at start-up from
+your disc into the Linux disc view's `patch0.tre`.
+
+Environment variables set by hand still win over the menu at start-up. Set
+them in front of the launch command, for example
 `RECOMP_RENDER_SCALE=2 ./play.sh "/path/to/disc"`:
 
 | Variable | Effect |
 |----------|--------|
-| `RECOMP_RENDER_SCALE=<n>` | Internal resolution multiple (launcher default 1; 2 or more is sharper and needs a stronger GPU) |
+| `RECOMP_RENDER_SCALE=<n>` | Internal resolution multiple, overriding Video Options > Resolution (1 is 480p) |
 | `RECOMP_FPS_CAP=0` | No 60 fps cap (`=<hz>` for a fixed rate) |
-| `RECOMP_APU_RESAMPLE=high` | Higher quality sound resampling, the Windows Resampling option (about three times the audio CPU; default `fast`) |
+| `RECOMP_APU_RESAMPLE=high` | Higher quality sound resampling, overriding Sound Options > Resampling (about three times the audio CPU) |
+| `RECOMP_VIDEO_OPTIONS=0` | The console's own menus, without the added pages |
 | `RECOMP_KBM_SENS=<n>` | Mouse counts for a full turn rate (default 80, lower is faster) |
 | `RECOMP_KBM_INVERT_Y=1` | Invert looking up and down |
 | `RECOMP_FPS_LOG=5` | Log the frame rate every 5 seconds |

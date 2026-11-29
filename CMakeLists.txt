@@ -77,7 +77,9 @@ set(GAME_SOURCES
     # src/custom_renderer.c
 )
 
-if(WIN32)
+# The enhanced Options menu drives the fork's D3D11 renderer: Windows, and the
+# Linux GPU build (DXVK). The CPU renderer keeps the console's menus.
+if(WIN32 OR XBOXRECOMP_GPU_NATIVE)
     list(APPEND GAME_SOURCES src/video_settings.c)
 else()
     list(APPEND GAME_SOURCES src/video_settings_cpu.c)
@@ -152,6 +154,11 @@ if(WIN32)
 else()
     find_package(OpenSSL REQUIRED)
     target_link_libraries(${PROJECT_NAME} PRIVATE ${CMAKE_DL_LIBS} m OpenSSL::Crypto)
+    if(XBOXRECOMP_GPU_NATIVE)
+        # video_settings_posix.h: the monitor's mode.
+        find_package(SDL2 REQUIRED)
+        target_link_libraries(${PROJECT_NAME} PRIVATE SDL2::SDL2)
+    endif()
     set_target_properties(${PROJECT_NAME} PROPERTIES ENABLE_EXPORTS ON)
 endif()
 

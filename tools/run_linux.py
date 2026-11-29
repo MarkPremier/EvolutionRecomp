@@ -1,15 +1,185 @@
 #!/usr/bin/env python3
-"""Run the native CPU port with its own disc view and saves."""
+"""Run the native Linux port with its own disc view and saves.
+
+The disc is an extracted USA disc (the folder that holds default.xbe) or a disc
+image of it (.iso or .xiso), which is extracted once into the state directory.
+"""
 import argparse
+import hashlib
 import os
 from pathlib import Path
+import shutil
+import struct
 import sys
+
+# The recompiled code is the USA release's default.xbe (game_files.c).
+USA_XBE_SHA1 = "25e1d77b216a2e557d7a5de6266cda64ae62627b"
+NAMES = ["default.xbe", "Game.txt", *(f"supertree{i}.tre" for i in range(6)), "Data"]
+SECTOR = 2048
+# Where the XDVDFS filesystem starts: an .xiso (0), a full Xbox game disc
+# image (0x18300000), and the other layouts game_files.c accepts.
+IMAGE_BASES = (0, 0x18300000, 0xFD90000, 0x2080000)
+
+
+class ImageError(Exception):
+    pass
+
+
+class XboxImage:
+    """An XDVDFS disc image: 2048-byte sectors, the volume descriptor at
+    sector 32 ("MICROSOFT*XBOX*MEDIA", then the root directory's sector and
+    size). A directory is a binary tree of entries: left and right child
+    offsets in 4-byte units (0 for none; 0xFFFF padding), the start sector,
+    the size, attributes (0x10 a directory) and the name."""
+
+    def __init__(self, path):
+        self.file = open(path, "rb")
+        self.size = os.fstat(self.file.fileno()).st_size
+        for base in IMAGE_BASES:
+            # A smaller image can still use one of the later layouts. Do
+            # not let an out-of-range probe stop the remaining candidates.
+            if base + 32 * SECTOR + 28 > self.size:
+                continue
+            self.base = base
+            if self.read(32 * SECTOR, 20) == b"MICROSOFT*XBOX*MEDIA":
+                self.root = struct.unpack("<II", self.read(32 * SECTOR + 20, 8))
+                return
+        self.file.close()
+        raise ImageError("not an Xbox disc image (no XDVDFS volume)")
+
+    def close(self):
+        self.file.close()
+
+    def read(self, offset, size):
+        self.file.seek(self.base + offset)
+        data = self.file.read(size)
+        if len(data) != size:
+            raise ImageError("the image ends early (incomplete download?)")
+        return data
+
+    def table(self, sector, size):
+        if size > 64 << 20:
+            raise ImageError("a directory table is implausibly large")
+        return self.read(sector * SECTOR, (size + SECTOR - 1) // SECTOR * SECTOR) if size else b""
+
+    def entries(self, sector, size):
+        """A directory's entries: (name, sector, size, is_directory)."""
+        table = self.table(sector, size)
+        out, pending, seen = [], [0] if table else [], set()
+        while pending:
+            offset = pending.pop()
+            if offset in seen or offset + 14 > len(table):
+                continue
+            seen.add(offset)
+            left, right, start, length, attributes, name_length = struct.unpack_from("<HHIIBB", table, offset)
+            if left == 0xFFFF:
+                continue
+            name = table[offset + 14:offset + 14 + name_length].decode("latin-1")
+            # One path part, nothing that climbs out of the folder.
+            if (not name or name in (".", "..") or any(c in name for c in "\\/:") or
+                    any(ord(c) < 32 for c in name)):
+                raise ImageError(f"bad file name in the image: {name!r}")
+            out.append((name, start, length, bool(attributes & 0x10)))
+            if left:
+                pending.append(left * 4)
+            if right:
+                pending.append(right * 4)
+        return out
+
+    def copy(self, sector, size, destination, progress):
+        with open(destination, "wb") as out:
+            self.file.seek(self.base + sector * SECTOR)
+            left = size
+            while left:
+                chunk = self.file.read(min(left, 4 << 20))
+                if not chunk:
+                    raise ImageError("the image ends early (incomplete download?)")
+                out.write(chunk)
+                left -= len(chunk)
+                progress(len(chunk))
+
+
+def tree_size(image, entries):
+    total = 0
+    for _, sector, size, directory in entries:
+        total += tree_size(image, image.entries(sector, size)) if directory else size
+    return total
+
+
+def extract_tree(image, entries, folder, progress):
+    folder.mkdir()
+    for name, sector, size, directory in entries:
+        if directory:
+            extract_tree(image, image.entries(sector, size), folder / name, progress)
+        else:
+            image.copy(sector, size, folder / name, progress)
+
+
+def import_image(path, state):
+    """The disc files of a USA disc image, extracted once into
+    <state>/disc-files (only what the game reads). Reused while the image is
+    the same file (path, size and time)."""
+    target = state / "disc-files"
+    stamp = target / ".imported-from"
+    info = path.stat()
+    identity = f"{path}\n{info.st_size}\n{int(info.st_mtime)}\n"
+    if stamp.is_file() and stamp.read_text() == identity:
+        return target
+
+    print(f"Reading disc image {path}", flush=True)
+    image = XboxImage(path)
+    try:
+        root = {name.lower(): entry for entry in image.entries(*image.root) for name in [entry[0]]}
+        wanted = []
+        for name in NAMES:
+            entry = root.get(name.lower())
+            if not entry:
+                raise ImageError(f"the image has no {name}: not a Turok: Evolution disc")
+            wanted.append(entry)
+        _, sector, size, _ = root["default.xbe"]
+        if size > 64 << 20 or hashlib.sha1(image.read(sector * SECTOR, size)).hexdigest() != USA_XBE_SHA1:
+            raise ImageError("this image is not the USA release of Turok: Evolution "
+                             "(its default.xbe differs; the port needs the USA disc)")
+        total = tree_size(image, wanted)
+        state.mkdir(parents=True, exist_ok=True)
+        free = shutil.disk_usage(state).free
+        if free < total + (256 << 20):
+            raise ImageError(f"not enough disk space to import it: needs {total / 2**30:.1f} GB "
+                             f"in {state}, {free / 2**30:.1f} GB free")
+        partial = state / "disc-files.partial"
+        shutil.rmtree(partial, ignore_errors=True)
+        done, shown = 0, -1
+
+        def progress(count):
+            nonlocal done, shown
+            done += count
+            percent = done * 100 // max(total, 1)
+            if percent // 5 != shown // 5:
+                shown = percent
+                print(f"Importing the disc image: {percent}%", flush=True)
+
+        print(f"Importing {total / 2**30:.1f} GB into {target} (once)", flush=True)
+        partial.mkdir()
+        for name, sector, size, directory in wanted:
+            if directory:
+                extract_tree(image, image.entries(sector, size), partial / name, progress)
+            else:
+                image.copy(sector, size, partial / name, progress)
+        (partial / ".imported-from").write_text(identity)
+        if target.exists():
+            shutil.rmtree(target)
+        partial.rename(target)
+        print("Disc image imported.", flush=True)
+        return target
+    finally:
+        image.close()
 
 
 def main():
     repo = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("game_dir", type=Path, help="extracted USA disc directory")
+    parser.add_argument("game_dir", type=Path,
+                        help="extracted USA disc directory, or a disc image (.iso/.xiso) of it")
     parser.add_argument("--executable", type=Path,
                         default=repo / "build/linux-native/turok_evolution")
     parser.add_argument("--state-dir", type=Path,
@@ -20,10 +190,14 @@ def main():
     data_home = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
     state = (args.state_dir or data_home / "evolutionrecomp/linux-native").expanduser().resolve()
     executable = args.executable.expanduser().resolve()
-    names = ["default.xbe", "Game.txt", *(f"supertree{i}.tre" for i in range(6)), "Data"]
+    if source.is_file():
+        try:
+            source = import_image(source, state)
+        except (ImageError, OSError) as error:
+            parser.error(f"cannot use the disc image {source}: {error}")
     try:
         entries = {p.name.lower(): p for p in source.iterdir()}
-        files = {name: entries[name.lower()] for name in names}
+        files = {name: entries[name.lower()] for name in NAMES}
     except (OSError, KeyError) as error:
         parser.error(f"incomplete extracted disc at {source}: {error}")
     if not args.prepare_only and not os.access(executable, os.X_OK):
@@ -46,7 +220,8 @@ def main():
             parser.error(f"expected a managed symlink: {link}")
         link.symlink_to(target, target_is_directory=target.is_dir())
     # Only original disc assets enter this view. The Windows settings patch,
-    # TDATA and UDATA are never linked or modified.
+    # TDATA and UDATA are never linked or modified (the Options menu writes
+    # the Linux build's own patch0.tre here).
     for name in ("TDATA", "UDATA"):
         path = view / name
         if path.is_symlink():
@@ -56,13 +231,9 @@ def main():
     environment["XDG_DATA_HOME"] = str(state / "runtime")
     environment.setdefault("RECOMP_KEYBOARD", "1")
     environment.setdefault("RECOMP_USB_PADS", "1")
-    # The GPU renderer's automatic render scale follows the monitor: 4x on a
-    # 2256x1504 laptop panel, which saturated the integrated Radeon (title
-    # screen ~4 fps). With the straight-line combiner shaders the first level
-    # holds the 60 fps cap at scale 1 (GPU about half busy; ~170 fps
-    # uncapped) and at scale 2 (GPU ~96% busy, so busier scenes drop). Set
-    # RECOMP_RENDER_SCALE to override.
-    environment.setdefault("RECOMP_RENDER_SCALE", "1")
+    # The render scale is the Options menu's Video Options > Resolution
+    # (480p until one is chosen on Linux; turok_settings.ini keeps it).
+    # RECOMP_RENDER_SCALE set by hand still overrides it.
     print(f"Linux disc view and saves: {view}", flush=True)
     if args.prepare_only:
         return 0

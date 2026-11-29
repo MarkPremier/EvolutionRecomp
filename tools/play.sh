@@ -1,12 +1,14 @@
 #!/bin/bash
 # Play Turok: Evolution (native Linux build).
 #
-#   ./play.sh ["/path/to/Turok - Evolution (USA)"] [run_linux.py options]
+#   ./play.sh ["/path/to/Turok - Evolution (USA)" or a disc image] [run_linux.py options]
 #
-# The disc is an extracted USA disc: the folder that holds default.xbe. Without
-# one on the command line, play.sh uses, in order: RECOMP_DISC, the folder it
-# used last time, a disc folder next to play.sh, or a folder picker. So it
-# also works when double-clicked or added to Steam as a non-Steam game.
+# The disc is an extracted USA disc (the folder that holds default.xbe) or a
+# disc image of it (.iso or .xiso, imported once by run_linux.py). Without one
+# on the command line, play.sh uses, in order: RECOMP_DISC, the disc it used
+# last time, a disc folder or image next to play.sh, or a folder picker (the
+# folder holding either). So it also works when double-clicked or added to
+# Steam as a non-Steam game.
 # Settings go in front, e.g. RECOMP_RENDER_SCALE=2 ./play.sh. See LINUX.md.
 # Each run's output goes to turok_linux.log beside play.sh.
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -44,22 +46,31 @@ fail() {
     exit 1
 }
 
-# The folder itself if it holds default.xbe (any case), else a folder one
-# level down that does, so picking the folder above the disc also works.
+# A disc image itself; else the folder if it holds default.xbe (any case), a
+# folder one level down that does, or a disc image in either -- so picking the
+# folder above the disc, or the one holding the image, also works.
 find_disc() {
     local dir="$1" sub
+    case "${dir,,}" in
+        *.iso|*.xiso) [ -f "$dir" ] && { (cd "$(dirname "$dir")" && printf '%s/%s\n' "$(pwd)" "$(basename "$dir")"); return 0; } ;;
+    esac
     [ -d "$dir" ] || return 1
     if [ -n "$(find -L "$dir" -maxdepth 1 -iname default.xbe -print -quit 2>/dev/null)" ]; then
         (cd "$dir" && pwd)
         return 0
     fi
     sub="$(find -L "$dir" -mindepth 2 -maxdepth 2 -iname default.xbe -print -quit 2>/dev/null)"
-    [ -n "$sub" ] || return 1
+    if [ -z "$sub" ]; then
+        sub="$(find -L "$dir" -maxdepth 2 -type f \( -iname '*.iso' -o -iname '*.xiso' \) -print -quit 2>/dev/null)"
+        [ -n "$sub" ] || return 1
+        (cd "$(dirname "$sub")" && printf '%s/%s\n' "$(pwd)" "$(basename "$sub")")
+        return 0
+    fi
     (cd "$(dirname "$sub")" && pwd)
 }
 
 pick_folder() {
-    local prompt="Choose the extracted Turok: Evolution (USA) disc folder (it holds default.xbe)"
+    local prompt="Choose the Turok: Evolution (USA) disc folder (it holds default.xbe) or the folder with its .iso"
     if command -v kdialog >/dev/null; then
         kdialog --title "$prompt" --getexistingdirectory "$HOME"
     elif command -v zenity >/dev/null; then
@@ -71,10 +82,10 @@ pick_folder() {
 
 disc=""
 if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then
-    disc="$(find_disc "$1")" || fail "No default.xbe in \"$1\". Give the extracted USA disc folder (the one that holds default.xbe)."
+    disc="$(find_disc "$1")" || fail "No default.xbe or disc image in \"$1\". Give the extracted USA disc folder (the one that holds default.xbe) or its .iso."
     shift
 elif [ -n "${RECOMP_DISC:-}" ]; then
-    disc="$(find_disc "$RECOMP_DISC")" || fail "No default.xbe in RECOMP_DISC=\"$RECOMP_DISC\"."
+    disc="$(find_disc "$RECOMP_DISC")" || fail "No default.xbe or disc image in RECOMP_DISC=\"$RECOMP_DISC\"."
 elif [ -f "$saved" ] && disc="$(find_disc "$(cat "$saved")")"; then
     :
 elif disc="$(find_disc "$here")"; then
@@ -85,11 +96,19 @@ else
     if [ -z "$choice" ]; then
         command -v kdialog >/dev/null || command -v zenity >/dev/null ||
             fail "No disc folder given. Run: ./play.sh \"/path/to/Turok - Evolution (USA)\""
-        fail "No disc folder chosen. Run play.sh again and choose the extracted USA disc folder (the one that holds default.xbe)."
+        fail "No disc folder chosen. Run play.sh again and choose the extracted USA disc folder (the one that holds default.xbe) or the folder with its .iso."
     fi
-    disc="$(find_disc "$choice")" || fail "No default.xbe in \"$choice\". Choose the extracted USA disc folder (the one that holds default.xbe)."
+    disc="$(find_disc "$choice")" || fail "No default.xbe or disc image in \"$choice\". Choose the extracted USA disc folder (the one that holds default.xbe) or the folder with its .iso."
 fi
 echo "disc: $disc"
+# A disc image is imported once (a minute or two); say so when there is no
+# terminal to show the progress.
+if [ -f "$disc" ] && [ "$interactive" = 0 ]; then
+    msg="Importing the disc image once; the game starts when it is done."
+    if command -v kdialog >/dev/null; then kdialog --title "$title" --passivepopup "$msg" 15 &
+    elif command -v notify-send >/dev/null; then notify-send "$title" "$msg"
+    fi
+fi
 mkdir -p "$config_dir" && printf '%s\n' "$disc" > "$saved"
 
 command -v python3 >/dev/null || fail "python3 is not installed."
