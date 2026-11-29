@@ -49,20 +49,7 @@ install -m 644 "$deps/dxvk/LICENSE" "$stage/licenses/DXVK-LICENSE"
 install -m 644 "$deps/vkd3d-release-1.19/COPYING" "$stage/licenses/vkd3d-COPYING"
 install -m 644 "$deps/vkd3d-release-1.19/LICENSE" "$stage/licenses/vkd3d-LICENSE"
 
-cat > "$stage/play.sh" <<'EOF'
-#!/bin/bash
-# Play Turok: Evolution (native Linux build).
-#   ./play.sh "/path/to/Turok - Evolution (USA)"
-# The folder is an extracted USA disc (it holds default.xbe). Settings go in
-# front, e.g. RECOMP_RENDER_SCALE=2 ./play.sh "...". See LINUX.md.
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [ $# -lt 1 ]; then
-    echo "usage: $0 \"/path/to/Turok - Evolution (USA)\"" >&2
-    exit 2
-fi
-exec python3 "$here/run_linux.py" --executable "$here/turok_evolution" "$@"
-EOF
-chmod 755 "$stage/play.sh"
+install -m 755 "$repo/tools/play.sh" "$stage/play.sh"
 
 cat > "$stage/THIRD_PARTY.md" <<EOF
 # Third-party components

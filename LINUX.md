@@ -32,6 +32,28 @@ cd EvolutionRecomp-linux-x86_64-*/
 ./play.sh "/path/to/Turok - Evolution (USA)"
 ```
 
+`play.sh` also starts without the folder argument. It then uses, in order:
+- `RECOMP_DISC`
+- the folder from its last run
+- a disc folder next to `play.sh`
+- a folder picker (kdialog or zenity)
+
+It remembers the folder in `~/.config/evolutionrecomp/linux-disc-path`. Each
+run writes its output to `turok_linux.log` beside `play.sh`, and a start-up
+error is shown in a dialog when there is no terminal.
+
+### Steam Deck / SteamOS
+
+1. In Desktop Mode, extract the release (for example to `~/Games`).
+2. Put the extracted disc folder inside the release folder, or double-click
+   `play.sh` once and choose the disc folder.
+3. To play in Game Mode, add `play.sh` to Steam as a non-Steam game (Steam,
+   Games, Add a Non-Steam Game, Browse, and set the file type to All Files
+   to see `play.sh`). Don't force a compatibility tool
+   (Proton) on it: it is a native Linux program.
+
+If it doesn't start, send `turok_linux.log`.
+
 Saves, the shader cache and a disc view of symlinks go to
 `~/.local/share/evolutionrecomp/linux-native`, apart from any Windows saves.
 The first visit to an area may hitch briefly while shaders compile; later
