@@ -655,6 +655,6 @@ int game_files_locate(const char *build_dir, char *dir, size_t size)
 
 void game_files_movies(const char *game_dir)
 {
-    (void)game_dir;  /* Disc images and supplemental movie extraction are Windows-only. */
+    (void)game_dir;  /* The Linux launcher prepares the disc and optional story movies. */
 }
 #endif

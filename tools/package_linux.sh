@@ -48,6 +48,7 @@ install -m 644 "$repo/LINUX.md" "$stage/LINUX.md"
 install -m 644 "$deps/dxvk/LICENSE" "$stage/licenses/DXVK-LICENSE"
 install -m 644 "$deps/vkd3d-release-1.19/COPYING" "$stage/licenses/vkd3d-COPYING"
 install -m 644 "$deps/vkd3d-release-1.19/LICENSE" "$stage/licenses/vkd3d-LICENSE"
+install -m 644 "$repo/tools/vkd3d-1.19-conservative-depth.patch" "$stage/licenses/"
 
 install -m 755 "$repo/tools/play.sh" "$stage/play.sh"
 install -m 755 "$repo/tools/install_linux_desktop.py" "$stage/install_linux_desktop.py"
@@ -63,6 +64,7 @@ cat > "$stage/THIRD_PARTY.md" <<EOF
   licenses/vkd3d-COPYING and licenses/vkd3d-LICENSE. Dynamically linked; you
   may replace it with your own build of the same interface.
   Source: https://gitlab.winehq.org/wine/vkd3d (tag vkd3d-1.19)
+  Optional conservative-depth compiler patch: licenses/vkd3d-1.19-conservative-depth.patch.
 
 The game data is not included: play needs your own copy of the disc.
 EOF

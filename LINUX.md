@@ -37,6 +37,17 @@ A disc image is checked (its `default.xbe` must be the USA release's) and
 imported once into `~/.local/share/evolutionrecomp/linux-native/disc-files`
 (about 2.3 GB); later runs use that copy while the image file is unchanged.
 
+The USA disc has English story movies. To add other languages from your
+European Xbox disc image, pass `--movies-iso` after the USA disc path or set
+`RECOMP_MOVIES_ISO` in your launch environment:
+
+```sh
+./play.sh "/path/to/USA.xiso" --movies-iso "/path/to/Europe.xiso"
+```
+
+The launcher caches the additional movies in its Linux state directory and
+leaves the original disc files in place.
+
 `play.sh` also starts without the disc argument. It then uses, in order:
 - `RECOMP_DISC`
 - the disc from its last run
@@ -85,7 +96,7 @@ the XBE, not kept in the repository). Packages (Ubuntu 24.04):
 
 ```sh
 sudo apt install build-essential cmake pkg-config libsdl2-dev libssl-dev \
-    libvulkan-dev meson ninja-build glslang-tools bison flex libjson-perl python3
+    libvulkan-dev spirv-headers meson ninja-build glslang-tools bison flex libjson-perl patch python3
 ```
 
 Build DXVK-native (v3.2) and vkd3d 1.19 into a local prefix, then the game:
@@ -94,6 +105,7 @@ Build DXVK-native (v3.2) and vkd3d 1.19 into a local prefix, then the game:
 PREFIX=$PWD/../deps/native
 meson setup ../deps/build-dxvk ../deps/dxvk --buildtype release --prefix "$PREFIX"
 ninja -C ../deps/build-dxvk install
+patch -d ../deps/vkd3d-release-1.19 -p1 < tools/vkd3d-1.19-conservative-depth.patch
 (mkdir -p ../deps/build-vkd3d && cd ../deps/build-vkd3d && \
  ../vkd3d-release-1.19/configure --prefix="$PREFIX" --disable-tests --disable-demos \
      --without-opengl --without-xcb --without-spirv-tools && make -j6 install)
@@ -104,6 +116,10 @@ cmake -S . -B build/linux-native -DCMAKE_BUILD_TYPE=Release -DXBOXRECOMP_GPU_NAT
 cmake --build build/linux-native --parallel 6
 python3 tools/run_linux.py "/path/to/Turok - Evolution (USA)"
 ```
+
+Apply the vkd3d patch once before building the compiler. It lets the renderer
+reject hidden pixels earlier in supported draws, such as layered foliage.
+The game detects support at runtime and also works with an unpatched compiler.
 
 `tools/package_linux.sh <version>` builds a release tarball (binary, the
 DXVK and vkd3d libraries beside it in `lib/`, launcher and licenses).
@@ -124,6 +140,8 @@ with `--state-dir`, or use `--executable` for a binary built elsewhere.
 Keyboard and mouse play as in the Windows build (`RECOMP_KBM`, on by
 default), merged onto player one, so a controller keeps working beside them.
 An SDL-compatible controller can be connected before or during play.
+The launcher exposes four controller ports for split-screen. Set
+`RECOMP_USB_PADS=1` to expose a single port.
 
 Click in the window to capture the mouse (or touchpad): the pointer hides and
 turns the view. Alt+Esc, or switching to another window, releases it; click
@@ -170,6 +188,12 @@ are kept in `~/.config/evolutionrecomp/turok_settings.ini` (separate from the
 Windows file; `RECOMP_SETTINGS_INI` names another). Resolution starts at 480p
 on Linux; raise it on a stronger GPU. The menu pages are made at start-up from
 your disc into the Linux disc view's `patch0.tre`.
+
+Sound Options > Audio out takes effect at the next start. Linux supports
+stereo, mono and 5.1/7.1 PCM. Surround falls back to a layout that SDL can
+open on the current output. Auto uses the device's advertised layout if SDL
+can query it, otherwise stereo. Video Options offers standard temporal AA.
+An existing Linux `dlaa` setting loads as standard temporal AA.
 
 Environment variables set by hand still win over the menu at start-up. Set
 them in front of the launch command, for example

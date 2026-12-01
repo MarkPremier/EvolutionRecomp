@@ -35,6 +35,7 @@
 #define HOST_SEP "\\"
 #else
 #include "video_settings_posix.h"   /* the Linux GPU build */
+#include "kernel/kernel.h"
 #define HOST_SEP "/"
 #endif
 #include <ctype.h>
@@ -140,7 +141,12 @@ static const char *const k_look_limits[] = {"original", "extended"};
 /* Temporal AA: off, the recompilation's own ("on", kept from when it was a
  * switch), or "dlaa": NVIDIA DLSS as DLAA, anti-aliasing at native resolution,
  * not an upscaler -- named so (dlss_bridge.dll; nv2a_gpu_set_taa). */
-static const char *const k_taa_modes[] = {"off", "on", "dlaa"};
+static const char *const k_taa_modes[] = {
+    "off", "on",
+#ifdef _WIN32
+    "dlaa",
+#endif
+};
 /* 3D width: the 3D view at the game's double width (as the console draws
  * it: two samples per pixel across, squeezed to the screen) or at the
  * screen's width, for about half the GPU's work -- the render scale, MSAA
@@ -420,6 +426,10 @@ void video_settings_load(void)
         if (!*text && s == SET_LIGHTING)
             GetPrivateProfileStringA("video", "character_lighting", "", text, sizeof text, s_ini_path);
         s_values[s] = value_index(s, text);
+#ifndef _WIN32
+        /* Older Linux builds accepted DLAA and rendered with ordinary TAA. */
+        if (s == SET_TAA && !_stricmp(text, "dlaa")) s_values[s] = 1;
+#endif
         /* Files from before the values were words. */
         if (s_values[s] < 0 && *text && s == SET_RESOLUTION) s_values[s] = resolution_from_scale(text);
         if (s_values[s] < 0 && *text && (s == SET_DISPLAY || s == SET_VSYNC)) s_values[s] = atoi(text) != 0;
@@ -445,6 +455,13 @@ void video_settings_load(void)
     env = getenv("RECOMP_VSYNC");
     if (env && *env) s_values[SET_VSYNC] = atoi(env) > 0;
     else _putenv_s("RECOMP_VSYNC", s_values[SET_VSYNC] ? "1" : "0");
+#ifndef _WIN32
+    env = getenv("RECOMP_TAA");
+    if (env && *env) {
+        s_values[SET_TAA] = atoi(env) > 0;
+        _putenv_s("RECOMP_TAA", s_values[SET_TAA] ? "1" : "0");
+    }
+#endif
 
     fprintf(stderr, "[VIDEO] settings %s:", s_ini_path);
     for (s = 0; s < SETTING_COUNT; s++)
@@ -1976,9 +1993,17 @@ static int english_movies_in(Node *node, const char *game_dir)
         if (name && _strnicmp(language, "English\\", 8)) {
             *name++ = 0;
             dot = strrchr(name, '.');
-            snprintf(path, sizeof path, "%s" HOST_SEP "data" HOST_SEP "video" HOST_SEP "%s" HOST_SEP "%.*s.xmv", game_dir, language,
-                     (int)(dot ? dot - name : (ptrdiff_t)strlen(name)), name);
-            if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
+            int stem = (int)(dot ? dot - name : (ptrdiff_t)strlen(name));
+#ifdef _WIN32
+            snprintf(path, sizeof path, "%s\\data\\video\\%s\\%.*s.xmv", game_dir, language, stem, name);
+            int found = GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+#else
+            char relative[MAX_PATH];
+            snprintf(relative, sizeof relative, "Data/Video/%s/%.*s.xmv", language, stem, name);
+            int found = xbox_translate_path(relative, path, sizeof path) &&
+                        GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+#endif
+            if (!found) {
                 snprintf(path, sizeof path, MOVIE_PREFIX "English\\%s", name);
                 set_text(node, path);
                 changed++;
