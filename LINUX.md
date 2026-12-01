@@ -58,7 +58,12 @@ error is shown in a dialog when there is no terminal.
    to see `play.sh`). Don't force a compatibility tool
    (Proton) on it: it is a native Linux program.
 
-If it doesn't start, send `turok_linux.log`.
+The Deck's controls reach the game through Steam Input's virtual gamepad.
+In Desktop Mode, Steam maps them to keyboard and mouse until you choose a
+gamepad layout for them. A real controller plugged in takes player one.
+
+If it doesn't start, or the controls don't respond, send `turok_linux.log`
+(its `[PAD]` lines list the controllers the game found).
 
 Saves, the shader cache and a disc view of symlinks go to
 `~/.local/share/evolutionrecomp/linux-native`, apart from any Windows saves.
