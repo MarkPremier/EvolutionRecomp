@@ -48,6 +48,11 @@ It remembers the disc in `~/.config/evolutionrecomp/linux-disc-path`. Each
 run writes its output to `turok_linux.log` beside `play.sh`, and a start-up
 error is shown in a dialog when there is no terminal.
 
+For an applications-menu entry and icon, run
+`python3 install_linux_desktop.py` in the release folder (or
+`python3 tools/install_linux_desktop.py` from a source checkout). It installs
+only for your user. Keep the release folder in place after installing it.
+
 ### Steam Deck / SteamOS
 
 1. In Desktop Mode, extract the release (for example to `~/Games`).
@@ -93,13 +98,19 @@ ninja -C ../deps/build-dxvk install
  ../vkd3d-release-1.19/configure --prefix="$PREFIX" --disable-tests --disable-demos \
      --without-opengl --without-xcb --without-spirv-tools && make -j6 install)
 export PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig:$PREFIX/lib/x86_64-linux-gnu/pkgconfig
-cmake -S . -B build/linux-native -DCMAKE_BUILD_TYPE=Release -DXBOXRECOMP_GPU_NATIVE=ON
+# Use the recompiler's Python environment (requires capstone).
+python3 tools/generate_native.py "/path/to/Turok - Evolution (USA)/default.xbe"
+cmake -S . -B build/linux-native -DCMAKE_BUILD_TYPE=Release -DXBOXRECOMP_GPU_NATIVE=ON -DRECOMP_REQUIRE_LIFTED=ON
 cmake --build build/linux-native --parallel 6
 python3 tools/run_linux.py "/path/to/Turok - Evolution (USA)"
 ```
 
 `tools/package_linux.sh <version>` builds a release tarball (binary, the
 DXVK and vkd3d libraries beside it in `lib/`, launcher and licenses).
+It requires all 104 native function lifts. These are regenerated from your
+USA XBE, like the ordinary guest C, and are excluded from git. Set
+`RECOMP_NATIVE_LIFTED=0` to compare against the ordinary generated functions
+(and `RECOMP_NATIVE_LIGHTING=0` for lighting).
 
 The launcher creates a Linux-only disc view under
 `$XDG_DATA_HOME/evolutionrecomp/linux-native` (normally
@@ -142,6 +153,12 @@ keyboard pad (`RECOMP_KEYBOARD`): keypad 8/2/4/6 move, I/J/K/L look.
 
 Use Options > PC Controls to change keyboard and mouse bindings. Closing the
 window exits the game.
+
+The mouse can point at and click menu rows, including the added Options
+pages; the wheel adjusts a row or scrolls. Entering a menu releases mouse
+capture. Video Options > Display and Alt+Enter toggle desktop fullscreen;
+changing Aspect also fits the window to the selected shape when windowed.
+Fullscreen and maximized windows retain their screen size.
 
 ## Settings
 

@@ -19,7 +19,7 @@ stage="$repo/dist/$name"
 
 export PKG_CONFIG_PATH="$prefix/lib/pkgconfig:$prefix/lib/x86_64-linux-gnu/pkgconfig"
 cmake -S "$repo" -B "$repo/build/linux-release" -DCMAKE_BUILD_TYPE=Release \
-    -DXBOXRECOMP_GPU_NATIVE=ON -DCMAKE_SKIP_BUILD_RPATH=ON \
+    -DXBOXRECOMP_GPU_NATIVE=ON -DRECOMP_REQUIRE_LIFTED=ON -DCMAKE_SKIP_BUILD_RPATH=ON \
     -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON '-DCMAKE_INSTALL_RPATH=$ORIGIN/lib' >/dev/null
 cmake --build "$repo/build/linux-release" --parallel "$(nproc)"
 
@@ -50,6 +50,8 @@ install -m 644 "$deps/vkd3d-release-1.19/COPYING" "$stage/licenses/vkd3d-COPYING
 install -m 644 "$deps/vkd3d-release-1.19/LICENSE" "$stage/licenses/vkd3d-LICENSE"
 
 install -m 755 "$repo/tools/play.sh" "$stage/play.sh"
+install -m 755 "$repo/tools/install_linux_desktop.py" "$stage/install_linux_desktop.py"
+install -m 644 "$repo/tools/evolutionrecomp.svg" "$stage/evolutionrecomp.svg"
 
 cat > "$stage/THIRD_PARTY.md" <<EOF
 # Third-party components

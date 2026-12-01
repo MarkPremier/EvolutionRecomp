@@ -95,6 +95,8 @@ endif()
 # their traced copies, tools/lift_trace.py): like src/recomp/gen, made from the
 # XBE and not kept in the repository. Without them the generated code runs.
 set(RECOMP_LIFTED_DEFINITIONS)
+set(RECOMP_MISSING_LIFTS)
+option(RECOMP_REQUIRE_LIFTED "Require all native functions (generate with tools/generate_native.py)" OFF)
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/native/sub_00036D00.c)
     list(APPEND GAME_SOURCES src/native/sub_00036D00.c)
     list(APPEND RECOMP_LIFTED_DEFINITIONS RECOMP_HAVE_LIFTED_LIGHTING)
@@ -102,6 +104,8 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/native/sub_00036D00.c)
         list(APPEND GAME_SOURCES src/native/sub_00036D00_tracelift.c src/native/sub_00036D00_tracegen.c)
         list(APPEND RECOMP_LIFTED_DEFINITIONS RECOMP_HAVE_LIFT_TRACE)
     endif()
+else()
+    list(APPEND RECOMP_MISSING_LIFTS 00036D00)
 endif()
 
 # Hot leaf functions lifted the same way (recomp_manual.c, "Lifted leaves"):
@@ -120,8 +124,16 @@ foreach(LIFTED_LEAF 00070930 00022ED0 0002FD10 00070DF0
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/native/sub_${LIFTED_LEAF}.c)
         list(APPEND GAME_SOURCES src/native/sub_${LIFTED_LEAF}.c)
         list(APPEND RECOMP_LIFTED_DEFINITIONS RECOMP_HAVE_LIFTED_${LIFTED_LEAF})
+    else()
+        list(APPEND RECOMP_MISSING_LIFTS ${LIFTED_LEAF})
     endif()
 endforeach()
+list(LENGTH RECOMP_MISSING_LIFTS RECOMP_MISSING_LIFT_COUNT)
+if(RECOMP_REQUIRE_LIFTED AND RECOMP_MISSING_LIFT_COUNT)
+    message(FATAL_ERROR "Missing ${RECOMP_MISSING_LIFT_COUNT} native functions. Run your recompiler Python environment's python tools/generate_native.py /path/to/default.xbe before configuring.")
+endif()
+list(LENGTH RECOMP_LIFTED_DEFINITIONS RECOMP_LIFT_COUNT)
+message(STATUS "Native function lifts enabled: ${RECOMP_LIFT_COUNT}; missing: ${RECOMP_MISSING_LIFT_COUNT}")
 
 add_executable(${PROJECT_NAME} WIN32
     ${GAME_SOURCES}

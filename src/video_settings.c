@@ -3450,7 +3450,7 @@ static void press(const char *target, int count)
 static void press_step(void)
 {
     DWORD now = GetTickCount();
-    if (!s_press_count || (long)(now - s_press_next) < 0) return;
+    if (!s_press_count || (int32_t)(now - s_press_next) < 0) return;
     xbox_KbmPulse(s_press_target, PRESS_MS);
     s_press_next = now + 2 * PRESS_MS;
     s_press_count--;
@@ -3548,7 +3548,7 @@ static int pressed_key(void)
 
 static void capture_step(void)
 {
-    int key, expired = (long)(GetTickCount() - s_capture_until) >= 0;
+    int key, expired = (int32_t)(GetTickCount() - s_capture_until) >= 0;
     if (s_capture < 3 && (expired || s_capture_screens != s_menu_screens || !s_in_menu)) {
         controls_show(s_capture_bind, s_capture_old);
         s_capture = 3;
@@ -3582,7 +3582,7 @@ static void controls_watch(void)
     static uint32_t seen;
     uint32_t items, value;
     int b;
-    if ((long)(GetTickCount() - next) < 0) return;
+    if ((int32_t)(GetTickCount() - next) < 0) return;
     next = GetTickCount() + 100;
     if (!(items = history_items("pccontrols.hst", BIND_COUNT))) return;
     if (items != seen) {
@@ -3767,7 +3767,7 @@ static void menu_pointer(void)
 
     /* The keys or a pad moved the focus: the arrow goes until the mouse moves. */
     if (s_menu_screens == last_screen && last_focus && focus != last_focus && !moved && !pressed &&
-            !s_press_count && (long)(now - pointer_busy_until) >= 0)
+            !s_press_count && (int32_t)(now - pointer_busy_until) >= 0)
         xbox_FramebufferHidePointer();
 
     /* Moving onto an entry focuses it; a still pointer leaves the keys be. */
