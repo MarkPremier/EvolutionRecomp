@@ -198,13 +198,17 @@ NVIDIA's license (`NVIDIA_DLSS_LICENSE.txt` in the release). It is loaded
 only through `dlss_bridge.dll` (`src/dlss_bridge.cpp`, the only code that
 links NVIDIA's SDK), and only when "dlaa" is chosen.
 
-DLSS on D3D11 faulted the GPU (Windows reset the driver; issue #43) when
-its motion vectors reached a frame ago from far outside the image, as every
-one does for a frame at a camera cut: a death, Game Over, a level's start.
-Before DLSS sees them, each vector that would reach from outside the image
-now reaches from the nearest pixel at its edge (there is no history out
-there to find), and longer or non-finite ones are dropped. If the GPU is lost
-or the frames stop with DLAA on, the log lists the last 48 DLSS calls.
+DLSS on D3D11 faulted the GPU at random (an MMU fault in NVIDIA's own
+kernels, and Windows reset the driver; issues #43 and #21), most often in
+heavy frames: underwater, explosions, multiplayer. It happened with any
+DLSS model, at either 3D width and with no motion given at all, and not
+when the queued GPU work was handed to the driver before and after each
+DLSS call, which is now always done (`RECOMP_DLSS_FLUSH=0` leaves it out):
+the first jungle level, where it faulted within 30 to 80 seconds, ran
+9.5 minutes clean. Motion that would reach a frame ago from outside the
+image is also kept to the image's edge, and over-long or non-finite motion
+is dropped. If the GPU is lost or the frames stop with DLAA on, the log
+lists the last 48 DLSS calls.
 
 ## Setup
 
@@ -477,7 +481,7 @@ effect at once and are kept in `turok_settings.ini` beside the exe:
 | Anisotropy | off, 2x, 4x, 8x, 16x (16x by default) | |
 | MSAA | off, 2x, 4x, 8x | |
 | Foliage AA | off, on (on by default; with MSAA, the edges of grass, leaves and other cut-out textures are smoothed too; about 5% of the frame rate when the GPU is the limit) | |
-| Temporal AA | off, on, dlaa (off by default; experimental. "on" steadies the shimmer inside grass, leaves and fine textures that MSAA does not reach by blending each frame with the ones before, then sharpens lightly: a little softer while turning, about 10% of the frame rate. "dlaa" is NVIDIA DLSS as DLAA, on NVIDIA RTX graphics cards: anti-aliasing at native resolution, not an upscaler, so it costs frame rate rather than saving it (more at very high resolutions); MSAA is off while it is chosen, and without an RTX card or its files it falls back to "on". The HUD is drawn after either and stays sharp) | `RECOMP_TAA` (1, 2 for DLAA, or 0, at start); `RECOMP_DLSS_PRESET=<letter>` (NVIDIA's model; the NVIDIA App's DLSS Override wins over it), `RECOMP_DLSS_JITTER_SIGN=-1`, `RECOMP_DLSS_NGX_LOG=1` (NVIDIA's own DLSS log lines in the log; 2 verbose), `RECOMP_DLSS_MV_LIMIT=<screens>` (motion longer than this is not given to DLSS; 2 by default, 0 none at all) and `RECOMP_DLSS_MV_EDGE=0` (motion reaching past the image edge given as drawn), both for testing |
+| Temporal AA | off, on, dlaa (off by default; experimental. "on" steadies the shimmer inside grass, leaves and fine textures that MSAA does not reach by blending each frame with the ones before, then sharpens lightly: a little softer while turning, about 10% of the frame rate. "dlaa" is NVIDIA DLSS as DLAA, on NVIDIA RTX graphics cards: anti-aliasing at native resolution, not an upscaler, so it costs frame rate rather than saving it (more at very high resolutions); MSAA is off while it is chosen, and without an RTX card or its files it falls back to "on". The HUD is drawn after either and stays sharp) | `RECOMP_TAA` (1, 2 for DLAA, or 0, at start); `RECOMP_DLSS_PRESET=<letter>` (NVIDIA's model; the NVIDIA App's DLSS Override wins over it), `RECOMP_DLSS_JITTER_SIGN=-1`, `RECOMP_DLSS_NGX_LOG=1` (NVIDIA's own DLSS log lines in the log; 2 verbose), `RECOMP_DLSS_FLUSH=0` (no hand-off of the queued GPU work around DLSS: the GPU faults of issue #43 return), `RECOMP_DLSS_MV_LIMIT=<screens>` (motion longer than this is not given to DLSS; 2 by default, 0 none at all) and `RECOMP_DLSS_MV_EDGE=0` (motion reaching past the image edge given as drawn), both for testing |
 | 3D width | double, screen (double by default. The game draws its 3D view twice the screen's width and squeezes it, as on the console: two samples per pixel across, its own anti-aliasing, at twice the GPU work for every 3D draw. "screen" draws it at the screen's width, with any anti-aliasing: the render scale, MSAA or temporal AA take the place of the game's two samples, and it is a little softer across, mostly in foliage. Where the GPU is the limit it is much faster: 2160p with 4x MSAA went from 92 to 167 fps, and 1440p with DLAA from 110 to 185. It began as DLAA width, and a saved `dlaa_width` is still read) | `RECOMP_SCENE_HALF_WIDTH=1` (at start) |
 | Button icons | xbox, pc | |
 | Audio out | auto, stereo, 5.1, 7.1, mono (stereo by default; on the game's Sound Options page, under music volume; applies at the next start; see below) | `RECOMP_AUDIO_OUTPUT` |
