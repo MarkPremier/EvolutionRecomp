@@ -134,10 +134,11 @@ static const char *const k_controller_aims[] = {"original", "modern"};
 /* Look limit: how far the view looks up or down -- the game's 70 degrees, or
  * 85 (video_settings_look_limit). */
 static const char *const k_look_limits[] = {"original", "extended"};
-/* Temporal AA: off, the recompilation's own ("on", kept from when it was a
- * switch), or "dlaa": NVIDIA DLSS as DLAA, anti-aliasing at native resolution,
- * not an upscaler -- named so (dlss_bridge.dll; nv2a_gpu_set_taa). */
-static const char *const k_taa_modes[] = {"off", "on", "dlaa"};
+/* Temporal AA: off, or the recompilation's own ("on", kept from when it was a
+ * switch). "dlaa", NVIDIA DLSS as DLAA (dlss_bridge.dll; nv2a_gpu_set_taa),
+ * is off the menu while DLSS on D3D11 can fault the GPU (issue #43): a saved
+ * "dlaa" reads as "on" (value_index), and RECOMP_TAA=2 still asks for it. */
+static const char *const k_taa_modes[] = {"off", "on"};
 /* 3D width: the 3D view at the game's double width (as the console draws
  * it: two samples per pixel across, squeezed to the screen) or at the
  * screen's width, for about half the GPU's work -- the render scale, MSAA
@@ -373,6 +374,7 @@ static int value_index(int setting, const char *text)
         if (!_stricmp(text, "original")) return 1;
         if (!_stricmp(text, "smooth") || !_stricmp(text, "sharp")) return 2;
     }
+    if (setting == SET_TAA && text && !_stricmp(text, "dlaa")) return 1;   /* see k_taa_modes */
     if (setting == SET_LIGHTING && text) {   /* Beta v0.7.42's values */
         if (!_stricmp(text, "original")) return 0;
         if (!_stricmp(text, "per pixel")) return 1;

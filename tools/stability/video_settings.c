@@ -55,6 +55,8 @@ int main(void)
     assert(strlen(k_settings[SET_CROSSHAIR].label) <= 15 && strlen(k_settings[SET_CROSSHAIR_SIZE].label) <= 15);
     assert(text_label(SET_CROSSHAIR) == text_values(SET_FALL_DAMAGE) + 3);
     assert(text_label(SET_CROSSHAIR_SIZE) == text_values(SET_CROSSHAIR) + 5);
+    /* DLAA off the menu (issue #43): a saved "dlaa" is the recompilation's TAA. */
+    assert(k_settings[SET_TAA].count == 2 && value_index(SET_TAA, "on") == 1 && value_index(SET_TAA, "DLAA") == 1);
     assert(value_index(SET_HEAT_HAZE, "original") == 1);
     assert(value_index(SET_HEAT_HAZE, "smooth") == 2);
     assert(value_index(SET_HEAT_HAZE, "sharp") == 2);
