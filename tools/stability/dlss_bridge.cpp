@@ -60,6 +60,7 @@ static int NGX_D3D11_EVALUATE_DLSS_EXT(ID3D11DeviceContext *,NVSDK_NGX_Handle *h
 static int NVSDK_NGX_D3D11_ReleaseFeature(NVSDK_NGX_Handle *p) { assert(live.erase(p)==1);delete p;releases++;return 1; }
 static int NVSDK_NGX_D3D11_DestroyParameters(NVSDK_NGX_Parameter *p) { assert(p==&parameters);destroys++;return 1; }
 static int NVSDK_NGX_D3D11_Shutdown1(ID3D11Device *) { shutdowns++;return 1; }
+#define DLSS_BRIDGE_NO_D3D12
 #include "dlss_bridge_under_test.inc"
 static int frame(unsigned width,unsigned height,int reset=0)
 {

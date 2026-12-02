@@ -192,9 +192,6 @@ whatever those garbage entries named, the pushbuffer among it (issue #25).
 ### NVIDIA DLSS
 
 Temporal AA's "dlaa" uses NVIDIA DLSS (Deep Learning Super Sampling) as DLAA.
-It is off the menu, and its files out of the releases, while DLSS's
-Direct3D 11 path can fault the GPU (issue #43; see below); `RECOMP_TAA=2`
-still asks for it.
 NVIDIA, DLSS and their logos are trademarks of NVIDIA Corporation. The DLSS
 runtime, `nvngx_dlss.dll`, is NVIDIA's and ships beside the program under
 NVIDIA's license (`NVIDIA_DLSS_LICENSE.txt` in the release). It is loaded
@@ -204,11 +201,19 @@ links NVIDIA's SDK), and only when "dlaa" is chosen.
 DLSS on D3D11 faulted the GPU at random (an MMU fault in NVIDIA's own
 kernels, and Windows reset the driver; issues #43 and #21), most often in
 heavy frames: underwater, explosions, multiplayer. It happened with any
-DLSS model, at either 3D width and with no motion given at all, and not
-when the queued GPU work was handed to the driver before and after each
-DLSS call, which is now always done (`RECOMP_DLSS_FLUSH=0` leaves it out):
-the first jungle level, where it faulted within 30 to 80 seconds, ran
-9.5 minutes clean. Motion that would reach a frame ago from outside the
+DLSS model, at either 3D width and with no motion given at all, and even
+with the GPU idle before each call. Handing the queued GPU work to the
+driver before and after each DLSS call (still done; `RECOMP_DLSS_FLUSH=0`
+leaves it out) made it rarer, not gone. So the renderer stays on Direct3D
+11 and DLSS runs through Direct3D 12: `dlss_bridge.dll` makes a small
+Direct3D 12 device on the same graphics card, the two share four textures
+(colour, depth, motion in; the result out) and a fence, and each frame the
+renderer copies its inputs in and signals, DLSS's Direct3D 12 path runs, and
+the renderer waits and copies the result out. At 7680x2160 that took 8.5 ms
+a frame against 11 ms on Direct3D 11. `RECOMP_DLSS_D3D11=1` runs DLSS on
+Direct3D 11 as before, and so does any failure to set Direct3D 12 up.
+`tools/stability/dlss_d3d12_live.cpp` drives the bridge on a real RTX card
+(not part of the suite). Motion that would reach a frame ago from outside the
 image is also kept to the image's edge, and over-long or non-finite motion
 is dropped. If the GPU is lost or the frames stop with DLAA on, the log
 lists the last 48 DLSS calls.
@@ -484,7 +489,7 @@ effect at once and are kept in `turok_settings.ini` beside the exe:
 | Anisotropy | off, 2x, 4x, 8x, 16x (16x by default) | |
 | MSAA | off, 2x, 4x, 8x | |
 | Foliage AA | off, on (on by default; with MSAA, the edges of grass, leaves and other cut-out textures are smoothed too; about 5% of the frame rate when the GPU is the limit) | |
-| Temporal AA | off, on (off by default; experimental. "on" steadies the shimmer inside grass, leaves and fine textures that MSAA does not reach by blending each frame with the ones before, then sharpens lightly: a little softer while turning, about 10% of the frame rate; the HUD is drawn after it and stays sharp. "dlaa", NVIDIA DLSS as DLAA, is off the menu for now: on Direct3D 11 it could crash the graphics driver (issue #43), and a saved "dlaa" reads as "on"; `RECOMP_TAA=2` still asks for it, with `dlss_bridge.dll` and `nvngx_dlss.dll` beside the program, which releases leave out meanwhile) | `RECOMP_TAA` (1, 2 for DLAA, or 0, at start); `RECOMP_DLSS_PRESET=<letter>` (NVIDIA's model; the NVIDIA App's DLSS Override wins over it), `RECOMP_DLSS_JITTER_SIGN=-1`, `RECOMP_DLSS_NGX_LOG=1` (NVIDIA's own DLSS log lines in the log; 2 verbose), `RECOMP_DLSS_FLUSH=0` (no hand-off of the queued GPU work around DLSS: the GPU faults of issue #43 return), `RECOMP_DLSS_MV_LIMIT=<screens>` (motion longer than this is not given to DLSS; 2 by default, 0 none at all) and `RECOMP_DLSS_MV_EDGE=0` (motion reaching past the image edge given as drawn), both for testing |
+| Temporal AA | off, on, dlaa (off by default; experimental. "on" steadies the shimmer inside grass, leaves and fine textures that MSAA does not reach by blending each frame with the ones before, then sharpens lightly: a little softer while turning, about 10% of the frame rate. "dlaa" is NVIDIA DLSS as DLAA, on NVIDIA RTX graphics cards: anti-aliasing at native resolution, not an upscaler, so it costs frame rate rather than saving it (more at very high resolutions); MSAA is off while it is chosen, and without an RTX card or its files it falls back to "on". DLSS runs through Direct3D 12 (see NVIDIA DLSS below). The HUD is drawn after either and stays sharp) | `RECOMP_TAA` (1, 2 for DLAA, or 0, at start); `RECOMP_DLSS_PRESET=<letter>` (NVIDIA's model; the NVIDIA App's DLSS Override wins over it), `RECOMP_DLSS_JITTER_SIGN=-1`, `RECOMP_DLSS_NGX_LOG=1` (NVIDIA's own DLSS log lines in the log; 2 verbose), `RECOMP_DLSS_D3D11=1` (DLSS on Direct3D 11, as before Beta v0.7.49), `RECOMP_DLSS_FLUSH=0` (no hand-off of the queued GPU work around DLSS), `RECOMP_DLSS_MV_LIMIT=<screens>` (motion longer than this is not given to DLSS; 2 by default, 0 none at all) and `RECOMP_DLSS_MV_EDGE=0` (motion reaching past the image edge given as drawn), both for testing |
 | 3D width | double, screen (double by default. The game draws its 3D view twice the screen's width and squeezes it, as on the console: two samples per pixel across, its own anti-aliasing, at twice the GPU work for every 3D draw. "screen" draws it at the screen's width, with any anti-aliasing: the render scale, MSAA or temporal AA take the place of the game's two samples, and it is a little softer across, mostly in foliage. Where the GPU is the limit it is much faster: 2160p with 4x MSAA went from 92 to 167 fps, and 1440p with DLAA from 110 to 185. It began as DLAA width, and a saved `dlaa_width` is still read) | `RECOMP_SCENE_HALF_WIDTH=1` (at start) |
 | Button icons | xbox, pc | |
 | Audio out | auto, stereo, 5.1, 7.1, mono (stereo by default; on the game's Sound Options page, under music volume; applies at the next start; see below) | `RECOMP_AUDIO_OUTPUT` |

@@ -134,11 +134,12 @@ static const char *const k_controller_aims[] = {"original", "modern"};
 /* Look limit: how far the view looks up or down -- the game's 70 degrees, or
  * 85 (video_settings_look_limit). */
 static const char *const k_look_limits[] = {"original", "extended"};
-/* Temporal AA: off, or the recompilation's own ("on", kept from when it was a
- * switch). "dlaa", NVIDIA DLSS as DLAA (dlss_bridge.dll; nv2a_gpu_set_taa),
- * is off the menu while DLSS on D3D11 can fault the GPU (issue #43): a saved
- * "dlaa" reads as "on" (value_index), and RECOMP_TAA=2 still asks for it. */
-static const char *const k_taa_modes[] = {"off", "on"};
+/* Temporal AA: off, the recompilation's own ("on", kept from when it was a
+ * switch), or "dlaa": NVIDIA DLSS as DLAA, anti-aliasing at native resolution,
+ * not an upscaler -- named so (dlss_bridge.dll, which runs DLSS through
+ * Direct3D 12 since its Direct3D 11 path faulted the GPU, issue #43;
+ * nv2a_gpu_set_taa). */
+static const char *const k_taa_modes[] = {"off", "on", "dlaa"};
 /* 3D width: the 3D view at the game's double width (as the console draws
  * it: two samples per pixel across, squeezed to the screen) or at the
  * screen's width, for about half the GPU's work -- the render scale, MSAA
@@ -374,7 +375,6 @@ static int value_index(int setting, const char *text)
         if (!_stricmp(text, "original")) return 1;
         if (!_stricmp(text, "smooth") || !_stricmp(text, "sharp")) return 2;
     }
-    if (setting == SET_TAA && text && !_stricmp(text, "dlaa")) return 1;   /* see k_taa_modes */
     if (setting == SET_LIGHTING && text) {   /* Beta v0.7.42's values */
         if (!_stricmp(text, "original")) return 0;
         if (!_stricmp(text, "per pixel")) return 1;
@@ -3003,9 +3003,12 @@ static void apply_setting(int setting)
     case SET_VSYNC: xbox_SetPresentInterval(s_values[SET_VSYNC]); break;
     case SET_FRAMES: apply_frames(); break;
     case SET_ANISOTROPY: nv2a_gpu_set_anisotropy(1 << s_values[SET_ANISOTROPY]); break;
-    case SET_MSAA:   /* DLSS works single-sampled: MSAA is off while it is chosen */
-        nv2a_gpu_set_msaa(1 << (s_values[SET_TAA] == 2 ? 0 : s_values[SET_MSAA]));
+    case SET_MSAA: {  /* DLSS works single-sampled: MSAA is off while it is chosen (or RECOMP_TAA=2 asks for it) */
+        const char *taa = getenv("RECOMP_TAA");
+        int dlaa = s_values[SET_TAA] == 2 || (taa && atoi(taa) == 2);
+        nv2a_gpu_set_msaa(1 << (dlaa ? 0 : s_values[SET_MSAA]));
         break;
+    }
     case SET_FOLIAGE_AA: nv2a_gpu_set_alpha_coverage(s_values[SET_FOLIAGE_AA]); break;
     case SET_TAA: nv2a_gpu_set_taa(s_values[SET_TAA]); apply_setting(SET_MSAA); break;
     case SET_SCENE_WIDTH: nv2a_gpu_set_scene_width(s_values[SET_SCENE_WIDTH]); break;

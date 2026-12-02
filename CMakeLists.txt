@@ -210,7 +210,7 @@ if(MSVC)
         enable_language(CXX)
         add_library(dlss_bridge SHARED src/dlss_bridge.cpp)
         target_include_directories(dlss_bridge PRIVATE "${DLSS_SDK_DIR}/include")
-        target_link_libraries(dlss_bridge PRIVATE "${DLSS_SDK_DIR}/lib/nvsdk_ngx_d.lib" d3d11)
+        target_link_libraries(dlss_bridge PRIVATE "${DLSS_SDK_DIR}/lib/nvsdk_ngx_d.lib" d3d11 d3d12 dxgi)
         # nvsdk_ngx_d.lib is built for the DLL C runtime.
         set_target_properties(dlss_bridge PROPERTIES MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
         add_dependencies(${PROJECT_NAME} dlss_bridge)
