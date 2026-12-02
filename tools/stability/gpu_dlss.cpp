@@ -1,4 +1,6 @@
 #include <cassert>
+#include <cmath>
+#include <DirectXPackedVector.h>
 #include "../../../xboxrecomp_fork/src/kernel/nv2a_gpu_d3d11.cpp"
 extern "C" {
 void (*g_xbox_path_hook)(const char *) = nullptr;
@@ -49,4 +51,43 @@ int main()
     assert(dlss_inputs_match(resized[0].Get(),resized[1].Get(),resized[2].Get(),resized[3].Get(),86,48));
     assert(taa_pipeline());
     std::puts("PASS: DLAA rejects incompatible dimensions, sample counts, formats and resource bindings before NGX");
+
+    /* Issue #43: DLSS's motion never reaches from outside the image. */
+    using DirectX::PackedVector::XMConvertFloatToHalf;
+    using DirectX::PackedVector::XMConvertHalfToFloat;
+    std::vector<uint16_t> texels(64 * 48 * 2, 0);
+    auto put = [&](int x, int y, float u, float v) {
+        texels[(y * 64 + x) * 2] = XMConvertFloatToHalf(u); texels[(y * 64 + x) * 2 + 1] = XMConvertFloatToHalf(v);
+    };
+    put(10, 10, 0.01f, 0.02f);     /* inside: kept */
+    put(10, 20, 0.5f, 0.0f);       /* from half a screen to the left: to the edge */
+    put(60, 40, -0.25f, -0.25f);   /* from past the bottom right: to the edge */
+    put(30, 30, 3.0f, 0.0f);       /* over the limit: none */
+    texels[(5 * 64 + 5) * 2] = 0x7E00;   /* NaN: none */
+    D3D11_TEXTURE2D_DESC m = {};
+    m.Width = 64; m.Height = 48; m.MipLevels = m.ArraySize = 1; m.Format = DXGI_FORMAT_R16G16_FLOAT;
+    m.SampleDesc.Count = 1; m.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA initial = {texels.data(), 64 * 4, 0};
+    assert(SUCCEEDED(device->CreateTexture2D(&m, &initial, &taa.motion)));
+    assert(SUCCEEDED(device->CreateShaderResourceView(taa.motion.Get(), nullptr, &taa.motion_view)));
+    ID3D11Texture2D *clean = dlss_motion(64, 48);
+    assert(clean && dlss_inputs_match(valid[0].Get(), valid[1].Get(), clean, valid[3].Get(), 64, 48));
+    m.BindFlags = 0; m.Usage = D3D11_USAGE_STAGING; m.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> staging;
+    assert(SUCCEEDED(device->CreateTexture2D(&m, nullptr, &staging)));
+    context->CopyResource(staging.Get(), clean);
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    assert(SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)));
+    auto get = [&](int x, int y, int c) {
+        return XMConvertHalfToFloat(((const uint16_t *)((const uint8_t *)mapped.pData + y * mapped.RowPitch))[x * 2 + c]);
+    };
+    auto close_to = [](float a, float b) { return std::fabs(a - b) < 2e-3f; };
+    assert(close_to(get(10, 10, 0), 0.01f) && close_to(get(10, 10, 1), 0.02f));
+    assert(close_to(get(10, 20, 0), 10.0f / 64) && close_to(get(10, 20, 1), 0.0f));          /* then = the first pixel */
+    assert(close_to(get(60, 40, 0), 60.5f / 64 - 63.5f / 64) && close_to(get(60, 40, 1), 40.5f / 48 - 47.5f / 48));
+    assert(get(30, 30, 0) == 0 && get(30, 30, 1) == 0);
+    assert(get(5, 5, 0) == 0 && get(5, 5, 1) == 0);
+    assert(get(0, 0, 0) == 0 && get(63, 47, 1) == 0);
+    context->Unmap(staging.Get(), 0);
+    std::puts("PASS: DLSS motion is kept inside the image, and over-long or non-finite motion is dropped");
 }

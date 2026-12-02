@@ -3800,6 +3800,7 @@ void sub_000E7570(void)
  * whether a high frame rate hands them a bogus speed. */
 extern void sub_0014B360_gen(void);
 extern void sub_0014CA80_gen(void);
+extern int video_settings_fall_damage(void);
 
 static int fall_trace(void)
 {
@@ -3808,7 +3809,53 @@ static int fall_trace(void)
     return on;
 }
 
+/* Fall damage option (issue #40; PC Settings, original by default). The
+ * landing takes 100 x (impact - min) / (max - min) health, min and max the
+ * player's FALLDAMAGEMINSPEED (+0x8B0) and FALLDAMAGEMAXSPEED (+0x8B4), and
+ * the falling scream starts past max; only these two functions read them.
+ * For each call they are changed: "half" doubles max - min, so a landing
+ * takes half the damage and the fall that kills (and its scream) is twice as
+ * fast; "off" puts both out of reach. Put back after the call, so the
+ * game's own values (from the player's properties) stay as they were.
+ * sub_0014CA80 runs the on-foot update, which can land (sub_0014B360)
+ * inside it: the values are changed once, by the outer call. */
+static int s_fall_damage_changed;
+
+static int fall_damage_begin(uint32_t self, uint32_t saved[2])
+{
+    int mode = video_settings_fall_damage();
+    float least, most;
+    if (!mode || !self || s_fall_damage_changed) return 0;
+    s_fall_damage_changed = 1;
+    saved[0] = TUROK_MEM32(self + 0x8B0u);
+    saved[1] = TUROK_MEM32(self + 0x8B4u);
+    least = guest_float(self + 0x8B0u);
+    most = guest_float(self + 0x8B4u);
+    if (mode == 1) most = least + 2.0f * (most - least);
+    else least = most = 3.0e38f;
+    put_guest_float(self + 0x8B0u, least);
+    put_guest_float(self + 0x8B4u, most);
+    return 1;
+}
+
+static void fall_damage_end(uint32_t self, const uint32_t saved[2])
+{
+    TUROK_MEM32(self + 0x8B0u) = saved[0];
+    TUROK_MEM32(self + 0x8B4u) = saved[1];
+    s_fall_damage_changed = 0;
+}
+
+static void sub_0014B360_traced(void);
+
 void sub_0014B360(void)
+{
+    uint32_t self = g_ecx, saved[2];
+    int changed = fall_damage_begin(self, saved);
+    sub_0014B360_traced();
+    if (changed) fall_damage_end(self, saved);
+}
+
+static void sub_0014B360_traced(void)
 {
     if (fall_trace()) {
         uint32_t self = g_ecx, landing = TUROK_MEM32(g_esp + 4u);
@@ -3824,8 +3871,10 @@ void sub_0014B360(void)
 
 void sub_0014CA80(void)
 {
-    uint32_t self = g_ecx, falling = fall_trace() ? TUROK_MEM32(self + 0x1838u) : 1u;
+    uint32_t self = g_ecx, falling = fall_trace() ? TUROK_MEM32(self + 0x1838u) : 1u, saved[2];
+    int changed = fall_damage_begin(self, saved);
     sub_0014CA80_gen();
+    if (changed) fall_damage_end(self, saved);
     if (!falling && TUROK_MEM32(self + 0x1838u)) {
         uint32_t body = TUROK_MEM32(self + 0xFCu);
         float speed = body ? guest_float(body + 0x1Cu) : 0.0f;

@@ -77,7 +77,7 @@ enum { SET_RESOLUTION, SET_ASPECT, SET_CUTSCENES, SET_DISPLAY, SET_VSYNC, SET_FR
        SET_HEAT_HAZE, SET_SHADOWS, SET_LIGHTING, SET_ICONS,
        SET_MOUSE_LOOK, SET_MOUSE_SPEED, SET_FLIGHT_MOUSE, SET_FLIGHT_SPEED, SET_FLIGHT_INVERT,
        SET_CONTROLLER_AIM, SET_LADDER_FREELOOK, SET_LOOK_LIMIT, SET_CLUB_HOLD, SET_KEEP_WEAPONS,
-       SET_AUDIO_OUTPUT, SET_RESAMPLING, SETTING_COUNT };
+       SET_FALL_DAMAGE, SET_AUDIO_OUTPUT, SET_RESAMPLING, SETTING_COUNT };
 /* PC Settings' rows end here; Audio out and Resampling are on Sound Options
  * (add_audio_rows). */
 #define SETTINGS_ROWS_END SET_AUDIO_OUTPUT
@@ -146,6 +146,9 @@ static const char *const k_scene_widths[] = {"double", "screen"};
  * charged strike follows the swing) or "charge" (a tap swings when released,
  * a hold goes straight to the charged strike; video_settings_club_charge). */
 static const char *const k_club_holds[] = {"original", "charge"};
+/* Fall damage (issue #40): the game's, half of it, or none (recomp_manual.c,
+ * sub_0014B360 and sub_0014CA80; video_settings_fall_damage). */
+static const char *const k_fall_damages[] = {"original", "half", "off"};
 /* Resampling: how the emulated audio chip takes each sound (most are 11 to
  * 32 kHz) to 48 kHz. "standard" is xemu's, libsamplerate's fastest sinc,
  * flat to about 72% of a sound's own top frequency; "high" a longer sinc
@@ -194,6 +197,7 @@ static const VideoSetting k_settings[SETTING_COUNT] = {
     {"look_limit", "look limit", k_look_limits, COUNT(k_look_limits), 0},
     {"club_hold", "club hold", k_club_holds, COUNT(k_club_holds), 0},
     {"keep_weapons", "keep weapons", k_switches, COUNT(k_switches), 0},
+    {"fall_damage", "fall damage", k_fall_damages, COUNT(k_fall_damages), 0},
     /* On Sound Options. Stereo by default, as the console's own default. */
     {"audio_output", "audio out", k_audio_outputs, COUNT(k_audio_outputs), 1},
     /* On Sound Options, under Audio out. */
@@ -894,6 +898,7 @@ static int values_of(int setting)
 #define GAME_TEXT_LOD_RANGE 67   /* after Cutscenes' two values */
 #define GAME_TEXT_LIGHTING 72    /* after LOD range's four */
 #define GAME_TEXT_RESAMPLING 75  /* after PPL's two */
+#define GAME_TEXT_FALL_DAMAGE 78 /* after Resampling's two */
 
 static int in_game_text(int setting)
 {
@@ -901,7 +906,8 @@ static int in_game_text(int setting)
            setting == SET_KEEP_WEAPONS || setting == SET_FOLIAGE_AA || setting == SET_TAA ||
            setting == SET_LOOK_LIMIT || setting == SET_CLUB_HOLD || setting == SET_AUDIO_OUTPUT ||
            setting == SET_HEAT_HAZE || setting == SET_SCENE_WIDTH || setting == SET_CUTSCENES ||
-           setting == SET_LOD_RANGE || setting == SET_LIGHTING || setting == SET_RESAMPLING;
+           setting == SET_LOD_RANGE || setting == SET_LIGHTING || setting == SET_RESAMPLING ||
+           setting == SET_FALL_DAMAGE;
 }
 
 static int text_label(int setting)
@@ -922,6 +928,7 @@ static int text_label(int setting)
     if (setting == SET_LOD_RANGE) return GAME_TEXT_LOD_RANGE;
     if (setting == SET_LIGHTING) return GAME_TEXT_LIGHTING;
     if (setting == SET_RESAMPLING) return GAME_TEXT_RESAMPLING;
+    if (setting == SET_FALL_DAMAGE) return GAME_TEXT_FALL_DAMAGE;
     for (s = 0; s < setting; s++)
         if (!in_game_text(s)) key += 1 + (values_of(s) == s ? k_settings[s].count : 0);
     return key;
@@ -2664,6 +2671,7 @@ static void apply_setting(int setting)
     case SET_LADDER_FREELOOK:
     case SET_LOOK_LIMIT:             /* read each frame */
     case SET_CLUB_HOLD:
+    case SET_FALL_DAMAGE:            /* read at each landing */
     case SET_AUDIO_OUTPUT:           /* read at start-up: the next start's */
     case SET_KEEP_WEAPONS: break;    /* read at each level's start */
     case SET_RESAMPLING: mcpx_apu_set_resample_quality(s_values[SET_RESAMPLING]); break;
@@ -2872,6 +2880,12 @@ int video_settings_keep_decals(void)
 int video_settings_keep_weapons(void)
 {
     return s_values[SET_KEEP_WEAPONS] != 0 && !s_flying_level;
+}
+
+/* Fall damage: 0 the game's, 1 half, 2 none. */
+int video_settings_fall_damage(void)
+{
+    return s_values[SET_FALL_DAMAGE];
 }
 
 float video_settings_draw_distance(void)

@@ -61,6 +61,8 @@ float video_settings_lod_factor(void);
 int video_settings_language(void);
 /* Owned weapons carry over between levels (off: as on the Xbox). */
 int video_settings_keep_weapons(void);
+/* Fall damage (issue #40): 0 the game's, 1 half, 2 none. */
+int video_settings_fall_damage(void);
 #define VIDEO_WEAPON_SLOTS 10
 /* One bit per configured weapon slot, in default key order 1–0. */
 unsigned video_settings_weapon_input(void);

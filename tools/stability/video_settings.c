@@ -36,6 +36,13 @@ int main(void)
     assert(value_index(SET_RESAMPLING, "standard") == 0 && value_index(SET_RESAMPLING, "High") == 1);
     assert(SET_RESAMPLING >= SETTINGS_ROWS_END && strlen(k_settings[SET_RESAMPLING].label) <= 15);
     assert(in_game_text(SET_RESAMPLING) && text_label(SET_RESAMPLING) == GAME_TEXT_RESAMPLING);
+    /* Fall damage (issue #40): the game's by default, the last PC Settings row,
+     * its text keys after Resampling's. */
+    assert(k_settings[SET_FALL_DAMAGE].count == 3 && k_settings[SET_FALL_DAMAGE].fallback == 0);
+    assert(value_index(SET_FALL_DAMAGE, "original") == 0 && value_index(SET_FALL_DAMAGE, "Half") == 1 &&
+           value_index(SET_FALL_DAMAGE, "off") == 2);
+    assert(SET_FALL_DAMAGE == SETTINGS_ROWS_END - 1 && strlen(k_settings[SET_FALL_DAMAGE].label) <= 15);
+    assert(in_game_text(SET_FALL_DAMAGE) && text_label(SET_FALL_DAMAGE) == GAME_TEXT_RESAMPLING + 3);
     assert(value_index(SET_HEAT_HAZE, "original") == 1);
     assert(value_index(SET_HEAT_HAZE, "smooth") == 2);
     assert(value_index(SET_HEAT_HAZE, "sharp") == 2);

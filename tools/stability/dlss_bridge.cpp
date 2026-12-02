@@ -25,11 +25,23 @@ enum { NVSDK_NGX_ENGINE_TYPE_CUSTOM, NVSDK_NGX_Parameter_SuperSampling_NeedsUpda
        NVSDK_NGX_Parameter_SuperSampling_Available,NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA,
        NVSDK_NGX_PerfQuality_Value_DLAA,NVSDK_NGX_DLSS_Feature_Flags_AutoExposure };
 #define NVSDK_NGX_FAILED(result) (!(result))
+#define NVSDK_CONV __cdecl
+enum NVSDK_NGX_Logging_Level { NVSDK_NGX_LOGGING_LEVEL_OFF, NVSDK_NGX_LOGGING_LEVEL_ON, NVSDK_NGX_LOGGING_LEVEL_VERBOSE };
+enum NVSDK_NGX_Feature { NVSDK_NGX_Feature_SuperSampling = 1 };
+typedef void (NVSDK_CONV *NVSDK_NGX_AppLogCallback)(const char *, NVSDK_NGX_Logging_Level, NVSDK_NGX_Feature);
+struct NVSDK_NGX_FeatureCommonInfo {
+    struct { NVSDK_NGX_AppLogCallback LoggingCallback; NVSDK_NGX_Logging_Level MinimumLoggingLevel; } LoggingInfo;
+};
+static NVSDK_NGX_AppLogCallback logged;
 static NVSDK_NGX_Parameter parameters;
 static std::unordered_map<NVSDK_NGX_Handle *,std::pair<unsigned,unsigned>> live;
 static unsigned creates,releases,evaluates,destroys,shutdowns;
 static bool reset_seen,fail_create,fail_evaluate;
-static int NVSDK_NGX_D3D11_Init_with_ProjectID(const char *,int,const char *,const wchar_t *,ID3D11Device *) { return 1; }
+static int NVSDK_NGX_D3D11_Init_with_ProjectID(const char *,int,const char *,const wchar_t *,ID3D11Device *,
+                                               const NVSDK_NGX_FeatureCommonInfo *info)
+{
+    assert(info);logged=info->LoggingInfo.LoggingCallback;return 1;
+}
 static int NVSDK_NGX_D3D11_GetCapabilityParameters(NVSDK_NGX_Parameter **p) { *p=&parameters;return 1; }
 static int NVSDK_NGX_Parameter_GetI(NVSDK_NGX_Parameter *,int key,int *out) { *out=key==NVSDK_NGX_Parameter_SuperSampling_Available;return 1; }
 static void NVSDK_NGX_Parameter_SetUI(NVSDK_NGX_Parameter *,int,unsigned) {}
@@ -59,7 +71,7 @@ int main()
 {
     _putenv_s("RECOMP_DLSS_TRACE","0");
     assert(!frame(64,48));assert(dlss_bridge_init(reinterpret_cast<ID3D11Device *>(1),L"."));
-    assert(frame(64,48) && reset_seen && creates==1 && !s_trace);
+    assert(frame(64,48) && reset_seen && creates==1 && !s_trace && !logged);
     for(int i=0;i<100;i++)assert(frame(64,48) && !reset_seen);
     assert(creates==1);
     assert(frame(86,48) && reset_seen && creates==2);
@@ -72,7 +84,9 @@ int main()
     fail_evaluate=true;assert(!frame(250,48));fail_evaluate=false;
     dlss_bridge_shutdown();assert(live.empty() && destroys==1 && shutdowns==1);
     dlss_bridge_shutdown();assert(destroys==1 && shutdowns==1);
-    assert(dlss_bridge_init(reinterpret_cast<ID3D11Device *>(1),L"."));assert(frame(64,48) && reset_seen);
+    _putenv_s("RECOMP_DLSS_NGX_LOG","1");   /* NVIDIA's log lines on stderr */
+    assert(dlss_bridge_init(reinterpret_cast<ID3D11Device *>(1),L"."));assert(frame(64,48) && reset_seen && logged);
+    logged("NGX test line\n",NVSDK_NGX_LOGGING_LEVEL_ON,NVSDK_NGX_Feature_SuperSampling);
     dlss_bridge_shutdown();assert(live.empty() && destroys==2 && shutdowns==2);
     std::puts("PASS: real DLAA bridge reuses sizes, resets returning histories, bounds cached features, handles NGX failures, and releases once");
 }

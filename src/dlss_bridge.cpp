@@ -17,6 +17,7 @@
 #include <d3d11.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "nvsdk_ngx_helpers_d3d.h"
 
@@ -41,14 +42,30 @@ static void report(const char *what, NVSDK_NGX_Result result)
     fflush(stderr);
 }
 
+/* RECOMP_DLSS_NGX_LOG=1 (or 2, verbose): NVIDIA's own NGX log lines, on stderr. */
+static void NVSDK_CONV ngx_log(const char *message, NVSDK_NGX_Logging_Level level, NVSDK_NGX_Feature component)
+{
+    (void)level;
+    fprintf(stderr, "[NGX %d] %s%s", (int)component, message ? message : "",
+            message && *message && message[strlen(message) - 1] == '\n' ? "" : "\n");
+    fflush(stderr);
+}
+
 /* 1 when DLSS can run on this device. log_dir: where NGX may write its logs. */
 extern "C" __declspec(dllexport) int dlss_bridge_init(ID3D11Device *device, const wchar_t *log_dir)
 {
     NVSDK_NGX_Result result;
     int available = 0, needs_driver = 0;
+    NVSDK_NGX_FeatureCommonInfo info = {};
+    const char *ngx_level = getenv("RECOMP_DLSS_NGX_LOG");
     if (s_ready) return 1;
     if (!device) return 0;
-    result = NVSDK_NGX_D3D11_Init_with_ProjectID(k_project_id, NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0", log_dir, device);
+    if (ngx_level && atoi(ngx_level) > 0) {
+        info.LoggingInfo.LoggingCallback = ngx_log;
+        info.LoggingInfo.MinimumLoggingLevel = atoi(ngx_level) >= 2 ? NVSDK_NGX_LOGGING_LEVEL_VERBOSE : NVSDK_NGX_LOGGING_LEVEL_ON;
+    }
+    result = NVSDK_NGX_D3D11_Init_with_ProjectID(k_project_id, NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0", log_dir, device,
+                                                 &info);
     if (NVSDK_NGX_FAILED(result)) {
         report("NGX initialisation failed (no NVIDIA RTX GPU or driver?)", result);
         return 0;
