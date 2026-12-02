@@ -55,6 +55,12 @@ def game_functions(root, output):
     (output / "controls_input_under_test.inc").write_text(
         input_source[input_source.index("extern int xbox_FramebufferMouseDelta"):input_source.index("/* The `nth` HID pad")],
         encoding="utf-8")
+    (output / "crosshair_values_under_test.inc").write_text(
+        settings[settings.index("static const char *const k_crosshairs[]"):settings.index("/* Resampling: how")],
+        encoding="utf-8")
+    (output / "crosshair_under_test.inc").write_text(
+        settings[settings.index("/* ── Crosshair (issue #42)"):settings.index("static void apply_setting(")],
+        encoding="utf-8")
     (output / "pc_icons_under_test.inc").write_text(
         settings[settings.index("/* ── PC button icons"):settings.index("static void item_write(")], encoding="utf-8")
     (output / "video_settings_under_test.inc").write_text(
@@ -164,6 +170,7 @@ def main():
         ("video_settings.c", ["user32.lib", "gdi32.lib"]),
         ("controls_startup.c", ["user32.lib"]),
         ("pc_icons.c", ["user32.lib"]),
+        ("crosshair.c", []),
         ("controller_aim.c", []),
         ("pickup_distance.c", []),
         ("particle_simulation.c", []),

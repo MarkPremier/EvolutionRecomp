@@ -21339,10 +21339,10 @@ index 6f8b112..3add01b 100644
              if (ResultLength) *ResultLength = sizeof(ULONG);
          }
 diff --git a/src/kernel/nv2a_gpu.h b/src/kernel/nv2a_gpu.h
-index b8d804a..9b8d2f1 100644
+index b8d804a..3751abb 100644
 --- a/src/kernel/nv2a_gpu.h
 +++ b/src/kernel/nv2a_gpu.h
-@@ -14,6 +14,54 @@ void nv2a_gpu_sync(void);
+@@ -14,6 +14,60 @@ void nv2a_gpu_sync(void);
  void nv2a_gpu_wait(void);
  void nv2a_gpu_flush(void);
  uint32_t nv2a_gpu_flip(const void *presented, size_t bytes, uint32_t va, uint32_t pitch);
@@ -21372,6 +21372,12 @@ index b8d804a..9b8d2f1 100644
 +void nv2a_gpu_replace_texture(uint64_t hash, const uint32_t *bgra, uint32_t width, uint32_t height);
 +/* Replacements drawn (the default) or not, from the next flip; any thread. */
 +void nv2a_gpu_set_texture_replacements(int on);
++/* As nv2a_gpu_replace_texture, but any time and on its own (not switched by
++ * nv2a_gpu_set_texture_replacements): `levels` mip levels, each after the one
++ * before and half its size (at least 1x1); a null `bgra` draws the title's
++ * own image again. From the next flip; any thread. */
++void nv2a_gpu_set_texture_override(uint64_t hash, const uint32_t *bgra, uint32_t width, uint32_t height,
++                                   uint32_t levels);
 +/* Anisotropic filtering for mipmapped textures, 1 (the title's) to 16; MSAA
 + * samples for the screen's targets, 1 (off) to 8, from the next flip. Any thread. */
 +void nv2a_gpu_set_anisotropy(int level);
@@ -21397,7 +21403,7 @@ index b8d804a..9b8d2f1 100644
  void nv2a_gpu_surface_modified(const void *addr, size_t bytes);
  void nv2a_gpu_surface_publish(const void *addr, size_t bytes);
  void nv2a_gpu_invalidate(void);
-@@ -42,6 +90,8 @@ typedef struct Nv2aGpuTexture {
+@@ -42,6 +96,8 @@ typedef struct Nv2aGpuTexture {
  	uint32_t color_key;
  	uint32_t mip_levels;
  	uint32_t disabled; /* sampled by the stage program but the texture unit is off */
@@ -21406,7 +21412,7 @@ index b8d804a..9b8d2f1 100644
  	float bump_matrix[4], bump_scale, bump_offset;
  	void *decode_context;
  	int (*decode)(void *, uint32_t, uint32_t, uint32_t *);
-@@ -96,6 +146,9 @@ typedef struct Nv2aGpuDraw {
+@@ -96,6 +152,9 @@ typedef struct Nv2aGpuDraw {
  	const uint32_t *vertex_valid;
  	const float (*vertex_constants)[4];
  	uint32_t vertex_start, fixed_transform, flat_shading;
@@ -21416,7 +21422,7 @@ index b8d804a..9b8d2f1 100644
  	const uint32_t *indices;
  	uint32_t index_count;
  	uint32_t topology, point_size;
-@@ -111,11 +164,33 @@ typedef struct Nv2aGpuDraw {
+@@ -111,11 +170,33 @@ typedef struct Nv2aGpuDraw {
  	float light_infinite_direction[8][4];
  	float light_infinite_half_vector[8][4];
  	float light_spot_direction[8][4];    /* xyz = direction, w = spot cone parameter */
@@ -21451,7 +21457,7 @@ index b8d804a..9b8d2f1 100644
  						  const float attributes[16][4], float constants[192][4]);
  
 diff --git a/src/kernel/nv2a_gpu_d3d11.cpp b/src/kernel/nv2a_gpu_d3d11.cpp
-index f031faf..23976a3 100644
+index f031faf..ac4ad0f 100644
 --- a/src/kernel/nv2a_gpu_d3d11.cpp
 +++ b/src/kernel/nv2a_gpu_d3d11.cpp
 @@ -1,6 +1,7 @@
@@ -22214,7 +22220,7 @@ index f031faf..23976a3 100644
                  write("vertexConstants[" + std::to_string(output) + "]", result, output_mask);
              }
              else if ((output & 15) == 15) source += "address=(int)floor(" + result + ".x);\n";
-@@ -622,2151 +1144,5659 @@ static std::string vertex_program_source(const std::vector<uint32_t> &key, bool
+@@ -622,2151 +1144,5703 @@ static std::string vertex_program_source(const std::vector<uint32_t> &key, bool
          }
          if (mac == 13) source += "address=(int)floor(aa.x);\n";
          else if (mac && mac_mask && !(ilu && destination == 1)) {
@@ -27261,11 +27267,17 @@ index f031faf..23976a3 100644
 + * in guest memory, drawn as another (a PC version's button icon, say). */
 +struct TextureReplacement {
 +    uint32_t width, height;
-+    std::vector<uint32_t> pixels;   /* B8G8R8A8 */
++    std::vector<uint32_t> pixels;   /* B8G8R8A8, each mip level after the one before */
++    uint32_t levels = 1;
 +};
 +static std::unordered_map<uint64_t, TextureReplacement> texture_replacements;
 +static bool replacements_on = true;
 +static std::atomic<int> pending_replacements_on{-1};
++/* Overrides (nv2a_gpu_set_texture_override): replacements set or cleared
++ * while the title runs, each on its own, whatever replacements_on says. */
++static std::unordered_map<uint64_t, TextureReplacement> texture_overrides;
++static std::mutex pending_overrides_lock;
++static std::vector<std::pair<uint64_t, std::unique_ptr<TextureReplacement>>> pending_overrides;
 +
 +static uint64_t texture_hash(const void *source, size_t bytes)
 +{
@@ -27288,16 +27300,46 @@ index f031faf..23976a3 100644
 +    pending_replacements_on.store(on != 0);
 +}
 +
++/* The image with `hash` drawn as `bgra` (`levels` mip levels of `width` x
++ * `height` and down, one after another, each at least 1x1), or as itself
++ * again when `bgra` is null; any thread, from the next flip. */
++extern "C" void nv2a_gpu_set_texture_override(uint64_t hash, const uint32_t *bgra, uint32_t width, uint32_t height,
++                                              uint32_t levels)
++{
++    std::unique_ptr<TextureReplacement> replacement;
++    if (bgra && width && height && levels) {
++        size_t pixels = 0;
++        for (uint32_t level = 0; level < levels; level++)
++            pixels += (size_t)std::max(width >> level, 1u) * std::max(height >> level, 1u);
++        replacement.reset(new TextureReplacement{width, height, std::vector<uint32_t>(bgra, bgra + pixels), levels});
++    }
++    std::lock_guard<std::mutex> hold(pending_overrides_lock);
++    pending_overrides.emplace_back(hash, std::move(replacement));
++}
++
 +/* At a flip: a switch drops the cached images it changes, to be made again. */
 +static void apply_texture_replacements()
 +{
++    std::set<uint64_t> changed;
++    {
++        std::lock_guard<std::mutex> hold(pending_overrides_lock);
++        for (auto &pending : pending_overrides) {
++            if (pending.second) texture_overrides[pending.first] = std::move(*pending.second);
++            else texture_overrides.erase(pending.first);
++            changed.insert(pending.first);
++        }
++        pending_overrides.clear();
++    }
 +    int on = pending_replacements_on.exchange(-1);
-+    if (on < 0 || (on != 0) == replacements_on) return;
-+    replacements_on = on != 0;
++    if (on >= 0 && (on != 0) != replacements_on) {
++        replacements_on = on != 0;
++        for (const auto &replacement : texture_replacements) changed.insert(replacement.first);
++    }
++    if (changed.empty()) return;
 +    for (size_t index = textures.size(); index-- > 0;) {
 +        const CachedTexture &texture = textures[index];
-+        if (texture.cube || texture.depth || texture.width > 256 || texture.height > 256) continue;
-+        if (texture_replacements.count(texture_hash(texture.source_snapshot.data(), texture.source_snapshot.size())))
++        if (texture.cube || texture.depth) continue;
++        if (changed.count(texture_hash(texture.source_snapshot.data(), texture.source_snapshot.size())))
 +            textures.erase(textures.begin() + (ptrdiff_t)index);
 +    }
 +    texture_index_count = (size_t)-1;
@@ -27650,8 +27692,6 @@ index f031faf..23976a3 100644
 -                texture.validated_serial = s_texture_validate_serial;
 -                texture.force_validate = false;
 -                return texture.view.Get();
--            }
--            refresh = &texture;
 +            if (std::memcmp(texture.source_snapshot.data(), binding.source, binding.source_bytes) == 0) {
 +                texture.validated_serial = s_texture_validate_serial;
 +                texture.force_validate = false;
@@ -27788,12 +27828,21 @@ index f031faf..23976a3 100644
 +    const TextureReplacement *replacement = nullptr;
 +    if (!binding.cube && !binding.depth) {
 +        uint64_t hash = texture_hash(binding.source, binding.source_bytes);
++        auto overridden = texture_overrides.find(hash);
 +        auto found = texture_replacements.find(hash);
-+        if (replacements_on && found != texture_replacements.end()) {
-+            replacement = &found->second;
++        if (overridden != texture_overrides.end()) replacement = &overridden->second;
++        else if (replacements_on && found != texture_replacements.end()) replacement = &found->second;
++        if (replacement) {
 +            description.Width = replacement->width; description.Height = replacement->height;
-+            description.MipLevels = 1; description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-+            data[0].pSysMem = replacement->pixels.data(); data[0].SysMemPitch = replacement->width * 4;
++            description.MipLevels = replacement->levels; description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++            data.assign(replacement->levels, D3D11_SUBRESOURCE_DATA{});
++            const uint32_t *pixels = replacement->pixels.data();
++            for (uint32_t level = 0; level < replacement->levels; level++) {
++                uint32_t width = std::max(replacement->width >> level, 1u), height = std::max(replacement->height >> level, 1u);
++                data[level].pSysMem = pixels; data[level].SysMemPitch = width * 4;
++                pixels += (size_t)width * height;
+             }
+-            refresh = &texture;
 +        }
 +        dump_texture(binding, hash);
 +    }
@@ -29724,7 +29773,7 @@ index f031faf..23976a3 100644
      if (state->topology > NV2A_GPU_TOPOLOGY_POINTS) return reject("primitive topology");
      uint32_t primitive_width = state->topology == NV2A_GPU_TOPOLOGY_TRIANGLES ? 3u :
                                 state->topology == NV2A_GPU_TOPOLOGY_LINES ? 2u : 1u;
-@@ -2775,7 +6805,7 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -2775,7 +6849,7 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
          (state->indices && element_count > NV2A_GPU_MAX_INDICES)) return reject("primitive element count");
      if (state->topology == NV2A_GPU_TOPOLOGY_POINTS && state->point_size && state->point_size != 8)
          return reject("non-unit point size");
@@ -29733,7 +29782,7 @@ index f031faf..23976a3 100644
          for (uint32_t index = 0; index < state->index_count; index++)
              if (state->indices[index] >= count) return reject("vertex index extent");
      }
-@@ -2856,12 +6886,25 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -2856,12 +6930,25 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
      for (uint32_t vertex = 0; !state->vertex_program && !state->fixed_transform && vertex < count; vertex++)
          if (!nv_cpu_finite(vertices[vertex].position[0]) || !nv_cpu_finite(vertices[vertex].position[1]) ||
              !nv_cpu_finite(vertices[vertex].position[2]) || !nv_cpu_finite(vertices[vertex].position[3])) return 0;
@@ -29761,7 +29810,7 @@ index f031faf..23976a3 100644
      D3D11_DEPTH_STENCIL_DESC depth_description = {};
      depth_description.DepthEnable = state->depth_enable != 0;
      depth_description.DepthWriteMask = state->depth_mask ? D3D11_DEPTH_WRITE_MASK_ALL : D3D11_DEPTH_WRITE_MASK_ZERO;
-@@ -2903,8 +6946,24 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -2903,8 +6990,24 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
                        (LONG)std::min(state->clip_y + state->clip_height, state->height)};
      if (state->topology == NV2A_GPU_TOPOLOGY_TRIANGLES && state->cull_enable && state->cull_face == 0x408) { clip.right = clip.left; clip.bottom = clip.top; }
      configure_window_clip(*state, constants, clip);
@@ -29787,7 +29836,7 @@ index f031faf..23976a3 100644
      constants.misc[1] = state->control0;
      constants.misc[2] = state->fixed_transform; constants.misc[3] = state->flat_shading;
      constants.final_input[0] = state->combiners.final_input[0]; constants.final_input[1] = state->combiners.final_input[1];
-@@ -2971,14 +7030,78 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -2971,14 +7074,78 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
              }
          }
      }
@@ -29868,7 +29917,7 @@ index f031faf..23976a3 100644
      for (uint32_t stage = 0; stage < 8; stage++) {
          constants.stages[stage][0] = state->combiners.rgb_input[stage]; constants.stages[stage][1] = state->combiners.alpha_input[stage];
          constants.stages[stage][2] = state->combiners.rgb_output[stage]; constants.stages[stage][3] = state->combiners.alpha_output[stage];
-@@ -3052,7 +7175,8 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -3052,7 +7219,8 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
              constants.texture_info[stage][3] = 0.0f;
              continue;
          }
@@ -29878,7 +29927,7 @@ index f031faf..23976a3 100644
              return reject("projective volume texture dimensionality");
          uint32_t sign_mask = binding.filter >> 28;
          uint32_t key_mode = binding.control0_valid ? binding.control0 & 3u : 0;
-@@ -3090,9 +7214,50 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -3090,9 +7258,50 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
              if ((mode == 1 || mode == 2) && vertices[vertex].texture[stage][3] == 0) return reject("zero projective texture coordinate");
          }
          if (!binding.source_bytes) return reject("missing texture data");
@@ -29931,7 +29980,7 @@ index f031faf..23976a3 100644
          constants.texture_info[stage][0] = (float)binding.width; constants.texture_info[stage][1] = (float)binding.height; constants.texture_info[stage][2] = (float)binding.linear;
          constants.texture_key[stage][0] = binding.color_key;
          constants.texture_key[stage][1] = binding.format == 0x03 || binding.format == 0x07 ||
-@@ -3102,7 +7267,18 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -3102,7 +7311,18 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
          constants.texture_info[stage][3] = (float)((binding.format == 0x1E ? 1u : 0u) | (binding.cube ? 2u : 0u) |
              (binding.address_u == 5 ? 4u : 0u) | (binding.address_v == 5 ? 8u : 0u) |
              (binding.control0_valid && (binding.control0 & 4u) ? 16u : 0u) |
@@ -29951,7 +30000,7 @@ index f031faf..23976a3 100644
          if (sign_mask) signed_texture_stages++;
          switch (binding.format) {
          case 0x01: case 0x16: case 0x17: case 0x1A: case 0x1B: case 0x20: case 0x28: case 0x29:
-@@ -3111,32 +7287,94 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -3111,32 +7331,94 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
          }
      }
      phase_timer.next_phase(gpu_timing.draw_streams);
@@ -30064,7 +30113,7 @@ index f031faf..23976a3 100644
                  !std::memcmp(&uploaded_constants, &constants, sizeof constants)) {
              /* Same constants as the last upload this frame: rebind its offset. */
              gpu_timing.constant_reuses++;
-@@ -3146,6 +7384,8 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -3146,6 +7428,8 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
              if (!map_stream(constant_stream, kConstantSlot, D3D11_BIND_CONSTANT_BUFFER, "constants", constants_offset))
                  return 0;
              std::memcpy((uint8_t *)constant_stream.mapped.pData + constants_offset, &constants, sizeof constants);
@@ -30073,7 +30122,7 @@ index f031faf..23976a3 100644
              constant_upload_offset = constants_offset;
              uploaded_constants = constants;
              uploaded_constants_valid = true;
-@@ -3168,22 +7408,81 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -3168,22 +7452,81 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
          if (((state->stage_program >> (stage * 5)) & 31u) == 5u ||
              ((uint32_t)constants.texture_info[stage][3] & 16u) ||
              constants.texture_key[stage][2] == 3u) uncombined = false;
@@ -30160,7 +30209,7 @@ index f031faf..23976a3 100644
      context->OMSetDepthStencilState(depth_state.Get(), state->stencil_reference & 255u); context->OMSetBlendState(blending.Get(), blend_color, ~0u);
      context->IASetInputLayout(guest_vertex ? guest_vertex->layout.Get() : input_layout.Get()); context->IASetVertexBuffers(0, 1, buffers, &stride, &offset);
      context->IASetPrimitiveTopology(state->topology == NV2A_GPU_TOPOLOGY_LINES ? D3D11_PRIMITIVE_TOPOLOGY_LINELIST :
-@@ -3192,7 +7491,8 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -3192,7 +7535,8 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
      context->VSSetShader(guest_vertex ? guest_vertex->shader.Get() : vertex_shader.Get(), nullptr, 0);
      ID3D11GeometryShader *geometry = state->topology == NV2A_GPU_TOPOLOGY_LINES ? line_geometry_shader.Get() :
          state->topology == NV2A_GPU_TOPOLOGY_POINTS ? point_geometry_shader.Get() :
@@ -30170,7 +30219,7 @@ index f031faf..23976a3 100644
      context->GSSetShader(geometry, nullptr, 0);
      context->PSSetShader(program, nullptr, 0);
      if (constants_ring && context1) {
-@@ -3200,25 +7500,32 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -3200,25 +7544,32 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
          context1->VSSetConstantBuffers1(0, 1, &constant_ring_buffer, &first, &num);
          context1->PSSetConstantBuffers1(0, 1, &constant_ring_buffer, &first, &num);
          context1->GSSetConstantBuffers1(0, 1, &constant_ring_buffer, &first, &num);
@@ -30208,7 +30257,7 @@ index f031faf..23976a3 100644
      end_gpu_sample(sample);
      phase_timer.next_phase(gpu_timing.draw_bookkeeping);
      if (state->topology == NV2A_GPU_TOPOLOGY_LINES) gpu_timing.line_primitives += element_count / 2;
-@@ -3245,8 +7552,10 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -3245,8 +7596,10 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
          if (texture_matrix_used) gpu_timing.texture_matrix_draws++;
      }
      pending_draws = true;
@@ -30220,7 +30269,7 @@ index f031faf..23976a3 100644
      bool stencil_writes = state->stencil_enable && (state->stencil_write_mask & 255u) &&
          (state->stencil_fail != 0x1E00 || state->stencil_depth_fail != 0x1E00 || state->stencil_pass != 0x1E00);
      if (depth && ((state->depth_enable && state->depth_mask) || stencil_writes) && writes) mark_written_region(*depth, region);
-@@ -3260,8 +7569,8 @@ extern "C" int nv2a_gpu_compile(void)
+@@ -3260,8 +7613,8 @@ extern "C" int nv2a_gpu_compile(void)
      if (vertex_shader && uncombined_shader && geometry_shader && line_geometry_shader && point_geometry_shader) return 1;
      if (!nv2a_gpu_available()) return 0;
      ComPtr<ID3DBlob> pixel_code, errors;
@@ -30231,7 +30280,7 @@ index f031faf..23976a3 100644
      if (FAILED(result)) {
          std::fprintf(stderr, "[GPU-D3D11] shader compile: %s\n", errors ? (const char *)errors->GetBufferPointer() : "failed");
          return 0;
-@@ -3273,17 +7582,29 @@ extern "C" int nv2a_gpu_compile(void)
+@@ -3273,17 +7626,29 @@ extern "C" int nv2a_gpu_compile(void)
          return 0;
      }
      pixel_code.Reset(); errors.Reset();
@@ -30265,7 +30314,7 @@ index f031faf..23976a3 100644
          if (SUCCEEDED(result))
              result = device->CreateGeometryShader(pixel_code->GetBufferPointer(), pixel_code->GetBufferSize(), nullptr,
                                                     geometry.shader->ReleaseAndGetAddressOf());
-@@ -3296,28 +7617,98 @@ extern "C" int nv2a_gpu_compile(void)
+@@ -3296,28 +7661,98 @@ extern "C" int nv2a_gpu_compile(void)
      return 1;
  }
  

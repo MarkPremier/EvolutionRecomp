@@ -54,6 +54,8 @@ extern void xbox_KbmSetRawMouse(int on);
 extern int xbox_FramebufferMouseDelta(int *dx, int *dy);
 extern void nv2a_gpu_replace_texture(uint64_t hash, const uint32_t *bgra, uint32_t width, uint32_t height);
 extern void nv2a_gpu_set_texture_replacements(int on);
+extern void nv2a_gpu_set_texture_override(uint64_t hash, const uint32_t *bgra, uint32_t width, uint32_t height,
+                                          uint32_t levels);
 extern void nv2a_gpu_set_anisotropy(int level);
 extern void nv2a_gpu_set_msaa(int samples);
 extern void nv2a_gpu_set_heat_haze(int mode);
@@ -77,10 +79,11 @@ enum { SET_RESOLUTION, SET_ASPECT, SET_CUTSCENES, SET_DISPLAY, SET_VSYNC, SET_FR
        SET_HEAT_HAZE, SET_SHADOWS, SET_LIGHTING, SET_ICONS,
        SET_MOUSE_LOOK, SET_MOUSE_SPEED, SET_FLIGHT_MOUSE, SET_FLIGHT_SPEED, SET_FLIGHT_INVERT,
        SET_CONTROLLER_AIM, SET_LADDER_FREELOOK, SET_LOOK_LIMIT, SET_CLUB_HOLD, SET_KEEP_WEAPONS,
-       SET_FALL_DAMAGE, SET_AUDIO_OUTPUT, SET_RESAMPLING, SETTING_COUNT };
-/* PC Settings' rows end here; Audio out and Resampling are on Sound Options
+       SET_FALL_DAMAGE, SET_CROSSHAIR, SET_CROSSHAIR_SIZE, SET_AUDIO_OUTPUT, SET_RESAMPLING, SETTING_COUNT };
+/* PC Settings' rows end here; Fall damage and the crosshair's are on Game
+ * Options (add_game_rows), Audio out and Resampling on Sound Options
  * (add_audio_rows). */
-#define SETTINGS_ROWS_END SET_AUDIO_OUTPUT
+#define SETTINGS_ROWS_END SET_FALL_DAMAGE
 
 typedef struct VideoSetting {
     const char *key, *label;
@@ -149,6 +152,13 @@ static const char *const k_club_holds[] = {"original", "charge"};
 /* Fall damage (issue #40): the game's, half of it, or none (recomp_manual.c,
  * sub_0014B360 and sub_0014CA80; video_settings_fall_damage). */
 static const char *const k_fall_damages[] = {"original", "half", "off"};
+/* Crosshair style (issue #42): the game's, or a drawn one in its colour (the
+ * game's own Crosshair row turns it off); and its size within the game's
+ * square, a quarter, half, three quarters or all of it (apply_crosshair).
+ * Words, not numbers: the font's digits stand taller than its letters. On
+ * Game Options right under the game's Crosshair row, so "style" and "size". */
+static const char *const k_crosshairs[] = {"original", "cross", "dot", "x", "circle"};
+static const char *const k_crosshair_sizes[] = {"tiny", "small", "medium", "full"};
 /* Resampling: how the emulated audio chip takes each sound (most are 11 to
  * 32 kHz) to 48 kHz. "standard" is xemu's, libsamplerate's fastest sinc,
  * flat to about 72% of a sound's own top frequency; "high" a longer sinc
@@ -198,6 +208,9 @@ static const VideoSetting k_settings[SETTING_COUNT] = {
     {"club_hold", "club hold", k_club_holds, COUNT(k_club_holds), 0},
     {"keep_weapons", "keep weapons", k_switches, COUNT(k_switches), 0},
     {"fall_damage", "fall damage", k_fall_damages, COUNT(k_fall_damages), 0},
+    /* On Game Options (add_game_rows). */
+    {"crosshair_style", "style", k_crosshairs, COUNT(k_crosshairs), 0},
+    {"crosshair_size", "size", k_crosshair_sizes, COUNT(k_crosshair_sizes), COUNT(k_crosshair_sizes) - 1},
     /* On Sound Options. Stereo by default, as the console's own default. */
     {"audio_output", "audio out", k_audio_outputs, COUNT(k_audio_outputs), 1},
     /* On Sound Options, under Audio out. */
@@ -899,6 +912,8 @@ static int values_of(int setting)
 #define GAME_TEXT_LIGHTING 72    /* after LOD range's four */
 #define GAME_TEXT_RESAMPLING 75  /* after PPL's two */
 #define GAME_TEXT_FALL_DAMAGE 78 /* after Resampling's two */
+#define GAME_TEXT_CROSSHAIR 82   /* after Fall damage's three (style) */
+#define GAME_TEXT_CROSSHAIR_SIZE (GAME_TEXT_CROSSHAIR + 1 + COUNT(k_crosshairs))
 
 static int in_game_text(int setting)
 {
@@ -907,7 +922,7 @@ static int in_game_text(int setting)
            setting == SET_LOOK_LIMIT || setting == SET_CLUB_HOLD || setting == SET_AUDIO_OUTPUT ||
            setting == SET_HEAT_HAZE || setting == SET_SCENE_WIDTH || setting == SET_CUTSCENES ||
            setting == SET_LOD_RANGE || setting == SET_LIGHTING || setting == SET_RESAMPLING ||
-           setting == SET_FALL_DAMAGE;
+           setting == SET_FALL_DAMAGE || setting == SET_CROSSHAIR || setting == SET_CROSSHAIR_SIZE;
 }
 
 static int text_label(int setting)
@@ -929,6 +944,8 @@ static int text_label(int setting)
     if (setting == SET_LIGHTING) return GAME_TEXT_LIGHTING;
     if (setting == SET_RESAMPLING) return GAME_TEXT_RESAMPLING;
     if (setting == SET_FALL_DAMAGE) return GAME_TEXT_FALL_DAMAGE;
+    if (setting == SET_CROSSHAIR) return GAME_TEXT_CROSSHAIR;
+    if (setting == SET_CROSSHAIR_SIZE) return GAME_TEXT_CROSSHAIR_SIZE;
     for (s = 0; s < setting; s++)
         if (!in_game_text(s)) key += 1 + (values_of(s) == s ? k_settings[s].count : 0);
     return key;
@@ -1944,6 +1961,145 @@ static int show_language_row(Node *screen, const char *unused)
     return shown == 2;
 }
 
+/* ── Game Options' added rows ─────────────────────────────────────
+ *
+ * Game Options (the front end's and the pause menu's) takes Crosshair style
+ * and Crosshair size under the game's own Crosshair row (on/off) and Fall
+ * damage at the end. Each is a copy of the HUD row, its label and its value
+ * box, showing GameOptions.txm's text and the setting's Video.hst item, with
+ * a copy of the "hud > 1" link as its range rule, named with HUD where the
+ * screen names it at setup and fade. The eight rows are spaced as the made
+ * pages' (VIDEO_STEP apart, TEXT_SCALE text) to fit above BACK. */
+static const struct { int setting; const char *row, *box; } k_game_rows[] = {
+    {SET_CROSSHAIR, "crosshairstyle", "crosshairstyleValueWidget"},
+    {SET_CROSSHAIR_SIZE, "crosshairsize", "crosshairsizeValueWidget"},
+    {SET_FALL_DAMAGE, "falldamage", "falldamageValueWidget"},
+};
+/* Top to bottom: each row's label and value box. */
+static const char *const k_game_order[][2] = {
+    {"aim", "autoaimValueWidget"}, {"hud", "hudValueWidget"}, {"crosshair", "crosshairValueWidget"},
+    {"crosshairstyle", "crosshairstyleValueWidget"}, {"crosshairsize", "crosshairsizeValueWidget"},
+    {"violence", "violenceValueWidget"}, {"language", "languageValueWidget"}, {"falldamage", "falldamageValueWidget"},
+};
+
+static int link_is(const Node *link, const char *name)
+{
+    size_t n = strlen(name);
+    return !strcmp(link->name, "LINK") && link->value_size == n && !memcmp(link->value, name, n);
+}
+
+static int add_game_rows(Node *screen)
+{
+    uint32_t at = 0, i, j;
+    Node *row = actor_named(screen, "hud", NULL), *box = actor_named(screen, "hudValueWidget", &at);
+    Node *aim = actor_named(screen, "aim", NULL), *deity = actor_named(screen, "DeityNoFade", NULL), *limit = NULL;
+    float top[3], row_scale[3];
+    int id = 0, r, label_ids[COUNT(k_game_rows)];
+    char name[48];
+    if (!row || !box || !aim || !deity || !get_vector(child(aim, "POS"), top) ||
+            !get_vector(child(row, "SCALE"), row_scale) || !child(row, "ACTOR_VARIABLES") ||
+            !child(box, "ACTOR_VARIABLES")) {
+        fprintf(stderr, "[VIDEO] game options: not as expected; Fall damage and the crosshair rows left off it\n");
+        return 1;
+    }
+    for (i = 0; i < deity->count && !limit; i++)
+        if (link_is(deity->children[i], "hud > 1")) limit = deity->children[i];
+    if (!limit) {
+        fprintf(stderr, "[VIDEO] game options: no range rule to copy; Fall damage and the crosshair rows left off it\n");
+        return 1;
+    }
+    limit = node_clone(limit);
+    for (i = 0; i < screen->count; i++)
+        if (actor_id(screen->children[i]) > id) id = actor_id(screen->children[i]);
+
+    for (r = 0; r < COUNT(k_game_rows); r++) {
+        int setting = k_game_rows[r].setting, item = setting + 1, last = k_settings[setting].count - 1;
+        int label_id = ++id, value_id = ++id;
+        Node *label = node_clone(row), *value = node_clone(box), *vars, *range, *events;
+        label_ids[r] = label_id;
+
+        set_byte(child(label, "ID"), label_id);
+        set_text(child(label, "NAME"), k_game_rows[r].row);
+        vars = child(label, "ACTOR_VARIABLES");
+        set_text(child(vars, "W_TMF"), GAME_TXM);
+        set_byte(child(vars, "W_TMN"), text_label(setting));
+        for (i = 0; i < label->count; i++) {
+            events = child(label->children[i], "EVENTS");
+            for (j = 0; events && j < events->count; j++)
+                if (target_of(events->children[j], name, sizeof name) && !strcmp(name, "hudValueWidget"))
+                    retarget(events->children[j], k_game_rows[r].box, value_id);
+        }
+
+        set_byte(child(value, "ID"), value_id);
+        set_text(child(value, "NAME"), k_game_rows[r].box);
+        vars = child(value, "ACTOR_VARIABLES");
+        set_text(child(vars, "W_TMF"), GAME_TXM);
+        set_byte(child(vars, "W_TMN"), text_values(setting));
+        set_text(child(vars, "W_THF"), VIDEO_HST);
+        set_byte(child(vars, "W_THI"), item);
+        set_text(child(vars, "A_HIF"), VIDEO_HST);
+        set_byte(child(vars, "A_HII"), item);
+        for (i = 0; i < vars->count; i++)
+            if (!strcmp(vars->children[i]->name, "W_SUHI")) { node_remove(vars, i); break; }
+
+        node_insert(screen, ++at, label);
+        node_insert(screen, ++at, value);
+
+        range = node_clone(limit);
+        snprintf(name, sizeof name, "%s > %d", k_game_rows[r].row, last);
+        set_text(range, name);
+        set_text(child(child(range, "CAUSE"), "HSTF"), VIDEO_HST);
+        set_byte(child(child(range, "CAUSE"), "ITM"), item);
+        set_byte(child(child(range, "CAUSE"), "VAL"), last);
+        events = child(range, "EVENTS");
+        for (j = 0; events && j < events->count; j++)
+            if (is_event(events->children[j], "Hist")) {
+                set_text(child(events->children[j], "HSTF"), VIDEO_HST);
+                set_byte(child(events->children[j], "ITM"), item);
+                set_byte(child(events->children[j], "VAL"), last);
+            }
+        node_insert(deity, deity->count, range);
+    }
+    node_free(limit);
+
+    /* Named with HUD at setup ("init"), fade and the pause menu's back. */
+    for (i = 0; i < deity->count; i++) {
+        Node *events = child(deity->children[i], "EVENTS");
+        for (j = 0; events && j < events->count; j++) {
+            Node *event = events->children[j];
+            if (is_event(event, "Name.") && target_of(event, name, sizeof name) && !strcmp(name, "hud"))
+                for (r = 0; r < COUNT(k_game_rows); r++) event_copy_after(events, j++, k_game_rows[r].row, label_ids[r]);
+        }
+    }
+
+    /* Every row restacked, as make_page lays its rows out. */
+    for (r = 0; r < COUNT(k_game_order); r++) {
+        Node *label = actor_named(screen, k_game_order[r][0], NULL), *value = actor_named(screen, k_game_order[r][1], NULL);
+        float position[3], scale[3];
+        if (!label || !value || !get_vector(child(label, "POS"), position) || !get_vector(child(label, "SCALE"), scale))
+            continue;
+        position[1] = top[1] + ROW_RAISE - r * VIDEO_STEP;
+        set_vector(child(label, "POS"), position);
+        scale[0] = ROW_WIDTH;
+        scale[1] = row_scale[1] * TEXT_SCALE;
+        set_vector(child(label, "SCALE"), scale);
+        if (!get_vector(child(value, "POS"), position) || !get_vector(child(value, "SCALE"), scale)) continue;
+        position[0] += (ROW_WIDTH - row_scale[0]) / 2;
+        position[1] = top[1] + ROW_RAISE - r * VIDEO_STEP;
+        set_vector(child(value, "POS"), position);
+        scale[1] *= TEXT_SCALE;
+        set_vector(child(value, "SCALE"), scale);
+    }
+    fprintf(stderr, "[VIDEO] game options: Crosshair style, Crosshair size and Fall damage added\n");
+    return 1;
+}
+
+/* Game Options: the Language row shown (show_language_row), then the rows above. */
+static int game_options_screen(Node *screen, const char *unused)
+{
+    return show_language_row(screen, unused) && add_game_rows(screen);
+}
+
 /* The four movie screens (the opening, Tarkeen, Tyrannus and the ending)
  * play the chosen language's movie, data\Video\<Language>\<name>.xmv: the
  * PAL release's dubbed ones, of which the USA disc has only English. A
@@ -2214,9 +2370,9 @@ static int write_patch(const char *game_dir)
     snprintf(from, sizeof from, SCREENS "ingamesoundvideo\\ingamesoundvideo.ati");
     if (!patch_screen(&trees, from, from, &files[PAUSE_SOUND_OPTIONS], add_audio_rows, NULL)) goto done;
     snprintf(from, sizeof from, SCREENS "gameoptions\\gameoptions.ati");
-    if (!patch_screen(&trees, from, from, &files[GAME_OPTIONS], show_language_row, NULL)) goto done;
+    if (!patch_screen(&trees, from, from, &files[GAME_OPTIONS], game_options_screen, NULL)) goto done;
     snprintf(from, sizeof from, SCREENS "ingameoptions\\ingameoptions.ati");
-    if (!patch_screen(&trees, from, from, &files[PAUSE_GAME_OPTIONS], show_language_row, NULL)) goto done;
+    if (!patch_screen(&trees, from, from, &files[PAUSE_GAME_OPTIONS], game_options_screen, NULL)) goto done;
     for (i = 0; i < COUNT(k_movie_screens); i++) {
         snprintf(from, sizeof from, SCREENS "%s\\%s.ati", k_movie_screens[i], k_movie_screens[i]);
         if (!patch_screen(&trees, from, from, &files[MOVIE_SCREENS + i], english_movies, game_dir)) goto done;
@@ -2636,6 +2792,205 @@ static void apply_frames(void)
     xbox_Nv2aSetVblankRate(rate ? rate : 59.94);
 }
 
+/* ── Crosshair (issue #42) ───────────────────────────────────────── */
+
+/* The aiming crosshair (osg_dl_maintarget, 32x32 DXT3, every weapon's) and
+ * the rocket launcher's reticle (osg_bg_rocketret, 64x64), known to the
+ * renderer by the hash of their bytes as the game loads them: a .tgax after
+ * its 64-byte header, all mip levels. The health icon's stone cross
+ * (osg_bh_cross) is not a crosshair and is left alone. */
+#define CROSSHAIR_HASH 0x447D2701C6F881E5ull
+#define ROCKET_RETICLE_HASH 0xA94D30216BDA9B4Cull
+#define CROSSHAIR_CANVAS 128   /* drawn and resized crosshairs: 4x the game's 32 */
+#define CROSSHAIR_PIXELS (CROSSHAIR_CANVAS * CROSSHAIR_CANVAS * 4 / 3 + 1)
+static uint32_t s_crosshair_original[32 * 32], s_rocket_original[64 * 64];   /* BGRA, the top level */
+static int s_crosshair_loaded, s_rocket_loaded;
+static uint32_t s_crosshair_colour = 0xFFE02020u;   /* the original's, once read */
+
+static uint32_t bgra(int r, int g, int b, int a)
+{
+    return (uint32_t)a << 24 | (uint32_t)r << 16 | (uint32_t)g << 8 | (uint32_t)b;
+}
+
+/* DXT3's top level, `width` x `height`, to BGRA. */
+static void dxt3_decode(const uint8_t *data, int width, int height, uint32_t *out)
+{
+    int bx, by, i;
+    for (by = 0; by < height / 4; by++)
+        for (bx = 0; bx < width / 4; bx++) {
+            const uint8_t *block = data + (by * (width / 4) + bx) * 16;
+            uint16_t c0 = (uint16_t)(block[8] | block[9] << 8), c1 = (uint16_t)(block[10] | block[11] << 8);
+            uint32_t bits = (uint32_t)block[12] | (uint32_t)block[13] << 8 | (uint32_t)block[14] << 16 |
+                            (uint32_t)block[15] << 24;
+            int rgb[4][3];
+            rgb[0][0] = (c0 >> 11 & 31) * 255 / 31; rgb[0][1] = (c0 >> 5 & 63) * 255 / 63; rgb[0][2] = (c0 & 31) * 255 / 31;
+            rgb[1][0] = (c1 >> 11 & 31) * 255 / 31; rgb[1][1] = (c1 >> 5 & 63) * 255 / 63; rgb[1][2] = (c1 & 31) * 255 / 31;
+            for (i = 0; i < 3; i++) {
+                rgb[2][i] = (2 * rgb[0][i] + rgb[1][i]) / 3;
+                rgb[3][i] = (rgb[0][i] + 2 * rgb[1][i]) / 3;
+            }
+            for (i = 0; i < 16; i++) {
+                int alpha = (block[i / 2] >> (i % 2 * 4) & 15) * 17, index = bits >> (2 * i) & 3;
+                out[(by * 4 + i / 4) * width + bx * 4 + i % 4] = bgra(rgb[index][0], rgb[index][1], rgb[index][2], alpha);
+            }
+        }
+}
+
+/* `side` x `side` DXT3 from the archives (a .tgax: 64-byte header, then the levels). */
+static int load_crosshair_file(Trees *trees, const char *path, int side, uint32_t *out)
+{
+    Buffer file = {0};
+    int ok = trees_read(trees, path, &file) && file.size >= 64 + (size_t)side * side;
+    if (ok) dxt3_decode(file.data + 64, side, side, out);
+    free(file.data);
+    return ok;
+}
+
+static void load_crosshairs(const char *game_dir)
+{
+    Trees trees;
+    int i, n = 0, r = 0, g = 0, b = 0;
+    if (!trees_open(&trees, game_dir)) {
+        trees_close(&trees);
+        return;
+    }
+    s_crosshair_loaded = load_crosshair_file(&trees, "data\\textures\\onscreengraphics\\weapons\\basic\\osg_dl_maintarget.tgax",
+                                             32, s_crosshair_original);
+    s_rocket_loaded = load_crosshair_file(&trees, "data\\textures\\onscreengraphics\\mainscreen\\osg_bg_rocketret.tgax",
+                                          64, s_rocket_original);
+    trees_close(&trees);
+    /* Drawn crosshairs take the original's colour: its solid pixels' mean. */
+    for (i = 0; s_crosshair_loaded && i < 32 * 32; i++)
+        if ((s_crosshair_original[i] >> 24) >= 128) {
+            r += s_crosshair_original[i] >> 16 & 255; g += s_crosshair_original[i] >> 8 & 255;
+            b += s_crosshair_original[i] & 255; n++;
+        }
+    if (n) s_crosshair_colour = bgra(r / n, g / n, b / n, 255);
+}
+
+/* `image` (side x side, BGRA) at texture coordinate (u, v), bilinear on
+ * premultiplied colour; outside it, clear. */
+static uint32_t crosshair_sample(const uint32_t *image, int side, float u, float v)
+{
+    float x = u * side - 0.5f, y = v * side - 0.5f, sum[4] = {0}, alpha;
+    int x0 = (int)floorf(x), y0 = (int)floorf(y), dx, dy, c;
+    for (dy = 0; dy < 2; dy++)
+        for (dx = 0; dx < 2; dx++) {
+            int sx = x0 + dx, sy = y0 + dy;
+            float w = (dx ? x - x0 : 1 - (x - x0)) * (dy ? y - y0 : 1 - (y - y0)), a;
+            uint32_t p;
+            if (sx < 0 || sy < 0 || sx >= side || sy >= side) continue;
+            p = image[sy * side + sx];
+            a = (p >> 24) / 255.0f;
+            for (c = 0; c < 3; c++) sum[c] += w * a * (p >> (16 - 8 * c) & 255);
+            sum[3] += w * a;
+        }
+    alpha = sum[3];
+    if (alpha <= 0.0f) return 0;
+    return bgra((int)(sum[0] / alpha + 0.5f), (int)(sum[1] / alpha + 0.5f), (int)(sum[2] / alpha + 0.5f),
+                (int)(alpha * 255 + 0.5f));
+}
+
+/* Whether (x, y), from -1 to 1 across the style's own square, is inside it;
+ * lines keep one width at every `scale` (the square's share of the game's). */
+static int crosshair_inside(int style, float x, float y, float scale)
+{
+    const float thick = 0.07f / scale, arm = 0.8f;
+    float u, v, radius;
+    switch (style) {
+    case 1:   /* cross */
+        return (fabsf(x) <= thick && fabsf(y) <= arm) || (fabsf(y) <= thick && fabsf(x) <= arm);
+    case 2:   /* dot */
+        return x * x + y * y <= 0.16f * 0.16f;
+    case 3:   /* x */
+        u = (x + y) * 0.70710678f; v = (x - y) * 0.70710678f;
+        return (fabsf(u) <= thick && fabsf(v) <= arm) || (fabsf(v) <= thick && fabsf(u) <= arm);
+    case 4:   /* circle */
+        radius = sqrtf(x * x + y * y);
+        return fabsf(radius - 0.55f) <= thick && radius <= 1.0f;
+    }
+    return 0;
+}
+
+/* Each level after the one before, half its size, down to 1x1; premultiplied
+ * box filter. `image` holds the top level and room for the rest. Returns the
+ * level count. */
+static uint32_t crosshair_mips(uint32_t *image, int side)
+{
+    uint32_t levels = 1;
+    uint32_t *from = image;
+    while (side > 1) {
+        int half = side / 2, x, y, dx, dy, c;
+        uint32_t *to = from + side * side;
+        for (y = 0; y < half; y++)
+            for (x = 0; x < half; x++) {
+                float sum[4] = {0};
+                for (dy = 0; dy < 2; dy++)
+                    for (dx = 0; dx < 2; dx++) {
+                        uint32_t p = from[(2 * y + dy) * side + 2 * x + dx];
+                        float a = (p >> 24) / 255.0f;
+                        for (c = 0; c < 3; c++) sum[c] += a * (p >> (16 - 8 * c) & 255);
+                        sum[3] += a;
+                    }
+                to[y * half + x] = sum[3] <= 0.0f ? 0 :
+                    bgra((int)(sum[0] / sum[3] + 0.5f), (int)(sum[1] / sum[3] + 0.5f), (int)(sum[2] / sum[3] + 0.5f),
+                         (int)(sum[3] / 4 * 255 + 0.5f));
+            }
+        from = to;
+        side = half;
+        levels++;
+    }
+    return levels;
+}
+
+/* The crosshair image for `style` (k_crosshairs, 0 to 4) at `scale` of the
+ * game's square, into `out` (CROSSHAIR_PIXELS) with its mip levels; 0 when
+ * there is nothing to draw it from. */
+static uint32_t crosshair_image(int style, float scale, const uint32_t *original, int original_side, uint32_t *out)
+{
+    const int side = CROSSHAIR_CANVAS, samples = 4;
+    int x, y, sx, sy;
+    if (!style && !original) return 0;
+    for (y = 0; y < side; y++)
+        for (x = 0; x < side; x++) {
+            float u = (x + 0.5f) / side, v = (y + 0.5f) / side;
+            int covered = 0;
+            if (!style) {
+                out[y * side + x] = crosshair_sample(original, original_side, 0.5f + (u - 0.5f) / scale,
+                                                     0.5f + (v - 0.5f) / scale);
+                continue;
+            }
+            for (sy = 0; sy < samples; sy++)
+                for (sx = 0; sx < samples; sx++) {
+                    float px = ((x + (sx + 0.5f) / samples) / side * 2 - 1) / scale;
+                    float py = ((y + (sy + 0.5f) / samples) / side * 2 - 1) / scale;
+                    covered += crosshair_inside(style, px, py, scale);
+                }
+            out[y * side + x] = covered ? (s_crosshair_colour & 0x00FFFFFFu) |
+                                          (uint32_t)(covered * 255 / (samples * samples)) << 24 : 0;
+        }
+    return crosshair_mips(out, side);
+}
+
+/* From the menu or the ini, any thread (the renderer takes it at a flip). */
+static void apply_crosshair(void)
+{
+    static uint32_t image[CROSSHAIR_PIXELS];
+    int style = s_values[SET_CROSSHAIR], size = s_values[SET_CROSSHAIR_SIZE];
+    float scale = (size + 1) / (float)COUNT(k_crosshair_sizes);
+    uint32_t levels;
+    /* The game's own images where nothing changes them. */
+    if (!style && size == COUNT(k_crosshair_sizes) - 1) nv2a_gpu_set_texture_override(CROSSHAIR_HASH, NULL, 0, 0, 0);
+    else if ((levels = crosshair_image(style, scale, s_crosshair_loaded ? s_crosshair_original : NULL, 32, image)))
+        nv2a_gpu_set_texture_override(CROSSHAIR_HASH, image, CROSSHAIR_CANVAS, CROSSHAIR_CANVAS, levels);
+    else nv2a_gpu_set_texture_override(CROSSHAIR_HASH, NULL, 0, 0, 0);
+    /* The rocket reticle keeps its look and takes the size. */
+    if (size == COUNT(k_crosshair_sizes) - 1 || !s_rocket_loaded)
+        nv2a_gpu_set_texture_override(ROCKET_RETICLE_HASH, NULL, 0, 0, 0);
+    else if ((levels = crosshair_image(0, scale, s_rocket_original, 64, image)))
+        nv2a_gpu_set_texture_override(ROCKET_RETICLE_HASH, image, CROSSHAIR_CANVAS, CROSSHAIR_CANVAS, levels);
+}
+
 static void apply_setting(int setting)
 {
     switch (setting) {
@@ -2671,6 +3026,8 @@ static void apply_setting(int setting)
     case SET_LADDER_FREELOOK:
     case SET_LOOK_LIMIT:             /* read each frame */
     case SET_CLUB_HOLD:
+    case SET_CROSSHAIR:
+    case SET_CROSSHAIR_SIZE: apply_crosshair(); break;
     case SET_FALL_DAMAGE:            /* read at each landing */
     case SET_AUDIO_OUTPUT:           /* read at start-up: the next start's */
     case SET_KEEP_WEAPONS: break;    /* read at each level's start */
@@ -3868,6 +4225,8 @@ void video_settings_start(const char *game_dir)
     apply_frames();
     load_pc_icons();
     load_pc_cursor();
+    load_crosshairs(game_dir);
+    apply_crosshair();
     apply_setting(SET_ANISOTROPY);
     apply_setting(SET_MSAA);
     apply_setting(SET_FOLIAGE_AA);

@@ -495,7 +495,9 @@ effect at once and are kept in `turok_settings.ini` beside the exe:
 | Look limit | original, extended (original by default: the game's 70 degrees up or down; extended lets the view look up or down to 85 degrees, for enemies below or above; on the PC Settings page) | |
 | Club hold | original, charge (original by default: with the war club a press swings at once and, held a second, the charged strike follows the swing; "charge" makes a tap swing when released -- a moment later -- and a hold go straight to the charged strike, with no swing first; combos are unchanged; on the PC Settings page) | |
 | Keep weapons | off, on (off by default; weapons you own stay yours from level to level; on the PC Settings page) | |
-| Fall damage | original, half, off (original by default; on the PC Settings page; see below) | |
+| Fall damage | original, half, off (original by default; on Game Options; see below) | |
+| Style (crosshair) | original, cross, dot, x, circle (original by default; on Game Options, under the game's own Crosshair on/off; see below) | |
+| Size (crosshair) | tiny, small, medium, full (full by default: a quarter, half, three quarters or all of the game's crosshair; on Game Options) | |
 | Resampling | standard, high (standard by default; on the game's Sound Options page, under Audio out; how sounds are converted to 48 kHz, see below) | `RECOMP_APU_RESAMPLE` (`fast`, `high`) |
 | Draw distance | normal, 2x, 4x, 8x (2x by default) | |
 | LOD range | original, 2x, 4x, max (original by default: characters and other models switch to their less detailed versions at the game's own distances. 2x and 4x keep the detailed ones twice or four times as far, max at any distance, for a little frame rate: about 8% at max in the Chapter 1 jungle. A model with only one version does not change; issue #34's distant guard was one, its lighting coarse because the game lights per vertex. `RECOMP_LOD_TRACE=1` logs what the two detail choices see) | |
@@ -582,12 +584,26 @@ saves the kept weapons with your progress as it saves any weapon. Saved as
 
 **Fall damage.** A landing faster than the player's minimum fall-damage
 speed takes health in proportion, up to all of it at the maximum speed (the
-one where the falling scream starts). **Fall damage**, under **Options > PC
-Settings**, is **Original** by default, as on the Xbox. **Half** takes half
+one where the falling scream starts). **Fall damage**, the last row of
+**Options > Game Options**, is **Original** by default, as on the Xbox. **Half** takes half
 as much from any landing, so the fall that kills is one twice as fast (the
 scream moves with it); **Off** takes none and drops the scream. It takes
 effect at the next landing. Saved as
 `fall_damage=half` or `off` in `turok_settings.ini` (issue #40).
+
+**Crosshair.** **Options > Game Options** has the game's own **Crosshair**
+row (on or off) and, under it, its **Style** and **Size**.
+Style is **Original** by default: the game's red crosshair, the same for
+every weapon. **Cross**, **Dot**, **X** and **Circle** draw a plain one in its
+colour instead. **Size** is **Full** by default; **Medium**, **Small** and
+**Tiny** shrink it to three quarters, half and a quarter of the game's, the original and the rocket launcher's reticle
+too; lines keep their width. Game Options' rows sit closer together, with
+smaller text, as on Video Options, so its eight fit.
+Both take effect at once. Saved as `crosshair_style=` and `crosshair_size=` in
+`turok_settings.ini` (issue #42). They replace the crosshair's image, known
+to the renderer by a hash of the game's own (osg_dl_maintarget, the rocket's
+osg_bg_rocketret, read from the archives for resizing), so it never grows
+past the game's square.
 
 - **Widescreen** widens the view rather than stretching it (Hor+): the game's
   3D programs project through c96 (rigid) or c187 (skinned), and that row is

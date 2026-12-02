@@ -36,13 +36,25 @@ int main(void)
     assert(value_index(SET_RESAMPLING, "standard") == 0 && value_index(SET_RESAMPLING, "High") == 1);
     assert(SET_RESAMPLING >= SETTINGS_ROWS_END && strlen(k_settings[SET_RESAMPLING].label) <= 15);
     assert(in_game_text(SET_RESAMPLING) && text_label(SET_RESAMPLING) == GAME_TEXT_RESAMPLING);
-    /* Fall damage (issue #40): the game's by default, the last PC Settings row,
-     * its text keys after Resampling's. */
+    /* Fall damage (issue #40): the game's by default, on Game Options (after
+     * PC Settings' rows), its text keys after Resampling's. */
     assert(k_settings[SET_FALL_DAMAGE].count == 3 && k_settings[SET_FALL_DAMAGE].fallback == 0);
     assert(value_index(SET_FALL_DAMAGE, "original") == 0 && value_index(SET_FALL_DAMAGE, "Half") == 1 &&
            value_index(SET_FALL_DAMAGE, "off") == 2);
-    assert(SET_FALL_DAMAGE == SETTINGS_ROWS_END - 1 && strlen(k_settings[SET_FALL_DAMAGE].label) <= 15);
+    assert(SET_FALL_DAMAGE == SETTINGS_ROWS_END && strlen(k_settings[SET_FALL_DAMAGE].label) <= 15);
     assert(in_game_text(SET_FALL_DAMAGE) && text_label(SET_FALL_DAMAGE) == GAME_TEXT_RESAMPLING + 3);
+    /* Crosshair style and size (issue #42): the game's at full size by default,
+     * on Game Options with Fall damage, their text keys after Fall damage's.
+     * No "off": the game's own Crosshair row is that. */
+    assert(k_settings[SET_CROSSHAIR].count == 5 && k_settings[SET_CROSSHAIR].fallback == 0);
+    assert(value_index(SET_CROSSHAIR, "original") == 0 && value_index(SET_CROSSHAIR, "Dot") == 2 &&
+           value_index(SET_CROSSHAIR, "circle") == 4 && value_index(SET_CROSSHAIR, "off") < 0);
+    assert(k_settings[SET_CROSSHAIR_SIZE].count == 4 && k_settings[SET_CROSSHAIR_SIZE].fallback == 3);
+    assert(value_index(SET_CROSSHAIR_SIZE, "full") == 3 && value_index(SET_CROSSHAIR_SIZE, "Tiny") == 0);
+    assert(SET_CROSSHAIR == SETTINGS_ROWS_END + 1 && SET_CROSSHAIR_SIZE == SETTINGS_ROWS_END + 2);
+    assert(strlen(k_settings[SET_CROSSHAIR].label) <= 15 && strlen(k_settings[SET_CROSSHAIR_SIZE].label) <= 15);
+    assert(text_label(SET_CROSSHAIR) == text_values(SET_FALL_DAMAGE) + 3);
+    assert(text_label(SET_CROSSHAIR_SIZE) == text_values(SET_CROSSHAIR) + 5);
     assert(value_index(SET_HEAT_HAZE, "original") == 1);
     assert(value_index(SET_HEAT_HAZE, "smooth") == 2);
     assert(value_index(SET_HEAT_HAZE, "sharp") == 2);
