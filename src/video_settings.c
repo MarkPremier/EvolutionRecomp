@@ -79,8 +79,9 @@ enum { SET_RESOLUTION, SET_ASPECT, SET_CUTSCENES, SET_DISPLAY, SET_VSYNC, SET_FR
        SET_HEAT_HAZE, SET_SHADOWS, SET_LIGHTING, SET_ICONS,
        SET_MOUSE_LOOK, SET_MOUSE_SPEED, SET_FLIGHT_MOUSE, SET_FLIGHT_SPEED, SET_FLIGHT_INVERT,
        SET_CONTROLLER_AIM, SET_LADDER_FREELOOK, SET_LOOK_LIMIT, SET_CLUB_HOLD, SET_KEEP_WEAPONS,
-       SET_FALL_DAMAGE, SET_CROSSHAIR, SET_CROSSHAIR_SIZE, SET_AUDIO_OUTPUT, SET_RESAMPLING, SETTING_COUNT };
-/* PC Settings' rows end here; Fall damage and the crosshair's are on Game
+       SET_FALL_DAMAGE, SET_CROSSHAIR, SET_CROSSHAIR_SIZE, SET_AUDIO_OUTPUT, SET_RESAMPLING, SET_SKIP_INTRO,
+       SETTING_COUNT };
+/* PC Settings' rows end here; Fall damage, the crosshair and Skip intro are on Game
  * Options (add_game_rows), Audio out and Resampling on Sound Options
  * (add_audio_rows). */
 #define SETTINGS_ROWS_END SET_FALL_DAMAGE
@@ -217,6 +218,7 @@ static const VideoSetting k_settings[SETTING_COUNT] = {
     {"audio_output", "audio out", k_audio_outputs, COUNT(k_audio_outputs), 1},
     /* On Sound Options, under Audio out. */
     {"audio_resampling", "resampling", k_resamplings, COUNT(k_resamplings), 0},
+    {"skip_intro", "skip intro", k_switches, COUNT(k_switches), 0},
 };
 
 static int s_values[SETTING_COUNT];
@@ -916,6 +918,7 @@ static int values_of(int setting)
 #define GAME_TEXT_FALL_DAMAGE 78 /* after Resampling's two */
 #define GAME_TEXT_CROSSHAIR 82   /* after Fall damage's three (style) */
 #define GAME_TEXT_CROSSHAIR_SIZE (GAME_TEXT_CROSSHAIR + 1 + COUNT(k_crosshairs))
+#define GAME_TEXT_SKIP_INTRO (GAME_TEXT_CROSSHAIR_SIZE + 1 + COUNT(k_crosshair_sizes))
 
 static int in_game_text(int setting)
 {
@@ -924,7 +927,8 @@ static int in_game_text(int setting)
            setting == SET_LOOK_LIMIT || setting == SET_CLUB_HOLD || setting == SET_AUDIO_OUTPUT ||
            setting == SET_HEAT_HAZE || setting == SET_SCENE_WIDTH || setting == SET_CUTSCENES ||
            setting == SET_LOD_RANGE || setting == SET_LIGHTING || setting == SET_RESAMPLING ||
-           setting == SET_FALL_DAMAGE || setting == SET_CROSSHAIR || setting == SET_CROSSHAIR_SIZE;
+           setting == SET_FALL_DAMAGE || setting == SET_CROSSHAIR || setting == SET_CROSSHAIR_SIZE ||
+           setting == SET_SKIP_INTRO;
 }
 
 static int text_label(int setting)
@@ -948,6 +952,7 @@ static int text_label(int setting)
     if (setting == SET_FALL_DAMAGE) return GAME_TEXT_FALL_DAMAGE;
     if (setting == SET_CROSSHAIR) return GAME_TEXT_CROSSHAIR;
     if (setting == SET_CROSSHAIR_SIZE) return GAME_TEXT_CROSSHAIR_SIZE;
+    if (setting == SET_SKIP_INTRO) return GAME_TEXT_SKIP_INTRO;
     for (s = 0; s < setting; s++)
         if (!in_game_text(s)) key += 1 + (values_of(s) == s ? k_settings[s].count : 0);
     return key;
@@ -1967,21 +1972,23 @@ static int show_language_row(Node *screen, const char *unused)
  *
  * Game Options (the front end's and the pause menu's) takes Crosshair style
  * and Crosshair size under the game's own Crosshair row (on/off) and Fall
- * damage at the end. Each is a copy of the HUD row, its label and its value
+ * damage and Skip intro at the end. Each copies the HUD row's label and value
  * box, showing GameOptions.txm's text and the setting's Video.hst item, with
  * a copy of the "hud > 1" link as its range rule, named with HUD where the
- * screen names it at setup and fade. The eight rows are spaced as the made
+ * screen names it at setup and fade. The rows are spaced as the made
  * pages' (VIDEO_STEP apart, TEXT_SCALE text) to fit above BACK. */
 static const struct { int setting; const char *row, *box; } k_game_rows[] = {
     {SET_CROSSHAIR, "crosshairstyle", "crosshairstyleValueWidget"},
     {SET_CROSSHAIR_SIZE, "crosshairsize", "crosshairsizeValueWidget"},
     {SET_FALL_DAMAGE, "falldamage", "falldamageValueWidget"},
+    {SET_SKIP_INTRO, "skipintro", "skipintroValueWidget"},
 };
 /* Top to bottom: each row's label and value box. */
 static const char *const k_game_order[][2] = {
     {"aim", "autoaimValueWidget"}, {"hud", "hudValueWidget"}, {"crosshair", "crosshairValueWidget"},
     {"crosshairstyle", "crosshairstyleValueWidget"}, {"crosshairsize", "crosshairsizeValueWidget"},
     {"violence", "violenceValueWidget"}, {"language", "languageValueWidget"}, {"falldamage", "falldamageValueWidget"},
+    {"skipintro", "skipintroValueWidget"},
 };
 
 static int link_is(const Node *link, const char *name)
@@ -2001,13 +2008,13 @@ static int add_game_rows(Node *screen)
     if (!row || !box || !aim || !deity || !get_vector(child(aim, "POS"), top) ||
             !get_vector(child(row, "SCALE"), row_scale) || !child(row, "ACTOR_VARIABLES") ||
             !child(box, "ACTOR_VARIABLES")) {
-        fprintf(stderr, "[VIDEO] game options: not as expected; Fall damage and the crosshair rows left off it\n");
+        fprintf(stderr, "[VIDEO] game options: not as expected; extra rows left off it\n");
         return 1;
     }
     for (i = 0; i < deity->count && !limit; i++)
         if (link_is(deity->children[i], "hud > 1")) limit = deity->children[i];
     if (!limit) {
-        fprintf(stderr, "[VIDEO] game options: no range rule to copy; Fall damage and the crosshair rows left off it\n");
+        fprintf(stderr, "[VIDEO] game options: no range rule to copy; extra rows left off it\n");
         return 1;
     }
     limit = node_clone(limit);
@@ -2092,7 +2099,7 @@ static int add_game_rows(Node *screen)
         scale[1] *= TEXT_SCALE;
         set_vector(child(value, "SCALE"), scale);
     }
-    fprintf(stderr, "[VIDEO] game options: Crosshair style, Crosshair size and Fall damage added\n");
+    fprintf(stderr, "[VIDEO] game options: Crosshair style, Crosshair size, Fall damage and Skip intro added\n");
     return 1;
 }
 
@@ -2100,6 +2107,30 @@ static int add_game_rows(Node *screen)
 static int game_options_screen(Node *screen, const char *unused)
 {
     return show_language_row(screen, unused) && add_game_rows(screen);
+}
+
+/* Use SplashSequence's own skip event, which takes care of loading the menu
+ * background. BootUpSequence still loads options and handles save errors. */
+static int skip_startup_splash(Node *screen, const char *unused)
+{
+    Node *deity = actor_named(screen, "DeityNoFade", NULL);
+    Node *name = child(event_of(link_named(deity, "deity setup"), "Name."), "NAME");
+    (void)unused;
+    if (!is_text(name, "attract") || !link_named(deity, "skip")) return 0;
+    set_text(name, "skip");
+    return 1;
+}
+
+/* The menu background normally opens Press Start as an overlay. Open the
+ * same save-space check that pressing Start would request instead. */
+static int skip_press_start(Node *screen, const char *unused)
+{
+    Node *deity = actor_named(screen, "Deity", NULL);
+    Node *level = child(event_of(link_named(deity, "setup"), "Level"), "LN");
+    (void)unused;
+    if (!is_text(level, "$/Data/Levels/U_JCowlishaw\\Screens\\FirstInteractiveScreen\\FirstInteractiveScreen.atr")) return 0;
+    set_text(level, "$/Data/Levels/U_JCowlishaw\\Screens\\InitialSpaceCheck\\InitialSpaceCheck.atr");
+    return 1;
 }
 
 /* The four movie screens (the opening, Tarkeen, Tyrannus and the ending)
@@ -2307,7 +2338,7 @@ static int write_patch(const char *game_dir)
            SOUND_OPTIONS, PAUSE_SOUND_OPTIONS, GAME_OPTIONS, PAUSE_GAME_OPTIONS,
            CONTROL_HISTORY, PC_CONTROLS_HISTORY, GAME_TEXT,
            MOVIE_SCREENS, LANGUAGE_TEXT = MOVIE_SCREENS + COUNT(k_movie_screens), EDITED_TEXT = LANGUAGE_TEXT + 2 * COUNT(k_text_languages),
-           FILE_COUNT = EDITED_TEXT + TEXT_EDIT_FILES };
+           FILE_COUNT = EDITED_TEXT + TEXT_EDIT_FILES + 2 };
     PatchFile files[FILE_COUNT];
     size_t options_text_size, game_text_size, used = EDITED_TEXT;
     Trees trees;
@@ -2443,6 +2474,15 @@ static int write_patch(const char *game_dir)
             buffer_put(&out->data, from_text->data.data + base, from_text->data.size - base);
         }
     used += edit_texts(&trees, &files[EDITED_TEXT], TEXT_EDIT_FILES);
+    if (s_values[SET_SKIP_INTRO]) {
+        const char *splash = SCREENS "splashsequence\\splashsequence.ati";
+        const char *background = SCREENS "frontendbackground\\frontendbackground.ati";
+        if (patch_screen(&trees, splash, splash, &files[used], skip_startup_splash, NULL) &&
+            patch_screen(&trees, background, background, &files[used + 1], skip_press_start, NULL))
+            used += 2;
+        else
+            fprintf(stderr, "[VIDEO] Skip intro: startup screens could not be patched\n");
+    }
     snprintf(path, sizeof path, "%s\\patch0.tre", game_dir);
 
     if (!trees_read(&trees, "data\\history\\history.txt", &files[HISTORY_LIST].data)) goto done;
@@ -3034,8 +3074,9 @@ static void apply_setting(int setting)
     case SET_CROSSHAIR:
     case SET_CROSSHAIR_SIZE: apply_crosshair(); break;
     case SET_FALL_DAMAGE:            /* read at each landing */
-    case SET_AUDIO_OUTPUT:           /* read at start-up: the next start's */
-    case SET_KEEP_WEAPONS: break;    /* read at each level's start */
+    case SET_KEEP_WEAPONS:           /* read at each level's start */
+    case SET_SKIP_INTRO:             /* read when building the startup screens */
+    case SET_AUDIO_OUTPUT: break;   /* read at start-up */
     case SET_RESAMPLING: mcpx_apu_set_resample_quality(s_values[SET_RESAMPLING]); break;
     }
 }

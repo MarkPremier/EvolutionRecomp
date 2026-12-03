@@ -383,6 +383,11 @@ Options menu, from the front end or the pause menu. On the console they
 were kept only if you chose SAVE OPTIONS, and anything left unsaved came
 back as it was at the next start.
 
+Set **Options > Game Options > Skip intro** to **On** to start at the main
+menu on the next launch. This skips the startup logos, intro video and
+Press Start screen. It defaults to **Off**. The opening movie when starting
+a new game still plays.
+
 ### Language
 
 **Options > Game Options > Language** chooses English, French, German,
