@@ -4752,6 +4752,38 @@ void sub_001425C0(void)
     sub_001425C0_gen();
 }
 
+/* ── Walking in place at high frame rates ─────────────────────
+ *
+ * The simple walk (sub_00044580, this-call (box), ret 4: cutscene actors and
+ * others moved without the full physics step) tries a frame's move up to
+ * four times, sliding along what it hit. When two tries in a row got under
+ * a thousandth of the way (the hit's fraction, hit +0x14), the actor is
+ * stuck against the ground and the next try lifts it 0.01. That is per
+ * frame: at 60 fps a step is ~0.03 and a thousandth of it less than a
+ * float's rounding of the position, but at 300+ fps the rounding alone
+ * (0.000015 at 160 units out) is 0.2 to 1% of the step, so it read as
+ * having moved and was never lifted. Tal'Set walked in place at the gate
+ * in Through the Jungle's intro while the camera went on, and the scene
+ * was still waiting for him seconds after it should have ended. Above 60
+ * fps the fraction of a try from there (the mover sub_00041C90, this-call
+ * (move, hit, box, ?), ret 0x10, returning to 0x4468D) is taken of a 60
+ * fps step. At 60 fps and below nothing changes.
+ * RECOMP_STEP_LIFT_FIX=0: as the game has it. */
+extern void sub_00041C90_gen(void);
+void sub_00041C90(void)
+{
+    static int enabled = -1;
+    uint32_t caller = TUROK_MEM32(g_esp), hit = TUROK_MEM32(g_esp + 8u);
+    float seconds, fraction;
+    if (enabled < 0) enabled = !(getenv("RECOMP_STEP_LIFT_FIX") && *getenv("RECOMP_STEP_LIFT_FIX") == '0');
+    sub_00041C90_gen();
+    if (!enabled || caller != 0x0004468Du || !hit) return;
+    seconds = frame_seconds();
+    fraction = guest_float(hit + 0x14u);
+    if (seconds > 0.0f && seconds < 1.0f / 61.0f && fraction >= 0.001f && fraction * seconds * 60.0f < 0.001f)
+        put_guest_float(hit + 0x14u, 0.0f);
+}
+
 /* ── Ground lost on stair edges at high frame rates ────────────
  *
  * After its collision the player's update (sub_0014E960) asks whether the
