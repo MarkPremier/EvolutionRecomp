@@ -381,7 +381,8 @@ The game's own options (Control Setup's Invert Look, sound volumes, Game
 Options) are written to its Options save whenever you back out of the
 Options menu, from the front end or the pause menu. On the console they
 were kept only if you chose SAVE OPTIONS, and anything left unsaved came
-back as it was at the next start.
+back as it was at the next start. That entry is no longer needed, so it has
+been removed from the menu.
 
 Set **Options > Game Options > Skip intro** to **On** to start at the main
 menu on the next launch. This skips the startup logos, intro video and

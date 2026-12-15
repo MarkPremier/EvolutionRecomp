@@ -11,6 +11,7 @@
  *   - Options.ati (the Options screen) gains a VIDEO OPTIONS entry, a copy of
  *     SOUND OPTIONS, in the gap the console version left between SOUND OPTIONS
  *     and SAVE OPTIONS (where the PC version kept a control-setup entry).
+ *     SAVE OPTIONS itself goes: leaving the menu saves them.
  *   - VideoOptions.ati is GameOptions.ati with its rows renamed: RESOLUTION,
  *     DISPLAY and VSYNC, each showing and adjusting one item of a new history
  *     file, Video.hst, registered in history.txt.
@@ -1023,10 +1024,12 @@ static int add_menu_entry(Node *screen, const char *name, int text, const char *
 /* Options' entries top to bottom, evenly from the first: PC CONTROLS and PC
  * SETTINGS under CONTROL SETUP, VIDEO OPTIONS under SOUND OPTIONS (the gap
  * the console left there, where the PC release kept a control-setup entry),
- * closer than the console's five. */
+ * closer than the console's five. SAVE OPTIONS comes last where it is kept
+ * (remove_save_entry). */
 static const char *const k_option_entries[] = {"options", "control", "pccontrols", "pcsettings", "soundvideo",
                                                "videooptions", "saveoptions"};
-#define OPTION_STEP 3.3f
+#define OPTION_STEP      3.6f
+#define OPTION_STEP_SAVE 3.3f    /* with SAVE OPTIONS, a seventh */
 
 /* Options are saved on the way out. The console kept them only when the
  * player chose SAVE OPTIONS, and anything changed and left unsaved (Invert
@@ -1084,18 +1087,37 @@ static void load_save_options(Trees *trees)
     free(file.data);
 }
 
-static void save_options_on_back(Node *screen)
+static int save_options_on_back(Node *screen)
 {
     Node *deity = actor_named(screen, "DeityNoFade", NULL);
     Node *events = child(link_named(deity, "Back"), "EVENTS");
     Node *save;
     if (!s_save_options || !events) {
         fprintf(stderr, "[VIDEO] options menu: no save on Back\n");
-        return;
+        return 0;
     }
     save = node_clone(s_save_options);
     retarget(save, "DeityNoFade", actor_id(deity));
     node_insert(events, 0, save);
+    return 1;
+}
+
+/* SAVE OPTIONS, redundant once Back saves: the entry, and the screen's setup
+ * and fade events naming it. The pause menu's, which the console never shows,
+ * goes the same way. */
+static void remove_save_entry(Node *screen)
+{
+    Node *deity = actor_named(screen, "DeityNoFade", NULL);
+    char name[64];
+    uint32_t at, i, j;
+    for (i = 0; deity && i < deity->count; i++) {
+        Node *events = child(deity->children[i], "EVENTS");
+        for (j = events ? events->count : 0; j-- > 0;) {
+            const char *target = target_of(events->children[j], name, sizeof name);
+            if (target && !strcmp(target, "saveoptions")) node_remove(events, j);
+        }
+    }
+    if (actor_named(screen, "saveoptions", &at)) node_remove(screen, at);
 }
 
 static int add_video_entry(Node *screen, const char *page)
@@ -1104,7 +1126,7 @@ static int add_video_entry(Node *screen, const char *page)
     const Node *first = actor_named(screen, "options", NULL);
     float top[3], position[3];
     uint32_t i;
-    int id = 0, e;
+    int id = 0, e, entries = COUNT(k_option_entries);
     for (i = 0; i < MENU_COUNT; i++)
         if (!strcmp(k_menus[i].page, page)) menu = &k_menus[i];
     for (i = 0; i < screen->count; i++) {
@@ -1116,13 +1138,16 @@ static int add_video_entry(Node *screen, const char *page)
             !add_menu_entry(screen, "pccontrols", TEXT_CONTROLS, menu->controls, "control", id + 2) ||
             !add_menu_entry(screen, "pcsettings", TEXT_SETTINGS, menu->settings, "pccontrols", id + 3))
         return 0;
-    for (e = 0; e < COUNT(k_option_entries); e++) {
+    if (save_options_on_back(screen)) {
+        remove_save_entry(screen);
+        entries--;
+    }
+    for (e = 0; e < entries; e++) {
         Node *entry = actor_named(screen, k_option_entries[e], NULL);
         if (!entry || !get_vector(child(entry, "POS"), position)) return 0;
-        position[1] = top[1] - e * OPTION_STEP;
+        position[1] = top[1] - e * (entries < COUNT(k_option_entries) ? OPTION_STEP : OPTION_STEP_SAVE);
         set_vector(child(entry, "POS"), position);
     }
-    save_options_on_back(screen);
     return 1;
 }
 
