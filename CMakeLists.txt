@@ -211,6 +211,15 @@ if(MSVC)
         add_library(dlss_bridge SHARED src/dlss_bridge.cpp)
         target_include_directories(dlss_bridge PRIVATE "${DLSS_SDK_DIR}/include")
         target_link_libraries(dlss_bridge PRIVATE "${DLSS_SDK_DIR}/lib/nvsdk_ngx_d.lib" d3d11 d3d12 dxgi)
+        # DLSS on the toolkit's Vulkan renderer too, given the SDK's Vulkan
+        # headers (nvsdk_ngx*_vk.h) and Khronos's.
+        set(DLSS_VULKAN_HEADERS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../deps/Vulkan-Headers/include"
+            CACHE PATH "Khronos Vulkan-Headers include/, for DLSS on Vulkan")
+        if(EXISTS "${DLSS_SDK_DIR}/include/nvsdk_ngx_helpers_vk.h" AND
+           EXISTS "${DLSS_VULKAN_HEADERS_DIR}/vulkan/vulkan.h")
+            target_include_directories(dlss_bridge PRIVATE "${DLSS_VULKAN_HEADERS_DIR}")
+            target_compile_definitions(dlss_bridge PRIVATE DLSS_BRIDGE_VULKAN)
+        endif()
         # nvsdk_ngx_d.lib is built for the DLL C runtime.
         set_target_properties(dlss_bridge PROPERTIES MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
         add_dependencies(${PROJECT_NAME} dlss_bridge)

@@ -23,7 +23,15 @@
  * signals the fence; the Direct3D 12 queue waits for that, runs DLSS's
  * Direct3D 12 path and signals; the context waits for that and copies the
  * result out. RECOMP_DLSS_D3D11=1 runs DLSS on Direct3D 11 as before, and
- * so does any failure to set Direct3D 12 up. */
+ * so does any failure to set Direct3D 12 up.
+ *
+ * On the toolkit's Direct3D 12 renderer (RECOMP_RENDERER=d3d12) the renderer
+ * calls dlss_bridge_init_layer instead, with its Direct3D 12 device, and
+ * DLSS is recorded on the renderer's own command list: no second device, no
+ * shared textures, no copies. On its Vulkan renderer (RECOMP_RENDERER=vulkan),
+ * dlss_bridge_init_vulkan, and NVIDIA's Vulkan path in the renderer's own
+ * command buffer the same way (DLSS_BRIDGE_VULKAN: built in when the SDK's
+ * Vulkan headers and Khronos's are there). */
 #include <windows.h>
 #include <d3d11.h>
 #include <stdio.h>
@@ -36,6 +44,11 @@
 #endif
 
 #include "nvsdk_ngx_helpers_d3d.h"
+#ifdef DLSS_BRIDGE_VULKAN
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+#include "nvsdk_ngx_helpers_vk.h"
+#endif
 
 /* This application's NGX project id (a random GUID; no NVIDIA application id). */
 static const char k_project_id[] = "ff9d3085-451b-4037-bc7e-69b1a7866748";
@@ -43,7 +56,48 @@ static const char k_project_id[] = "ff9d3085-451b-4037-bc7e-69b1a7866748";
 static ID3D11Device *s_device;
 static NVSDK_NGX_Parameter *s_parameters;
 static int s_ready;
-static int s_d3d12;   /* DLSS on this DLL's Direct3D 12 device */
+/* 0 DLSS on Direct3D 11; 1 on this DLL's Direct3D 12 device; 2 on the
+ * renderer's own Direct3D 12 device and list (s_layer). */
+static int s_d3d12;
+
+#ifndef DLSS_BRIDGE_NO_D3D12
+/* The toolkit's Nv2aD3D12Access (src/kernel/d3d12/nv2a_d3d12.h): the
+ * Direct3D 12 renderer's device, its list recording now, a texture's
+ * resource put in a state on that list, and its bindings set again after
+ * another's recording. Keep the two alike. */
+typedef struct Nv2aD3D12Access {
+    ID3D12Device *device;
+    ID3D12CommandQueue *queue;
+    void *self;
+    ID3D12GraphicsCommandList *(*list)(void *self);
+    ID3D12Resource *(*resource)(void *self, ID3D11Resource *resource, unsigned state);
+    void (*restore)(void *self);
+    void (*idle)(void *self);
+} Nv2aD3D12Access;
+static const Nv2aD3D12Access *s_layer;
+#endif
+
+#ifdef DLSS_BRIDGE_VULKAN
+/* The toolkit's Nv2aVulkanAccess (src/kernel/vulkan/nv2a_vulkan.h), which
+ * says what each does. Keep the two alike. */
+typedef struct Nv2aVulkanImage {
+    void *view, *image;
+    int format;
+    unsigned width, height;
+} Nv2aVulkanImage;
+typedef struct Nv2aVulkanAccess {
+    void *instance, *physical, *device;
+    void *get_instance_proc, *get_device_proc;
+    const char *const *instance_extensions, *const *device_extensions;
+    unsigned instance_extension_count, device_extension_count;
+    void *self;
+    int (*begin)(void *self, ID3D11Resource *const textures[4], Nv2aVulkanImage images[4]);
+    void *(*list)(void *self);
+    void (*end)(void *self);
+    void (*idle)(void *self);
+} Nv2aVulkanAccess;
+static const Nv2aVulkanAccess *s_vulkan;   /* DLSS on the Vulkan renderer */
+#endif
 
 /* One DLAA feature per scene size, kept: the game switches between its 4:3
  * menus and cutscenes and its widescreen play, and making a feature takes
@@ -271,17 +325,87 @@ static void d12_barriers(int to_dlss)
 }
 #endif
 
+#ifndef DLSS_BRIDGE_NO_D3D12
+/* The Direct3D 12 device DLSS runs on: the renderer's, or this DLL's. */
+static ID3D12Device *ngx12_device(void)
+{
+    return s_d3d12 == 2 ? s_layer->device : d12.device;
+}
+#endif
+
+#ifdef DLSS_BRIDGE_VULKAN
+/* Whether every extension in `needed` is one of `have`; says which is not. */
+static int vulkan_has(const char *what, const VkExtensionProperties *needed, uint32_t needed_count,
+                      const char *const *have, unsigned have_count)
+{
+    int all = 1;
+    for (uint32_t i = 0; i < needed_count; i++) {
+        int found = 0;
+        for (unsigned j = 0; j < have_count && !found; j++) found = !strcmp(needed[i].extensionName, have[j]);
+        if (!found) {
+            fprintf(stderr, "[DLSS] the renderer's Vulkan %s lacks %s\n", what, needed[i].extensionName);
+            all = 0;
+        } else if (getenv("RECOMP_DLSS_TRACE")) {
+            fprintf(stderr, "[DLSS] Vulkan %s extension needed, there: %s\n", what, needed[i].extensionName);
+        }
+    }
+    return all;
+}
+
+/* NVIDIA's own list of what DLSS needs, against what the renderer's Vulkan
+ * was made with: without one of them NGX could call a function that is not
+ * there. */
+static int vulkan_extensions(const wchar_t *log_dir, const NVSDK_NGX_FeatureCommonInfo *info)
+{
+    NVSDK_NGX_FeatureDiscoveryInfo discovery = {};
+    VkExtensionProperties *needed = nullptr;
+    uint32_t count = 0;
+    int all = 1;
+    discovery.SDKVersion = NVSDK_NGX_Version_API;
+    discovery.FeatureID = NVSDK_NGX_Feature_SuperSampling;
+    discovery.Identifier.IdentifierType = NVSDK_NGX_Application_Identifier_Type_Project_Id;
+    discovery.Identifier.v.ProjectDesc.ProjectId = k_project_id;
+    discovery.Identifier.v.ProjectDesc.EngineType = NVSDK_NGX_ENGINE_TYPE_CUSTOM;
+    discovery.Identifier.v.ProjectDesc.EngineVersion = "1.0";
+    discovery.ApplicationDataPath = log_dir;
+    discovery.FeatureInfo = info;
+    NVSDK_NGX_Result result = NVSDK_NGX_VULKAN_GetFeatureInstanceExtensionRequirements(&discovery, &count, &needed);
+    if (NVSDK_NGX_FAILED(result)) report("asking for the Vulkan instance extensions failed", result);
+    else all = vulkan_has("instance", needed, count, s_vulkan->instance_extensions, s_vulkan->instance_extension_count);
+    count = 0;
+    needed = nullptr;
+    result = NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements((VkInstance)s_vulkan->instance,
+                                                                    (VkPhysicalDevice)s_vulkan->physical, &discovery,
+                                                                    &count, &needed);
+    if (NVSDK_NGX_FAILED(result)) report("asking for the Vulkan device extensions failed", result);
+    else all = vulkan_has("device", needed, count, s_vulkan->device_extensions, s_vulkan->device_extension_count) && all;
+    return all;
+}
+#endif
+
 static NVSDK_NGX_Result ngx_init(ID3D11Device *device, const wchar_t *log_dir, const NVSDK_NGX_FeatureCommonInfo *info)
 {
+#ifdef DLSS_BRIDGE_VULKAN
+    if (s_vulkan)
+        return NVSDK_NGX_VULKAN_Init_with_ProjectID(k_project_id, NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0", log_dir,
+                                                    (VkInstance)s_vulkan->instance, (VkPhysicalDevice)s_vulkan->physical,
+                                                    (VkDevice)s_vulkan->device,
+                                                    (PFN_vkGetInstanceProcAddr)s_vulkan->get_instance_proc,
+                                                    (PFN_vkGetDeviceProcAddr)s_vulkan->get_device_proc, info);
+#endif
 #ifndef DLSS_BRIDGE_NO_D3D12
     if (s_d3d12)
-        return NVSDK_NGX_D3D12_Init_with_ProjectID(k_project_id, NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0", log_dir, d12.device, info);
+        return NVSDK_NGX_D3D12_Init_with_ProjectID(k_project_id, NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0", log_dir,
+                                                   ngx12_device(), info);
 #endif
     return NVSDK_NGX_D3D11_Init_with_ProjectID(k_project_id, NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0", log_dir, device, info);
 }
 
 static NVSDK_NGX_Result ngx_capabilities(NVSDK_NGX_Parameter **parameters)
 {
+#ifdef DLSS_BRIDGE_VULKAN
+    if (s_vulkan) return NVSDK_NGX_VULKAN_GetCapabilityParameters(parameters);
+#endif
 #ifndef DLSS_BRIDGE_NO_D3D12
     if (s_d3d12) return NVSDK_NGX_D3D12_GetCapabilityParameters(parameters);
 #endif
@@ -291,6 +415,9 @@ static NVSDK_NGX_Result ngx_capabilities(NVSDK_NGX_Parameter **parameters)
 static void ngx_destroy_parameters(void)
 {
     if (!s_parameters) return;
+#ifdef DLSS_BRIDGE_VULKAN
+    if (s_vulkan) NVSDK_NGX_VULKAN_DestroyParameters(s_parameters); else
+#endif
 #ifndef DLSS_BRIDGE_NO_D3D12
     if (s_d3d12) NVSDK_NGX_D3D12_DestroyParameters(s_parameters); else
 #endif
@@ -300,16 +427,30 @@ static void ngx_destroy_parameters(void)
 
 static void ngx_shutdown(ID3D11Device *device)
 {
+#ifdef DLSS_BRIDGE_VULKAN
+    if (s_vulkan) { NVSDK_NGX_VULKAN_Shutdown1((VkDevice)s_vulkan->device); return; }
+#endif
 #ifndef DLSS_BRIDGE_NO_D3D12
-    if (s_d3d12) { NVSDK_NGX_D3D12_Shutdown1(d12.device); return; }
+    if (s_d3d12) { NVSDK_NGX_D3D12_Shutdown1(ngx12_device()); return; }
 #endif
     NVSDK_NGX_D3D11_Shutdown1(device);
 }
 
 static void ngx_release_feature(NVSDK_NGX_Handle *handle)
 {
+#ifdef DLSS_BRIDGE_VULKAN
+    if (s_vulkan) {   /* once the GPU is done with it */
+        s_vulkan->idle(s_vulkan->self);
+        NVSDK_NGX_VULKAN_ReleaseFeature(handle);
+        return;
+    }
+#endif
 #ifndef DLSS_BRIDGE_NO_D3D12
-    if (s_d3d12) { d12_wait_idle(); NVSDK_NGX_D3D12_ReleaseFeature(handle); return; }
+    if (s_d3d12) {   /* once the GPU is done with it */
+        if (s_d3d12 == 2) s_layer->idle(s_layer->self); else d12_wait_idle();
+        NVSDK_NGX_D3D12_ReleaseFeature(handle);
+        return;
+    }
 #endif
     NVSDK_NGX_D3D11_ReleaseFeature(handle);
 }
@@ -327,12 +468,22 @@ extern "C" __declspec(dllexport) int dlss_bridge_init(ID3D11Device *device, cons
         info.LoggingInfo.LoggingCallback = ngx_log;
         info.LoggingInfo.MinimumLoggingLevel = atoi(ngx_level) >= 2 ? NVSDK_NGX_LOGGING_LEVEL_VERBOSE : NVSDK_NGX_LOGGING_LEVEL_ON;
     }
-#ifndef DLSS_BRIDGE_NO_D3D12
-    {
-        const char *d3d11 = getenv("RECOMP_DLSS_D3D11");
-        s_d3d12 = !(d3d11 && atoi(d3d11) > 0) && d12_create(device);
+#ifdef DLSS_BRIDGE_VULKAN
+    if (s_vulkan && !vulkan_extensions(log_dir, &info)) {
+        s_vulkan = nullptr;
+        return 0;
     }
+    if (!s_vulkan)
 #endif
+    {
+#ifndef DLSS_BRIDGE_NO_D3D12
+        if (s_layer) s_d3d12 = 2;
+        else {
+            const char *d3d11 = getenv("RECOMP_DLSS_D3D11");
+            s_d3d12 = !(d3d11 && atoi(d3d11) > 0) && d12_create(device);
+        }
+#endif
+    }
     for (;;) {
         result = ngx_init(device, log_dir, &info);
         if (NVSDK_NGX_FAILED(result)) {
@@ -356,10 +507,28 @@ extern "C" __declspec(dllexport) int dlss_bridge_init(ID3D11Device *device, cons
         }
         s_device = device;
         s_ready = 1;
-        fprintf(stderr, "[DLSS] ready (DLAA, Direct3D %d)\n", s_d3d12 ? 12 : 11);
+#ifdef DLSS_BRIDGE_VULKAN
+        if (s_vulkan) {
+            fprintf(stderr, "[DLSS] ready (DLAA, Vulkan, the renderer's own device)\n");
+            return 1;
+        }
+#endif
+        fprintf(stderr, "[DLSS] ready (DLAA, Direct3D %d%s)\n", s_d3d12 ? 12 : 11,
+                s_d3d12 == 2 ? ", the renderer's own device" : "");
         return 1;
     failed:
+#ifdef DLSS_BRIDGE_VULKAN
+        if (s_vulkan) {   /* the renderer's own TAA instead */
+            s_vulkan = nullptr;
+            return 0;
+        }
+#endif
 #ifndef DLSS_BRIDGE_NO_D3D12
+        if (s_d3d12 == 2) {   /* the renderer's own TAA instead */
+            s_d3d12 = 0;
+            s_layer = nullptr;
+            return 0;
+        }
         if (s_d3d12) {   /* Direct3D 11's DLSS instead */
             d12_destroy();
             s_d3d12 = 0;
@@ -370,6 +539,39 @@ extern "C" __declspec(dllexport) int dlss_bridge_init(ID3D11Device *device, cons
         return 0;
     }
 }
+
+#ifndef DLSS_BRIDGE_NO_D3D12
+/* On the toolkit's Direct3D 12 renderer: DLSS on its device and list. */
+extern "C" __declspec(dllexport) int dlss_bridge_init_layer(ID3D11Device *device, const wchar_t *log_dir,
+                                                            const Nv2aD3D12Access *access)
+{
+    if (s_ready) return 1;
+    if (!access || !access->device || !access->list || !access->resource || !access->restore || !access->idle)
+        return 0;
+    s_layer = access;
+    return dlss_bridge_init(device, log_dir);
+}
+#endif
+
+#ifdef DLSS_BRIDGE_VULKAN
+/* On the toolkit's Vulkan renderer: DLSS on its device, in its command buffer. */
+extern "C" __declspec(dllexport) int dlss_bridge_init_vulkan(ID3D11Device *device, const wchar_t *log_dir,
+                                                             const Nv2aVulkanAccess *access)
+{
+    if (s_ready) return 1;
+    if (!access || !access->device || !access->begin || !access->list || !access->end || !access->idle) return 0;
+    s_vulkan = access;
+    return dlss_bridge_init(device, log_dir);
+}
+
+/* One of the scene's textures as NGX takes it. */
+static NVSDK_NGX_Resource_VK vulkan_resource(const Nv2aVulkanImage &image, int write)
+{
+    VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    return NVSDK_NGX_Create_ImageView_Resource_VK((VkImageView)image.view, (VkImage)image.image, all,
+                                                  (VkFormat)image.format, image.width, image.height, write != 0);
+}
+#endif
 
 /* One frame. Returns 1 when `output` holds the result. */
 extern "C" __declspec(dllexport) int dlss_bridge_evaluate(ID3D11DeviceContext *context, ID3D11Resource *color,
@@ -383,14 +585,36 @@ extern "C" __declspec(dllexport) int dlss_bridge_evaluate(ID3D11DeviceContext *c
     int slot = -1, i;
 #ifndef DLSS_BRIDGE_NO_D3D12
     int list = -1;
+    ID3D12GraphicsCommandList *list12 = nullptr;
+    ID3D12Resource *in12[SHARED_COUNT] = {};   /* colour, depth, motion, output */
+#endif
+#ifdef DLSS_BRIDGE_VULKAN
+    Nv2aVulkanImage images[4] = {};            /* the same */
 #endif
     if (!s_ready || !context || !color || !depth || !motion || !output || !width || !height) return 0;
     if (s_trace < 0) {
         const char *trace = getenv("RECOMP_DLSS_TRACE");
         s_trace = trace ? atoi(trace) : 0;
     }
+#ifdef DLSS_BRIDGE_VULKAN
+    if (s_vulkan) {
+        ID3D11Resource *const resources[4] = {color, depth, motion, output};
+        if (!s_vulkan->begin(s_vulkan->self, resources, images)) return 0;
+    }
+#endif
 #ifndef DLSS_BRIDGE_NO_D3D12
-    if (s_d3d12) {
+    if (s_d3d12 == 2) {
+        /* The renderer's textures, in DLSS's states on its list. */
+        ID3D11Resource *const resources[SHARED_COUNT] = {color, depth, motion, output};
+        for (i = 0; i < SHARED_COUNT; i++) {
+            unsigned state = i == SHARED_OUTPUT ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS :
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            in12[i] = s_layer->resource(s_layer->self, resources[i], state);
+            if (!in12[i]) return 0;
+        }
+        list12 = s_layer->list(s_layer->self);
+        if (!list12) return 0;
+    } else if (s_d3d12) {
         ID3D11Resource *const resources[SHARED_COUNT] = {color, depth, motion, output};
         if (!d12.context11 && FAILED(context->QueryInterface(IID_PPV_ARGS(&d12.context11)))) return 0;
         if (!d12_textures(resources, width, height)) return 0;
@@ -404,6 +628,8 @@ extern "C" __declspec(dllexport) int dlss_bridge_evaluate(ID3D11DeviceContext *c
         list = d12_begin();
         if (list < 0) return 0;
         d12_barriers(1);
+        list12 = d12.list;
+        for (i = 0; i < SHARED_COUNT; i++) in12[i] = d12.textures[i];
     }
 #endif
     s_calls++;
@@ -438,14 +664,24 @@ extern "C" __declspec(dllexport) int dlss_bridge_evaluate(ID3D11DeviceContext *c
                 fprintf(stderr, "[DLSS] preset %c asked for\n", *preset);
             }
         }
+#ifdef DLSS_BRIDGE_VULKAN
+        if (s_vulkan)
+            result = NGX_VULKAN_CREATE_DLSS_EXT1((VkDevice)s_vulkan->device, (VkCommandBuffer)s_vulkan->list(s_vulkan->self),
+                                                 1, 1, &feature, s_parameters, &create);
+        else
+#endif
 #ifndef DLSS_BRIDGE_NO_D3D12
-        if (s_d3d12) result = NGX_D3D12_CREATE_DLSS_EXT(d12.list, 1, 1, &feature, s_parameters, &create); else
+        if (s_d3d12) result = NGX_D3D12_CREATE_DLSS_EXT(list12, 1, 1, &feature, s_parameters, &create); else
 #endif
         result = NGX_D3D11_CREATE_DLSS_EXT(context, &feature, s_parameters, &create);
         if (NVSDK_NGX_FAILED(result) || !feature) {
             report("creating the DLSS feature failed", result);
+#ifdef DLSS_BRIDGE_VULKAN
+            if (s_vulkan) s_vulkan->end(s_vulkan->self);
+#endif
 #ifndef DLSS_BRIDGE_NO_D3D12
-            if (s_d3d12) { d12_barriers(0); d12_submit(list); d12.context11->Wait(d12.fence11, d12.value); }
+            if (s_d3d12 == 2) s_layer->restore(s_layer->self);
+            else if (s_d3d12) { d12_barriers(0); d12_submit(list); d12.context11->Wait(d12.fence11, d12.value); }
 #endif
             return 0;
         }
@@ -466,13 +702,15 @@ extern "C" __declspec(dllexport) int dlss_bridge_evaluate(ID3D11DeviceContext *c
             fflush(stderr);
         }
     }
-#ifndef DLSS_BRIDGE_NO_D3D12
-    if (s_d3d12) {
-        NVSDK_NGX_D3D12_DLSS_Eval_Params evaluate = {};
-        evaluate.Feature.pInColor = d12.textures[SHARED_COLOR];
-        evaluate.Feature.pInOutput = d12.textures[SHARED_OUTPUT];
-        evaluate.pInDepth = d12.textures[SHARED_DEPTH];
-        evaluate.pInMotionVectors = d12.textures[SHARED_MOTION];
+#ifdef DLSS_BRIDGE_VULKAN
+    if (s_vulkan) {
+        NVSDK_NGX_Resource_VK in_color = vulkan_resource(images[0], 0), in_depth = vulkan_resource(images[1], 0);
+        NVSDK_NGX_Resource_VK in_motion = vulkan_resource(images[2], 0), out = vulkan_resource(images[3], 1);
+        NVSDK_NGX_VK_DLSS_Eval_Params evaluate = {};
+        evaluate.Feature.pInColor = &in_color;
+        evaluate.Feature.pInOutput = &out;
+        evaluate.pInDepth = &in_depth;
+        evaluate.pInMotionVectors = &in_motion;
         evaluate.InJitterOffsetX = jitter_x;
         evaluate.InJitterOffsetY = jitter_y;
         evaluate.InRenderSubrectDimensions.Width = width;
@@ -481,12 +719,38 @@ extern "C" __declspec(dllexport) int dlss_bridge_evaluate(ID3D11DeviceContext *c
         evaluate.InMVScaleX = motion_scale_x;
         evaluate.InMVScaleY = motion_scale_y;
         evaluate.InFrameTimeDeltaInMsec = frame_ms;
-        result = NGX_D3D12_EVALUATE_DLSS_EXT(d12.list, feature, s_parameters, &evaluate);
-        /* The result back, once the queue has run DLSS. */
-        d12_barriers(0);
-        d12_submit(list);
-        d12.context11->Wait(d12.fence11, d12.value);
-        if (NVSDK_NGX_SUCCEED(result)) context->CopyResource(output, d12.textures11[SHARED_OUTPUT]);
+        result = NGX_VULKAN_EVALUATE_DLSS_EXT((VkCommandBuffer)s_vulkan->list(s_vulkan->self), feature, s_parameters,
+                                              &evaluate);
+        /* Recorded in the renderer's command buffer, which goes on from here. */
+        s_vulkan->end(s_vulkan->self);
+    } else
+#endif
+#ifndef DLSS_BRIDGE_NO_D3D12
+    if (s_d3d12) {
+        NVSDK_NGX_D3D12_DLSS_Eval_Params evaluate = {};
+        evaluate.Feature.pInColor = in12[SHARED_COLOR];
+        evaluate.Feature.pInOutput = in12[SHARED_OUTPUT];
+        evaluate.pInDepth = in12[SHARED_DEPTH];
+        evaluate.pInMotionVectors = in12[SHARED_MOTION];
+        evaluate.InJitterOffsetX = jitter_x;
+        evaluate.InJitterOffsetY = jitter_y;
+        evaluate.InRenderSubrectDimensions.Width = width;
+        evaluate.InRenderSubrectDimensions.Height = height;
+        evaluate.InReset = reset;
+        evaluate.InMVScaleX = motion_scale_x;
+        evaluate.InMVScaleY = motion_scale_y;
+        evaluate.InFrameTimeDeltaInMsec = frame_ms;
+        result = NGX_D3D12_EVALUATE_DLSS_EXT(list12, feature, s_parameters, &evaluate);
+        if (s_d3d12 == 2) {
+            /* Recorded on the renderer's list, which goes on from here. */
+            s_layer->restore(s_layer->self);
+        } else {
+            /* The result back, once the queue has run DLSS. */
+            d12_barriers(0);
+            d12_submit(list);
+            d12.context11->Wait(d12.fence11, d12.value);
+            if (NVSDK_NGX_SUCCEED(result)) context->CopyResource(output, d12.textures11[SHARED_OUTPUT]);
+        }
     } else
 #endif
     {
@@ -527,8 +791,12 @@ extern "C" __declspec(dllexport) void dlss_bridge_shutdown(void)
     if (s_device) ngx_shutdown(s_device);
     s_device = nullptr;
     s_ready = 0;
+#ifdef DLSS_BRIDGE_VULKAN
+    s_vulkan = nullptr;
+#endif
 #ifndef DLSS_BRIDGE_NO_D3D12
-    if (s_d3d12) d12_destroy();
+    if (s_d3d12 == 1) d12_destroy();
     s_d3d12 = 0;
+    s_layer = nullptr;
 #endif
 }
