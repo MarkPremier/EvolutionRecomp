@@ -199,6 +199,18 @@ if(MSVC)
     else()
         message(WARNING "RECOMP_D3DCOMPILER: ${RECOMP_D3DCOMPILER} not found; Proton (Steam Deck) will not draw")
     endif()
+    # Microsoft's DXC beside the program, for the Vulkan renderer (Video
+    # Options > Renderer): it makes the shaders' SPIR-V. From the toolkit's
+    # XBOXRECOMP_DEPS_DIR (README, "What you need to build it"); without it
+    # the program starts on Direct3D 11 when Vulkan is chosen.
+    foreach(dxc_dll dxcompiler.dll dxil.dll)
+        if(EXISTS "${XBOXRECOMP_DEPS_DIR}/dxc/bin/x64/${dxc_dll}")
+            add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+                               COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                                       "${XBOXRECOMP_DEPS_DIR}/dxc/bin/x64/${dxc_dll}"
+                                       "$<TARGET_FILE_DIR:${PROJECT_NAME}>/${dxc_dll}")
+        endif()
+    endforeach()
     # NVIDIA DLSS, the Temporal AA setting's "dlaa": dlss_bridge.dll,
     # which the renderer loads only when DLSS is chosen. Built only when
     # NVIDIA's DLSS SDK is found -- it is NVIDIA's, under NVIDIA's license,

@@ -81,7 +81,7 @@ enum { SET_RESOLUTION, SET_ASPECT, SET_CUTSCENES, SET_DISPLAY, SET_VSYNC, SET_FR
        SET_MOUSE_LOOK, SET_MOUSE_SPEED, SET_FLIGHT_MOUSE, SET_FLIGHT_SPEED, SET_FLIGHT_INVERT,
        SET_CONTROLLER_AIM, SET_LADDER_FREELOOK, SET_LOOK_LIMIT, SET_CLUB_HOLD, SET_KEEP_WEAPONS,
        SET_FALL_DAMAGE, SET_CROSSHAIR, SET_CROSSHAIR_SIZE, SET_AUDIO_OUTPUT, SET_RESAMPLING, SET_SKIP_INTRO,
-       SETTING_COUNT };
+       SET_RENDERER, SETTING_COUNT };
 /* PC Settings' rows end here; Fall damage, the crosshair and Skip intro are on Game
  * Options (add_game_rows), Audio out and Resampling on Sound Options
  * (add_audio_rows). */
@@ -93,6 +93,12 @@ typedef struct VideoSetting {
     int count, fallback;
 } VideoSetting;
 
+/* Renderer: the graphics API the game is drawn through, read at start-up (the
+ * device is made once). Each draws the same picture; where the chosen one
+ * cannot start, the toolkit starts Direct3D 11 (RECOMP_RENDERER, which wins
+ * over this when set by hand: nv2a_gpu_available). */
+static const char *const k_renderers[] = {"dx11", "dx12", "vulkan"};
+static const char *const k_renderer_names[] = {"d3d11", "d3d12", "vulkan"};
 /* "auto" is the monitor's own lines (the toolkit's automatic_render_scale).
  * 720p, a 720p laptop's own, without the shrinking 960p takes (issue #37). */
 static const char *const k_resolutions[] = {"auto", "480p", "720p", "960p", "1440p", "1920p", "2160p"};
@@ -220,6 +226,8 @@ static const VideoSetting k_settings[SETTING_COUNT] = {
     /* On Sound Options, under Audio out. */
     {"audio_resampling", "resampling", k_resamplings, COUNT(k_resamplings), 0},
     {"skip_intro", "skip intro", k_switches, COUNT(k_switches), 0},
+    /* Video Options' first row (video_row_setting); applies at the next start. */
+    {"renderer", "renderer", k_renderers, COUNT(k_renderers), 0},
 };
 
 static int s_values[SETTING_COUNT];
@@ -382,6 +390,8 @@ static int value_index(int setting, const char *text)
         if (!_stricmp(text, "original")) return 0;
         if (!_stricmp(text, "per pixel")) return 1;
     }
+    for (v = 0; setting == SET_RENDERER && text && v < COUNT(k_renderer_names); v++)
+        if (!_stricmp(text, k_renderer_names[v])) return v;
     for (v = 0; text && v < k_settings[setting].count; v++)
         if (!_stricmp(text, k_settings[setting].values[v])) return v;
     return -1;
@@ -449,6 +459,8 @@ void video_settings_load(void)
     env = getenv("RECOMP_VSYNC");
     if (env && *env) s_values[SET_VSYNC] = atoi(env) > 0;
     else _putenv_s("RECOMP_VSYNC", s_values[SET_VSYNC] ? "1" : "0");
+    env = getenv("RECOMP_RENDERER");
+    if (!env || !*env) _putenv_s("RECOMP_RENDERER", k_renderer_names[s_values[SET_RENDERER]]);
 
     fprintf(stderr, "[VIDEO] settings %s:", s_ini_path);
     for (s = 0; s < SETTING_COUNT; s++)
@@ -920,6 +932,7 @@ static int values_of(int setting)
 #define GAME_TEXT_CROSSHAIR 82   /* after Fall damage's three (style) */
 #define GAME_TEXT_CROSSHAIR_SIZE (GAME_TEXT_CROSSHAIR + 1 + COUNT(k_crosshairs))
 #define GAME_TEXT_SKIP_INTRO (GAME_TEXT_CROSSHAIR_SIZE + 1 + COUNT(k_crosshair_sizes))
+#define GAME_TEXT_RENDERER (GAME_TEXT_SKIP_INTRO + 1 + COUNT(k_switches))
 
 static int in_game_text(int setting)
 {
@@ -929,7 +942,7 @@ static int in_game_text(int setting)
            setting == SET_HEAT_HAZE || setting == SET_SCENE_WIDTH || setting == SET_CUTSCENES ||
            setting == SET_LOD_RANGE || setting == SET_LIGHTING || setting == SET_RESAMPLING ||
            setting == SET_FALL_DAMAGE || setting == SET_CROSSHAIR || setting == SET_CROSSHAIR_SIZE ||
-           setting == SET_SKIP_INTRO;
+           setting == SET_SKIP_INTRO || setting == SET_RENDERER;
 }
 
 static int text_label(int setting)
@@ -954,6 +967,7 @@ static int text_label(int setting)
     if (setting == SET_CROSSHAIR) return GAME_TEXT_CROSSHAIR;
     if (setting == SET_CROSSHAIR_SIZE) return GAME_TEXT_CROSSHAIR_SIZE;
     if (setting == SET_SKIP_INTRO) return GAME_TEXT_SKIP_INTRO;
+    if (setting == SET_RENDERER) return GAME_TEXT_RENDERER;
     for (s = 0; s < setting; s++)
         if (!in_game_text(s)) key += 1 + (values_of(s) == s ? k_settings[s].count : 0);
     return key;
@@ -1180,7 +1194,13 @@ typedef struct PageRow {
  * Video.hst's items). */
 #define VIDEO_STEP  2.8f
 #define VIDEO_SHOWN 10
-#define VIDEO_ROWS  SET_MOUSE_LOOK
+#define VIDEO_ROWS  (SET_MOUSE_LOOK + 1)
+/* Video Options' rows top to bottom: Renderer (added later, so at the end of
+ * Video.hst), then the settings up to Mouse look. */
+static int video_row_setting(int row)
+{
+    return row ? row - 1 : SET_RENDERER;
+}
 #define CONTROLS_STEP  2.05f
 #define CONTROLS_SHOWN 12
 #define PAGE_MAX_ROWS  24
@@ -1869,11 +1889,14 @@ static int edit_video_screen(Node *screen, const char *unused)
     int s;
     (void)unused;
     for (s = 0; s < VIDEO_ROWS; s++) {
-        snprintf(page.rows[s].key, sizeof page.rows[s].key, "%s", k_settings[s].key);
-        page.rows[s].label = text_label(s);
-        page.rows[s].value_text = text_values(s);
-        page.rows[s].last = k_settings[s].count - 1;
-        page.rows[s].text = in_game_text(s) ? GAME_TXM : NULL;
+        int setting = video_row_setting(s);
+        snprintf(page.rows[s].key, sizeof page.rows[s].key, "%s", k_settings[setting].key);
+        page.rows[s].label = text_label(setting);
+        page.rows[s].value_text = text_values(setting);
+        page.rows[s].last = k_settings[setting].count - 1;
+        page.rows[s].text = in_game_text(setting) ? GAME_TXM : NULL;
+        page.rows[s].history = VIDEO_HST;
+        page.rows[s].item = setting + 1;
     }
     return make_page(screen, &page);
 }
@@ -1904,11 +1927,11 @@ static int edit_controls_screen(Node *screen, const char *unused)
  * as Video Options' rows are, in its style. */
 static int edit_settings_screen(Node *screen, const char *unused)
 {
-    PageSpec page = {VIDEO_HST, GAME_TEXT_SETTINGS_TITLE, SETTINGS_ROWS_END - VIDEO_ROWS, VIDEO_STEP, TEXT_SCALE, NULL,
+    PageSpec page = {VIDEO_HST, GAME_TEXT_SETTINGS_TITLE, SETTINGS_ROWS_END - SET_MOUSE_LOOK, VIDEO_STEP, TEXT_SCALE, NULL,
                      GAME_TXM};
     int r, s;
     (void)unused;
-    for (r = 0, s = VIDEO_ROWS; s < SETTINGS_ROWS_END; r++, s++) {
+    for (r = 0, s = SET_MOUSE_LOOK; s < SETTINGS_ROWS_END; r++, s++) {
         snprintf(page.rows[r].key, sizeof page.rows[r].key, "%s", k_settings[s].key);
         page.rows[r].label = text_label(s);
         page.rows[r].value_text = text_values(s);
@@ -3101,7 +3124,8 @@ static void apply_setting(int setting)
     case SET_FALL_DAMAGE:            /* read at each landing */
     case SET_KEEP_WEAPONS:           /* read at each level's start */
     case SET_SKIP_INTRO:             /* read when building the startup screens */
-    case SET_AUDIO_OUTPUT: break;   /* read at start-up */
+    case SET_RENDERER:               /* read at start-up */
+    case SET_AUDIO_OUTPUT: break;
     case SET_RESAMPLING: mcpx_apu_set_resample_quality(s_values[SET_RESAMPLING]); break;
     }
 }
@@ -4031,7 +4055,7 @@ static void scroll_collect(uint32_t screen, int count, int controls)
             continue;
         }
         for (k = 0; k < count; k++) {
-            const char *key = controls ? k_binds[k].key : k_settings[k].key;
+            const char *key = controls ? k_binds[k].key : k_settings[video_row_setting(k)].key;
             size_t length = strlen(key);
             if (_strnicmp(name, key, length) ||
                     (name[length] && _stricmp(name + length, "ValueWidget")))

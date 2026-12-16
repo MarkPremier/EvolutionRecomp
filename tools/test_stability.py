@@ -164,6 +164,13 @@ def main():
     compiler = shutil.which("cl.exe", path=environment.get("PATH"))
     if not compiler:
         raise SystemExit("MSVC cl.exe was not found; install Desktop development with C++.")
+    # The tests that include the renderer (nv2a_gpu_d3d11.cpp) need what it
+    # calls: the Direct3D 12 layer, and the Vulkan layer's stand-in, so that
+    # they build without Vulkan-Headers and DXC.
+    kernel = root.parent / "xboxrecomp_fork/src/kernel"
+    renderer = [str(kernel / "d3d12" / f"nv2a_d3d12_{part}.cpp") for part in ("device", "context", "swapchain")]
+    renderer.append(str(kernel / "vulkan/nv2a_vulkan_none.cpp"))
+    graphics = ["d3d11.lib", "d3d12.lib", "dxgi.lib", "d3dcompiler.lib", "user32.lib"]
     for name, libraries in (
         ("game_fixes.c", []),
         ("game_files.c", ["user32.lib", "gdi32.lib"]),
@@ -176,11 +183,11 @@ def main():
         ("particle_simulation.c", []),
         ("weapon_emission.c", []),
         ("shotgun_origin.c", []),
-        ("gpu_shader_cache.cpp", ["d3d11.lib", "dxgi.lib", "d3dcompiler.lib", "user32.lib"]),
-        ("gpu_dlss.cpp", ["d3d11.lib", "dxgi.lib", "d3dcompiler.lib", "user32.lib"]),
-        ("gpu_shadow.cpp", ["d3d11.lib", "dxgi.lib", "d3dcompiler.lib", "user32.lib"]),
+        ("gpu_shader_cache.cpp", graphics),
+        ("gpu_dlss.cpp", graphics),
+        ("gpu_shadow.cpp", graphics),
         ("dlss_bridge.cpp", []),
-        ("gpu_heat_haze.cpp", ["d3d11.lib", "dxgi.lib", "d3dcompiler.lib", "user32.lib"]),
+        ("gpu_heat_haze.cpp", graphics),
         ("apu_voices.c", [str(root / "build/xboxrecomp/src/apu/Release/xbox_apu.lib")]),
     ):
         if len(sys.argv) > 1 and name not in sys.argv[1:]:
@@ -190,7 +197,7 @@ def main():
         subprocess.run([compiler, "/nologo", "/W3", "/O2", "/Gy", "/MD", "/EHsc", "/std:c++17", "/utf-8",
                         "/D_CRT_SECURE_NO_WARNINGS", "/DNOMINMAX", "/DWIN32_LEAN_AND_MEAN",
                         "/D_USE_MATH_DEFINES", f"/I{root.parent / 'xboxrecomp_fork/src'}",
-                        f"/I{output}", str(source), f"/Fe:{executable}",
+                        f"/I{output}", str(source), *(renderer if libraries is graphics else []), f"/Fe:{executable}",
                         "/link", "/OPT:REF", "/INCREMENTAL:NO", *libraries],
                        cwd=output, env=environment, check=True)
         subprocess.run([str(executable)], cwd=output, env=environment, check=True)
