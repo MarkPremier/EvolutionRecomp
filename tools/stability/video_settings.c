@@ -35,6 +35,7 @@ int main(void)
     assert(k_settings[SET_RENDERER].count == COUNT(k_renderer_names) && k_settings[SET_RENDERER].fallback == 0);
     assert(value_index(SET_RENDERER, "dx11") == 0 && value_index(SET_RENDERER, "D3D12") == 1 && value_index(SET_RENDERER, "Vulkan") == 2);
     assert(value_index(SET_RENDERER, "opengl") < 0 && text_label(SET_RENDERER) + k_settings[SET_RENDERER].count < 256);
+    assert(GAME_TEXT_RESTART == text_label(SET_RENDERER) + 1 + k_settings[SET_RENDERER].count && GAME_TEXT_BLANK < 256);
     assert(k_settings[SET_RESAMPLING].count == 2 && k_settings[SET_RESAMPLING].fallback == 0);
     assert(value_index(SET_RESAMPLING, "standard") == 0 && value_index(SET_RESAMPLING, "High") == 1);
     assert(SET_RESAMPLING >= SETTINGS_ROWS_END && strlen(k_settings[SET_RESAMPLING].label) <= 15);

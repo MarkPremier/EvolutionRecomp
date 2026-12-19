@@ -47,6 +47,7 @@ extern void xbox_FramebufferSetFullscreen(int on);
 extern int xbox_FramebufferFullscreen(void);
 extern void xbox_SetPresentInterval(int interval);
 extern void nv2a_gpu_set_wide_factor(float factor);
+extern void nv2a_gpu_set_wide_fill(int fill);
 extern void nv2a_gpu_set_projection_registers(const int *registers, int count);
 extern void xbox_Nv2aSetVblankRate(double hz);
 extern void xbox_SetFlipUnlimited(int on);
@@ -81,9 +82,9 @@ enum { SET_RESOLUTION, SET_ASPECT, SET_CUTSCENES, SET_DISPLAY, SET_VSYNC, SET_FR
        SET_MOUSE_LOOK, SET_MOUSE_SPEED, SET_FLIGHT_MOUSE, SET_FLIGHT_SPEED, SET_FLIGHT_INVERT,
        SET_CONTROLLER_AIM, SET_LADDER_FREELOOK, SET_LOOK_LIMIT, SET_CLUB_HOLD, SET_KEEP_WEAPONS,
        SET_FALL_DAMAGE, SET_CROSSHAIR, SET_CROSSHAIR_SIZE, SET_AUDIO_OUTPUT, SET_RESAMPLING, SET_SKIP_INTRO,
-       SET_RENDERER, SETTING_COUNT };
-/* PC Settings' rows end here; Fall damage, the crosshair and Skip intro are on Game
- * Options (add_game_rows), Audio out and Resampling on Sound Options
+       SET_MENUS, SET_RENDERER, SETTING_COUNT };
+/* PC Settings' rows end here; Fall damage, the crosshair, Skip intro and Menus are
+ * on Game Options (add_game_rows), Audio out and Resampling on Sound Options
  * (add_audio_rows). */
 #define SETTINGS_ROWS_END SET_FALL_DAMAGE
 
@@ -226,11 +227,17 @@ static const VideoSetting k_settings[SETTING_COUNT] = {
     /* On Sound Options, under Audio out. */
     {"audio_resampling", "resampling", k_resamplings, COUNT(k_resamplings), 0},
     {"skip_intro", "skip intro", k_switches, COUNT(k_switches), 0},
+    /* The front end's menus at 4:3, as the console's, or filling a wide
+     * screen (issue #38). On Game Options, at the end (add_game_rows). */
+    {"menus", "menus", k_cutscenes, COUNT(k_cutscenes), 0},
     /* Video Options' first row (video_row_setting); applies at the next start. */
     {"renderer", "renderer", k_renderers, COUNT(k_renderers), 0},
 };
 
 static int s_values[SETTING_COUNT];
+/* The renderer asked for at start-up (Renderer, or RECOMP_RENDERER set by
+ * hand): Video Options' note says to restart while Renderer is another. */
+static int s_started_renderer;
 /* Mouse look's state (video_settings_mouse_look). */
 static DWORD s_turn_seen;              /* when a turn function last asked (on foot) */
 static DWORD s_flight_seen;            /* when the pteranodon's flight last asked */
@@ -461,6 +468,8 @@ void video_settings_load(void)
     else _putenv_s("RECOMP_VSYNC", s_values[SET_VSYNC] ? "1" : "0");
     env = getenv("RECOMP_RENDERER");
     if (!env || !*env) _putenv_s("RECOMP_RENDERER", k_renderer_names[s_values[SET_RENDERER]]);
+    s_started_renderer = env && *env ? value_index(SET_RENDERER, env) : s_values[SET_RENDERER];
+    if (s_started_renderer < 0) s_started_renderer = 0;   /* the toolkit starts Direct3D 11 */
 
     fprintf(stderr, "[VIDEO] settings %s:", s_ini_path);
     for (s = 0; s < SETTING_COUNT; s++)
@@ -932,7 +941,10 @@ static int values_of(int setting)
 #define GAME_TEXT_CROSSHAIR 82   /* after Fall damage's three (style) */
 #define GAME_TEXT_CROSSHAIR_SIZE (GAME_TEXT_CROSSHAIR + 1 + COUNT(k_crosshairs))
 #define GAME_TEXT_SKIP_INTRO (GAME_TEXT_CROSSHAIR_SIZE + 1 + COUNT(k_crosshair_sizes))
-#define GAME_TEXT_RENDERER (GAME_TEXT_SKIP_INTRO + 1 + COUNT(k_switches))
+#define GAME_TEXT_MENUS (GAME_TEXT_SKIP_INTRO + 1 + COUNT(k_switches))
+#define GAME_TEXT_RENDERER (GAME_TEXT_MENUS + 1 + COUNT(k_cutscenes))
+#define GAME_TEXT_RESTART (GAME_TEXT_RENDERER + 1 + COUNT(k_renderers))   /* Video Options' note */
+#define GAME_TEXT_BLANK (GAME_TEXT_RESTART + 1)                             /* (and the note when not shown) */
 
 static int in_game_text(int setting)
 {
@@ -942,7 +954,7 @@ static int in_game_text(int setting)
            setting == SET_HEAT_HAZE || setting == SET_SCENE_WIDTH || setting == SET_CUTSCENES ||
            setting == SET_LOD_RANGE || setting == SET_LIGHTING || setting == SET_RESAMPLING ||
            setting == SET_FALL_DAMAGE || setting == SET_CROSSHAIR || setting == SET_CROSSHAIR_SIZE ||
-           setting == SET_SKIP_INTRO || setting == SET_RENDERER;
+           setting == SET_SKIP_INTRO || setting == SET_MENUS || setting == SET_RENDERER;
 }
 
 static int text_label(int setting)
@@ -967,6 +979,7 @@ static int text_label(int setting)
     if (setting == SET_CROSSHAIR) return GAME_TEXT_CROSSHAIR;
     if (setting == SET_CROSSHAIR_SIZE) return GAME_TEXT_CROSSHAIR_SIZE;
     if (setting == SET_SKIP_INTRO) return GAME_TEXT_SKIP_INTRO;
+    if (setting == SET_MENUS) return GAME_TEXT_MENUS;
     if (setting == SET_RENDERER) return GAME_TEXT_RENDERER;
     for (s = 0; s < setting; s++)
         if (!in_game_text(s)) key += 1 + (values_of(s) == s ? k_settings[s].count : 0);
@@ -1883,6 +1896,82 @@ static void look_not_inverted(Buffer *history)
     }
 }
 
+static Node *s_multiplayer_screen;     /* multiplayer.ati, while the patch is made */
+
+/* Video Options' note, on BACK's line to its left: "Restart the game ..."
+ * while Renderer is not the renderer the game started on, else blank. A
+ * copy of BACK's text (TextBack: Proportional.fnt, faded in and out with it),
+ * given its text by two links on the deity, copies of Multiplayer's "frag =
+ * 0" and "frag != 0": a History cause (COMP 0 equal, 1 not equal) and a
+ * "Wdgt." event giving the widget another text (and its font's width,
+ * W_FSX). */
+#define NOTE_RIGHT 8.0f       /* BACK's B button starts at 8.33 */
+#define NOTE_WIDTH 26.0f
+static void add_restart_note(Node *screen)
+{
+    static const char *const link_names[2] = {"renderer as started", "renderer changed"};
+    static const char *const note_name[1] = {"restartnote"};
+    Node *mp_deity = s_multiplayer_screen ? actor_named(s_multiplayer_screen, "DeityNoFade", NULL) : NULL;
+    Node *patterns[2] = {link_named(mp_deity, "frag = 0"), link_named(mp_deity, "frag != 0")};
+    Node *deity = actor_named(screen, "DeityNoFade", NULL), *back, *note, *vars, *range;
+    char range_name[48];
+    float position[3], scale[3];
+    const float squeeze = 0.8f;
+    uint32_t at = 0, i, j;
+    int id = 0, k;
+    back = actor_named(screen, "TextBack", &at);
+    if (!back || !deity || !patterns[0] || !patterns[1] || !get_vector(child(back, "POS"), position) ||
+            !get_vector(child(back, "SCALE"), scale) || !(vars = child(back, "ACTOR_VARIABLES")) ||
+            !child(vars, "W_TMF") || !child(vars, "W_TMN")) {
+        fprintf(stderr, "[VIDEO] video options: not as expected; no restart note\n");
+        return;
+    }
+    for (i = 0; i < screen->count; i++)
+        if (actor_id(screen->children[i]) > id) id = actor_id(screen->children[i]);
+    id++;
+
+    note = node_clone(back);
+    set_byte(child(note, "ID"), id);
+    set_text(child(note, "NAME"), note_name[0]);
+    for (i = note->count; i-- > 0;)
+        if (!strcmp(note->children[i]->name, "LINK")) node_remove(note, i);
+    position[0] = NOTE_RIGHT - NOTE_WIDTH / 2;
+    scale[0] = NOTE_WIDTH;
+    set_vector(child(note, "POS"), position);
+    set_vector(child(note, "SCALE"), scale);
+    vars = child(note, "ACTOR_VARIABLES");
+    set_text(child(vars, "W_TMF"), GAME_TXM);
+    set_byte(child(vars, "W_TMN"), GAME_TEXT_BLANK);
+    node_insert(screen, at + 1, note);
+    name_too(deity, "TextBack", note_name, &id, 1);   /* faded in and out with BACK */
+
+    /* Before the row's "renderer > 2", which takes a step past vulkan back
+     * (Hist) without these firing again: their texts first, then its. */
+    snprintf(range_name, sizeof range_name, "%s > %d", k_settings[SET_RENDERER].key, k_settings[SET_RENDERER].count - 1);
+    range = link_named(deity, range_name);
+    for (at = 0; at < deity->count && deity->children[at] != range; at++) {}
+    for (k = 0; k < 2; k++) {
+        Node *link = node_clone(patterns[k]), *cause = child(link, "CAUSE"), *events = child(link, "EVENTS");
+        set_text(link, link_names[k]);
+        set_text(child(cause, "HSTF"), VIDEO_HST);
+        set_byte(child(cause, "ITM"), SET_RENDERER + 1);
+        set_byte(child(cause, "VAL"), s_started_renderer);
+        for (j = events ? events->count : 0; j-- > 0;) {
+            Node *event = events->children[j];
+            if (!is_event(event, "Wdgt.")) { node_remove(events, j); continue; }
+            retarget(event, note_name[0], id);
+            set_text(child(event, "W_TMF"), GAME_TXM);
+            set_byte(child(event, "W_TMN"), k ? GAME_TEXT_RESTART : GAME_TEXT_BLANK);
+            if (child(event, "W_FSX") && child(event, "W_FSX")->value_size == 4)
+                node_set(child(event, "W_FSX"), &squeeze, 4);   /* as the Italian menus fit their longer words */
+            /* Back on the started renderer, the note blank again. */
+            if (!k && range && child(range, "EVENTS") && s_started_renderer == k_settings[SET_RENDERER].count - 1)
+                node_insert(child(range, "EVENTS"), child(range, "EVENTS")->count, node_clone(event));
+        }
+        node_insert(deity, at++, link);
+    }
+}
+
 static int edit_video_screen(Node *screen, const char *unused)
 {
     PageSpec page = {VIDEO_HST, TEXT_TITLE, VIDEO_ROWS, VIDEO_STEP, TEXT_SCALE, NULL};
@@ -1898,7 +1987,9 @@ static int edit_video_screen(Node *screen, const char *unused)
         page.rows[s].history = VIDEO_HST;
         page.rows[s].item = setting + 1;
     }
-    return make_page(screen, &page);
+    if (!make_page(screen, &page)) return 0;
+    add_restart_note(screen);
+    return 1;
 }
 
 /* Every row's value is a key name; the last one, "press a key", only while
@@ -2020,7 +2111,7 @@ static int show_language_row(Node *screen, const char *unused)
  *
  * Game Options (the front end's and the pause menu's) takes Crosshair style
  * and Crosshair size under the game's own Crosshair row (on/off) and Fall
- * damage and Skip intro at the end. Each copies the HUD row's label and value
+ * damage, Skip intro and Menus at the end. Each copies the HUD row's label and value
  * box, showing GameOptions.txm's text and the setting's Video.hst item, with
  * a copy of the "hud > 1" link as its range rule, named with HUD where the
  * screen names it at setup and fade. The rows are spaced as the made
@@ -2030,13 +2121,14 @@ static const struct { int setting; const char *row, *box; } k_game_rows[] = {
     {SET_CROSSHAIR_SIZE, "crosshairsize", "crosshairsizeValueWidget"},
     {SET_FALL_DAMAGE, "falldamage", "falldamageValueWidget"},
     {SET_SKIP_INTRO, "skipintro", "skipintroValueWidget"},
+    {SET_MENUS, "menus", "menusValueWidget"},
 };
 /* Top to bottom: each row's label and value box. */
 static const char *const k_game_order[][2] = {
     {"aim", "autoaimValueWidget"}, {"hud", "hudValueWidget"}, {"crosshair", "crosshairValueWidget"},
     {"crosshairstyle", "crosshairstyleValueWidget"}, {"crosshairsize", "crosshairsizeValueWidget"},
     {"violence", "violenceValueWidget"}, {"language", "languageValueWidget"}, {"falldamage", "falldamageValueWidget"},
-    {"skipintro", "skipintroValueWidget"},
+    {"skipintro", "skipintroValueWidget"}, {"menus", "menusValueWidget"},
 };
 
 static int link_is(const Node *link, const char *name)
@@ -2147,7 +2239,7 @@ static int add_game_rows(Node *screen)
         scale[1] *= TEXT_SCALE;
         set_vector(child(value, "SCALE"), scale);
     }
-    fprintf(stderr, "[VIDEO] game options: Crosshair style, Crosshair size, Fall damage and Skip intro added\n");
+    fprintf(stderr, "[VIDEO] game options: Crosshair style, Crosshair size, Fall damage, Skip intro and Menus added\n");
     return 1;
 }
 
@@ -2390,7 +2482,7 @@ static int write_patch(const char *game_dir)
     PatchFile files[FILE_COUNT];
     size_t options_text_size, game_text_size, used = EDITED_TEXT;
     Trees trees;
-    Buffer tree = {0}, existing = {0}, pause = {0};
+    Buffer tree = {0}, existing = {0}, pause = {0}, multiplayer = {0};
     Node *pause_screen = NULL;
     char path[MAX_PATH], from[MAX_PATH], to[MAX_PATH];
     int ok = 0, i, s;
@@ -2415,6 +2507,8 @@ static int write_patch(const char *game_dir)
     }
 
     load_save_options(&trees);
+    if (trees_read(&trees, SCREENS "multiplayer\\multiplayer.ati", &multiplayer))
+        s_multiplayer_screen = screen_load(&multiplayer);
     for (m = 0; m < MENU_COUNT; m++) {
         const struct VideoMenu *menu = &k_menus[m];
         PatchFile *out = &files[7 * m];
@@ -2508,6 +2602,8 @@ static int write_patch(const char *game_dir)
                 add_text(&files[GAME_TEXT].data, text_label(found) + 1 + i, k_settings[found].values[i]);
         }
     }
+    add_text(&files[GAME_TEXT].data, GAME_TEXT_RESTART, "Restart the game to apply");
+    add_text(&files[GAME_TEXT].data, GAME_TEXT_BLANK, " ");
     for (i = 0; i < KEY_COUNT; i++) add_title_text(&files[OPTIONS_TEXT].data, TEXT_KEYS + i, k_keys[i].name);
     /* Each language's Options.txm and GameOptions.txm (their keys are
      * American's): the same entries added, in English. */
@@ -2562,6 +2658,9 @@ done:
     s_pause_screen = NULL;
     node_free(pause_screen);
     free(pause.data);
+    node_free(s_multiplayer_screen);
+    s_multiplayer_screen = NULL;
+    free(multiplayer.data);
     node_free(s_save_options);
     s_save_options = NULL;
     for (i = 0; i < FILE_COUNT; i++) free(files[i].data.data);
@@ -2835,9 +2934,11 @@ static DEVMODEA monitor_mode(void)
 }
 
 /* Widescreen: the screen's width over 4:3's. The front end stays 4:3 (its
- * stage is a 3D set built to end just past the 4:3 edges), and so do the
- * in-engine cutscenes, framed for 4:3 with their own bars, unless Cutscenes
- * is set to wide. */
+ * stage is a 3D set built to end just past the 4:3 edges) unless Menus is
+ * set to wide, which fills the width with that 4:3 view, a little of its top
+ * and bottom lost (nv2a_gpu_set_wide_fill); the menus themselves keep their
+ * shape. The in-engine cutscenes stay 4:3, framed with their own bars,
+ * unless Cutscenes is set to wide. */
 static float aspect_ratio(void)
 {
     static const float ratios[] = {4.0f / 3, 16.0f / 10, 16.0f / 9, 64.0f / 27, 0};
@@ -2850,19 +2951,24 @@ static float aspect_ratio(void)
 }
 
 static float s_wide_factor = 1.0f;
+static int s_wide_fill;   /* the front end's 4:3 view filling the width */
 
 static void apply_aspect(void)
 {
     int cutscene_4_3 = s_cinema && !s_values[SET_CUTSCENES];
-    s_wide_factor = s_front_end || cutscene_4_3 || s_loading ? 1.0f : aspect_ratio() * 3 / 4;
+    int menus_4_3 = s_front_end && !s_values[SET_MENUS];
+    s_wide_factor = menus_4_3 || cutscene_4_3 || s_loading ? 1.0f : aspect_ratio() * 3 / 4;
+    s_wide_fill = s_front_end && s_values[SET_MENUS];
+    nv2a_gpu_set_wide_fill(s_wide_fill);
     nv2a_gpu_set_wide_factor(s_wide_factor);
 }
 
-/* How much wider than 4:3 the view now is (1 in the front end and in
- * cutscenes): the game's culling is widened by it (recomp_manual.c). */
+/* How much wider than 4:3 the view now is (1 in the front end, filled or
+ * not, and in 4:3 cutscenes): the game's culling is widened by it
+ * (recomp_manual.c). */
 float video_settings_wide_factor(void)
 {
-    return s_wide_factor;
+    return s_wide_fill ? 1.0f : s_wide_factor;
 }
 
 /* The frame limit is the emulated vertical blank's rate (each flip waits for
@@ -3086,7 +3192,8 @@ static void apply_setting(int setting)
     switch (setting) {
     case SET_RESOLUTION: nv2a_gpu_set_render_scale(k_resolution_scales[s_values[SET_RESOLUTION]]); break;
     case SET_ASPECT: apply_aspect(); xbox_FramebufferSetWindowAspect(aspect_ratio()); break;
-    case SET_CUTSCENES: apply_aspect(); break;
+    case SET_CUTSCENES:
+    case SET_MENUS: apply_aspect(); break;
     case SET_DISPLAY: xbox_FramebufferSetFullscreen(s_values[SET_DISPLAY]); break;
     case SET_VSYNC: xbox_SetPresentInterval(s_values[SET_VSYNC]); break;
     case SET_FRAMES: apply_frames(); break;
@@ -3680,7 +3787,8 @@ static int is_option_row(uint32_t actor)
 /* A click on one of our own option rows (Video.hst's: Video Options, PC
  * Settings, Sound Options' Audio out) at the end of its values goes round to
  * the other end (the game's own left and right stop there); 0 if it is not at
- * an end, or a row of the game's own. Those keep the console's stop: the
+ * an end, or a row of the game's own or Renderer (whose restart note is such
+ * a rule). Those keep the console's stop: the
  * value written here, past the game's own setter, fires none of the rules
  * that watch it -- multiplayer's game type went from deathmatch round to
  * Flight without "game = (13) flight" swapping the map name boxes or noting
@@ -3690,7 +3798,7 @@ static int wrap_option(uint32_t actor, int forward)
 {
     const OptionRow *row = option_row(actor);
     uint32_t items, value;
-    if (!row || _stricmp(row->file, "Video.hst") || row->max <= 0 ||
+    if (!row || _stricmp(row->file, "Video.hst") || row->max <= 0 || row->item == SET_RENDERER + 1 ||
             !(items = history_items(row->file, (uint32_t)row->item)) ||
             !guest_read(items + 8u * (uint32_t)(row->item - 1), &value))
         return 0;

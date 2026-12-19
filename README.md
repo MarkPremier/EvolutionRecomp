@@ -495,7 +495,7 @@ effect at once and are kept in `turok_settings.ini` beside the exe:
 
 | Row | Values | Same as |
 |-----|--------|---------|
-| Renderer | dx11, dx12, vulkan (dx11 by default: what the game is drawn through, Direct3D 11, Direct3D 12 or Vulkan; applies at the next start. The picture is meant to be the same on each; if the chosen one cannot start, the game starts on Direct3D 11. Should the game not show at all, set `renderer=dx11` in `turok_settings.ini`) | `RECOMP_RENDERER` (`d3d11`, `d3d12`, `vulkan`) |
+| Renderer | dx11, dx12, vulkan (dx11 by default: what the game is drawn through, Direct3D 11, Direct3D 12 or Vulkan; applies at the next start, and until then the page says "Restart the game to apply". The picture is meant to be the same on each; if the chosen one cannot start, the game starts on Direct3D 11. Should the game not show at all, set `renderer=dx11` in `turok_settings.ini`) | `RECOMP_RENDERER` (`d3d11`, `d3d12`, `vulkan`) |
 | Resolution | auto, 480p, 720p, 960p, 1440p, 1920p, 2160p (lines; the width follows the aspect; auto is the monitor's own: 720 on a 720p laptop, 1080 on 1080p, 800 on a Steam Deck, 2160 on 4K) | `RECOMP_RENDER_SCALE` |
 | Aspect ratio | 4:3, 16:10, 16:9, 21:9, auto (the monitor's) | |
 | Cutscenes | original, wide (original by default: the in-engine cutscenes stay 4:3, as they were framed, with the game's own bars above and below. "wide" gives them the aspect ratio's wider view, as in play; the wider view can show what the camera was meant to leave out of shot) | |
@@ -522,6 +522,7 @@ effect at once and are kept in `turok_settings.ini` beside the exe:
 | Fall damage | original, half, off (original by default; on Game Options; see below) | |
 | Style (crosshair) | original, cross, dot, x, circle (original by default; on Game Options, under the game's own Crosshair on/off; see below) | |
 | Size (crosshair) | tiny, small, medium, full (full by default: a quarter, half, three quarters or all of the game's crosshair; on Game Options) | |
+| Menus | original, wide (original by default; on Game Options, at the end. "original" keeps the front end's menus at 4:3 as on the console; "wide" fills a wide screen with their 4:3 scene, losing a little of its top and bottom, the menus keeping their shape) | |
 | Resampling | standard, high (standard by default; on the game's Sound Options page, under Audio out; how sounds are converted to 48 kHz, see below) | `RECOMP_APU_RESAMPLE` (`fast`, `high`) |
 | Draw distance | normal, 2x, 4x, 8x (2x by default) | |
 | LOD range | original, 2x, 4x, max (original by default: characters and other models switch to their less detailed versions at the game's own distances. 2x and 4x keep the detailed ones twice or four times as far, max at any distance, for a little frame rate: about 8% at max in the Chapter 1 jungle. A model with only one version does not change; issue #34's distant guard was one, its lighting coarse because the game lights per vertex. `RECOMP_LOD_TRACE=1` logs what the two detail choices see) | |
