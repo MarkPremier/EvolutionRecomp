@@ -3683,6 +3683,46 @@ void sub_00149BE0(void)
     }
 }
 
+/* ── Gun sway in the air (issue #49) ───────────────────────────
+ *
+ * The walk bob above eases the sideways offset (+0x408) at half a unit a
+ * second towards a target that follows the step cycle, and the cycle
+ * restarts on every landing at the point that pushes the gun right. Only
+ * the standing states bring it back (x0.4 a frame); jumping and falling
+ * leave it alone. So hopping again and again ratchets the gun to the right
+ * and keeps it there until the player stands still -- the original game does
+ * it too, at any frame rate. The air states' updates (cdecl: player, dt) now
+ * ease the sideways offset back to the centre, a time constant of 0.15 s,
+ * so a jump starts from where walking left it and lands near the middle.
+ * RECOMP_AIR_GUN_CENTRE=0 keeps the original. */
+extern void sub_00142410_gen(void);   /* Jump */
+extern void sub_0014FA50_gen(void);   /* JumpBack */
+extern void sub_0014FA70_gen(void);   /* Fall */
+
+#define AIR_GUN_SECONDS 0.15f
+
+static void air_gun_centre(void (*update)(void))
+{
+    static int on = -1;
+    uint32_t player = TUROK_MEM32(g_esp + 4u);
+    float dt = guest_float(g_esp + 8u);
+
+    if (on < 0) {
+        const char *env = getenv("RECOMP_AIR_GUN_CENTRE");
+        on = !(env && env[0] == '0');
+    }
+    update();
+    if (on && player && dt > 0.0f && dt < 0.5f) {
+        float x = guest_float(player + 0x408u);
+        if (isfinite(x) && x != 0.0f)
+            put_guest_float(player + 0x408u, x * expf(-dt / AIR_GUN_SECONDS));
+    }
+}
+
+void sub_00142410(void) { air_gun_centre(sub_00142410_gen); }
+void sub_0014FA50(void) { air_gun_centre(sub_0014FA50_gen); }
+void sub_0014FA70(void) { air_gun_centre(sub_0014FA70_gen); }
+
 /* ── 4x3 matrix product (sub_000E7570) ─────────────────────────
  *
  * cdecl (out, a, b): out = a x b for the game's 4x3 matrices (rows of four
