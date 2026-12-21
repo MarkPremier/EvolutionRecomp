@@ -403,7 +403,9 @@ a new game still plays.
 **Options > Game Options > Language** chooses English, French, German,
 Spanish or Italian. The USA disc already has the PAL release's text for all
 five, but the game hid the row and always used English. The new language
-takes effect when you leave Game Options. With German, the Violence row is
+takes effect when you leave Game Options and is kept in the Options save, so
+it holds after a restart (the two start-up screens no longer put it back to
+English after loading the save). With German, the Violence row is
 hidden, as it was in the German release. The PC-only menu entries (Video
 Options, PC Controls, PC Settings and their rows) stay in English. The
 translated text also gets the GameCube release's layout fixes: line

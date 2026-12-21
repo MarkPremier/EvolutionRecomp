@@ -2313,6 +2313,37 @@ static int english_movies(Node *screen, const char *game_dir)
     return 1;
 }
 
+/* The two screens that load the Options save at start-up (bootupsequence,
+ * initialspacecheck) copy the Language item (Options.hst item 6) into a
+ * counter at setup (a Hist event with FNC 3) and write it back on exit (FNC
+ * 8), after the save is in: the console's language, not a saved one, was the
+ * Xbox's. With the Language row on Game Options, that put a chosen language
+ * back to English at every start (issue #50). The write-back goes, so the
+ * saved language stands; a first start, with no save, is English as before. */
+static int drop_language_restore(Node *node)
+{
+    int dropped = 0;
+    uint32_t i;
+    if (!strcmp(node->name, "EVENTS"))
+        for (i = node->count; i-- > 0;) {
+            Node *event = node->children[i];
+            if (is_event(event, "Hist") && is_text(child(event, "HSTF"), OPTIONS_HST) &&
+                    byte_of(child(event, "ITM")) == 6 && byte_of(child(event, "FNC")) == 8) {
+                node_remove(node, i);
+                dropped++;
+            }
+        }
+    for (i = 0; i < node->count; i++) dropped += drop_language_restore(node->children[i]);
+    return dropped;
+}
+
+static int keep_saved_language(Node *screen, const char *name)
+{
+    int dropped = drop_language_restore(screen);
+    if (dropped != 1) fprintf(stderr, "[VIDEO] %s: %d language restores found, expected 1\n", name, dropped);
+    return 1;
+}
+
 /* The GameCube release's layout fixes to the translated text: where a line's
  * words are the Xbox's, the gaps between them that became line breaks (or
  * spaces), so a line fits its box; and Spanish's opening and closing
@@ -2475,7 +2506,7 @@ static int write_patch(const char *game_dir)
      * controls page and its .atr, the settings page and its .atr; then the
      * strings, the history files, history.txt and the marker. */
     enum { OPTIONS_TEXT = 7 * MENU_COUNT, VIDEO_HISTORY, HISTORY_LIST, MARKER, PRESS_START, MAIN_MENU,
-           SOUND_OPTIONS, PAUSE_SOUND_OPTIONS, GAME_OPTIONS, PAUSE_GAME_OPTIONS,
+           SOUND_OPTIONS, PAUSE_SOUND_OPTIONS, GAME_OPTIONS, PAUSE_GAME_OPTIONS, BOOT_SCREEN, SPACE_CHECK_SCREEN,
            CONTROL_HISTORY, PC_CONTROLS_HISTORY, GAME_TEXT,
            MOVIE_SCREENS, LANGUAGE_TEXT = MOVIE_SCREENS + COUNT(k_movie_screens), EDITED_TEXT = LANGUAGE_TEXT + 2 * COUNT(k_text_languages),
            FILE_COUNT = EDITED_TEXT + TEXT_EDIT_FILES + 2 };
@@ -2548,6 +2579,10 @@ static int write_patch(const char *game_dir)
     if (!patch_screen(&trees, from, from, &files[GAME_OPTIONS], game_options_screen, NULL)) goto done;
     snprintf(from, sizeof from, SCREENS "ingameoptions\\ingameoptions.ati");
     if (!patch_screen(&trees, from, from, &files[PAUSE_GAME_OPTIONS], game_options_screen, NULL)) goto done;
+    snprintf(from, sizeof from, SCREENS "bootupsequence\\bootupsequence.ati");
+    if (!patch_screen(&trees, from, from, &files[BOOT_SCREEN], keep_saved_language, "bootupsequence")) goto done;
+    snprintf(from, sizeof from, SCREENS "initialspacecheck\\initialspacecheck.ati");
+    if (!patch_screen(&trees, from, from, &files[SPACE_CHECK_SCREEN], keep_saved_language, "initialspacecheck")) goto done;
     for (i = 0; i < COUNT(k_movie_screens); i++) {
         snprintf(from, sizeof from, SCREENS "%s\\%s.ati", k_movie_screens[i], k_movie_screens[i]);
         if (!patch_screen(&trees, from, from, &files[MOVIE_SCREENS + i], english_movies, game_dir)) goto done;
