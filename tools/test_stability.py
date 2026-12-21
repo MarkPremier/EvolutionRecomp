@@ -170,6 +170,8 @@ def main():
     kernel = root.parent / "xboxrecomp_fork/src/kernel"
     renderer = [str(kernel / "d3d12" / f"nv2a_d3d12_{part}.cpp") for part in ("device", "context", "swapchain")]
     renderer.append(str(kernel / "nv2a_gfx_d3d11.cpp"))   # the renderer's Direct3D 11 backend
+    renderer.append(str(kernel / "nv2a_gfx_d3d12.cpp"))   # ... and its Direct3D 12 one
+    renderer.append(str(kernel / "d3d12" / "nv2a_d3d12_engine.cpp"))
     renderer.append(str(kernel / "vulkan/nv2a_vulkan_none.cpp"))
     graphics = ["d3d11.lib", "d3d12.lib", "dxgi.lib", "d3dcompiler.lib", "user32.lib"]
     for name, libraries in (
