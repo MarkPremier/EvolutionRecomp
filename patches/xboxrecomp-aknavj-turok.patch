@@ -20786,10 +20786,10 @@ index 0000000..77f082e
 +void nv2a_d3d12_background_pipelines(ID3D11Device *device, int on);
 diff --git a/src/kernel/d3d12/nv2a_d3d12_context.cpp b/src/kernel/d3d12/nv2a_d3d12_context.cpp
 new file mode 100644
-index 0000000..b6a6134
+index 0000000..324d130
 --- /dev/null
 +++ b/src/kernel/d3d12/nv2a_d3d12_context.cpp
-@@ -0,0 +1,973 @@
+@@ -0,0 +1,1080 @@
 +/* The Direct3D 12 layer's immediate context: the renderer's Direct3D 11
 + * state and calls, recorded on the engine's command list. */
 +#include "nv2a_d3d12_context.h"
@@ -20797,6 +20797,7 @@ index 0000000..b6a6134
 +#include <vector>
 +#include <thread>
 +#include <condition_variable>
++#include <chrono>
 +#include <cstdio>
 +
 +namespace d12 {
@@ -20859,6 +20860,8 @@ index 0000000..b6a6134
 +    c->views_dirty_ = c->samplers_dirty_ = c->targets_dirty_ = c->viewports_dirty_ = true;
 +    c->graphics_root_ = false;
 +    c->bound_pipeline_ = nullptr;
++    c->sent_.valid = false;
++    c->view_tables_.clear();
 +}
 +
 +HRESULT Context::QueryInterface(REFIID iid, void **out)
@@ -20928,31 +20931,60 @@ index 0000000..b6a6134
 +void Context::FlushBarriers()
 +{
 +    if (barriers_.empty()) return;
++    counts.barriers += barriers_.size();
 +    engine.list()->ResourceBarrier((UINT)barriers_.size(), barriers_.data());
 +    barriers_.clear();
 +}
 +
 +/* ── State ──────────────────────────────────────────────────────────── */
 +
-+void Context::VSSetShader(ID3D11VertexShader *shader, ID3D11ClassInstance *const *, UINT) { vs_ = shader; }
-+void Context::PSSetShader(ID3D11PixelShader *shader, ID3D11ClassInstance *const *, UINT) { ps_ = shader; }
-+void Context::GSSetShader(ID3D11GeometryShader *shader, ID3D11ClassInstance *const *, UINT) { gs_ = shader; }
-+void Context::CSSetShader(ID3D11ComputeShader *shader, ID3D11ClassInstance *const *, UINT) { cs_ = shader; }
-+void Context::IASetInputLayout(ID3D11InputLayout *layout) { layout_ = layout; }
-+void Context::IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY topology) { topology_ = topology; }
++static D3D12_PRIMITIVE_TOPOLOGY_TYPE topology_type(D3D11_PRIMITIVE_TOPOLOGY topology)
++{
++    switch (topology) {
++    case D3D11_PRIMITIVE_TOPOLOGY_POINTLIST: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
++    case D3D11_PRIMITIVE_TOPOLOGY_LINELIST: case D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
++    default: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
++    }
++}
++
++/* The renderer sets every piece of state before each draw, mostly to what it
++ * was: a setter takes a reference, and marks what depends on it as changed,
++ * only when the value is new. */
++template <class T, class U> static bool change(ComPtr<T> &slot, U *value)
++{
++    if (slot.Get() == value) return false;
++    slot = value;
++    return true;
++}
++
++void Context::VSSetShader(ID3D11VertexShader *shader, ID3D11ClassInstance *const *, UINT)
++{ if (change(vs_, shader)) pipeline_dirty_ = true; }
++void Context::PSSetShader(ID3D11PixelShader *shader, ID3D11ClassInstance *const *, UINT)
++{ if (change(ps_, shader)) pipeline_dirty_ = true; }
++void Context::GSSetShader(ID3D11GeometryShader *shader, ID3D11ClassInstance *const *, UINT)
++{ if (change(gs_, shader)) pipeline_dirty_ = true; }
++void Context::CSSetShader(ID3D11ComputeShader *shader, ID3D11ClassInstance *const *, UINT) { change(cs_, shader); }
++void Context::IASetInputLayout(ID3D11InputLayout *layout) { if (change(layout_, layout)) pipeline_dirty_ = true; }
++
++void Context::IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY topology)
++{
++    if (topology == topology_) return;
++    if (topology_type(topology) != topology_type(topology_)) pipeline_dirty_ = true;
++    topology_ = topology;
++}
 +
 +void Context::IASetVertexBuffers(UINT start, UINT count, ID3D11Buffer *const *buffers, const UINT *strides,
 +                                 const UINT *offsets)
 +{
 +    if (start != 0 || !count) return;   /* the renderer uses slot 0 alone */
-+    vertex_buffer_ = buffers[0];
++    change(vertex_buffer_, buffers[0]);
 +    vertex_stride_ = strides ? strides[0] : 0;
 +    vertex_offset_ = offsets ? offsets[0] : 0;
 +}
 +
 +void Context::IASetIndexBuffer(ID3D11Buffer *buffer, DXGI_FORMAT format, UINT offset)
 +{
-+    index_buffer_ = buffer;
++    change(index_buffer_, buffer);
 +    index_format_ = format;
 +    index_offset_ = offset;
 +}
@@ -20961,7 +20993,7 @@ index 0000000..b6a6134
 +                          ID3D11Buffer *const *buffers, const UINT *first)
 +{
 +    for (UINT i = 0; i < count && start + i < capacity; i++) {
-+        slots[start + i].buffer = buffers ? buffers[i] : nullptr;
++        change(slots[start + i].buffer, buffers ? buffers[i] : nullptr);
 +        slots[start + i].first = first ? first[i] : 0;
 +    }
 +}
@@ -21002,6 +21034,8 @@ index 0000000..b6a6134
 +{
 +    for (UINT i = 0; i < count && start + i < 12; i++) {
 +        ID3D11ShaderResourceView *view = views ? views[i] : nullptr;
++        /* One bound already is not a target (binding a target unbinds it). */
++        if (views_[start + i].Get() == view) continue;
 +        /* and refuses one whose resource is a target now */
 +        if (view && BoundAsTarget(static_cast<ShaderResourceView *>(view)->resource())) view = nullptr;
 +        if (views_[start + i].Get() != view) { views_[start + i] = view; views_dirty_ = true; }
@@ -21023,9 +21057,14 @@ index 0000000..b6a6134
 +
 +void Context::OMSetRenderTargets(UINT count, ID3D11RenderTargetView *const *targets, ID3D11DepthStencilView *depth)
 +{
-+    for (UINT i = 0; i < 8; i++) targets_[i] = i < count && targets ? targets[i] : nullptr;
++    bool same = count == target_count_ && depth == depth_.Get();
++    for (UINT i = 0; i < 8 && same; i++)
++        same = targets_[i].Get() == (i < count && targets ? targets[i] : nullptr);
++    if (same) return;   /* their shader resources were unbound when they were bound */
++    pipeline_dirty_ = true;
++    for (UINT i = 0; i < 8; i++) change(targets_[i], i < count && targets ? targets[i] : nullptr);
 +    target_count_ = count;
-+    depth_ = depth;
++    change(depth_, depth);
 +    for (UINT i = 0; i < count; i++)
 +        if (targets_[i]) ForgetShaderResource(static_cast<RenderTargetView *>(targets_[i].Get())->resource());
 +    if (depth_) ForgetShaderResource(static_cast<DepthStencilView *>(depth_.Get())->resource());
@@ -21034,30 +21073,39 @@ index 0000000..b6a6134
 +
 +void Context::OMSetBlendState(ID3D11BlendState *state, const FLOAT factor[4], UINT mask)
 +{
-+    blend_ = state;
++    if (change(blend_, state)) pipeline_dirty_ = true;
 +    if (factor) std::memcpy(blend_factor_, factor, sizeof blend_factor_);
 +    else for (float &f : blend_factor_) f = 1.0f;
-+    sample_mask_ = mask;
++    if (mask != sample_mask_) { sample_mask_ = mask; pipeline_dirty_ = true; }
 +}
 +
 +void Context::OMSetDepthStencilState(ID3D11DepthStencilState *state, UINT reference)
 +{
-+    depth_state_ = state;
++    if (change(depth_state_, state)) pipeline_dirty_ = true;
 +    stencil_ref_ = reference;
 +}
 +
-+void Context::RSSetState(ID3D11RasterizerState *state) { raster_ = state; viewports_dirty_ = true; }
++void Context::RSSetState(ID3D11RasterizerState *state)
++{
++    if (!change(raster_, state)) return;
++    pipeline_dirty_ = true;
++    viewports_dirty_ = true;   /* the scissor test may have changed */
++}
 +
 +void Context::RSSetViewports(UINT count, const D3D11_VIEWPORT *viewports)
 +{
-+    viewport_count_ = std::min(count, 8u);
++    count = std::min(count, 8u);
++    if (count == viewport_count_ && !std::memcmp(viewports_, viewports, count * sizeof *viewports)) return;
++    viewport_count_ = count;
 +    std::memcpy(viewports_, viewports, viewport_count_ * sizeof *viewports);   /* the same layout */
 +    viewports_dirty_ = true;
 +}
 +
 +void Context::RSSetScissorRects(UINT count, const D3D11_RECT *rects)
 +{
-+    scissor_count_ = std::min(count, 8u);
++    count = std::min(count, 8u);
++    if (count == scissor_count_ && !std::memcmp(scissors_, rects, count * sizeof *rects)) return;
++    scissor_count_ = count;
 +    std::memcpy(scissors_, rects, scissor_count_ * sizeof *rects);
 +    viewports_dirty_ = true;
 +}
@@ -21075,19 +21123,12 @@ index 0000000..b6a6134
 +    for (auto &t : targets_) t = nullptr;
 +    uav_ = nullptr; depth_ = nullptr; blend_ = nullptr; depth_state_ = nullptr; raster_ = nullptr;
 +    target_count_ = viewport_count_ = scissor_count_ = 0;
++    topology_ = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
++    pipeline_dirty_ = true;
 +    NewList(this);
 +}
 +
 +/* ── Pipelines ──────────────────────────────────────────────────────── */
-+
-+static D3D12_PRIMITIVE_TOPOLOGY_TYPE topology_type(D3D11_PRIMITIVE_TOPOLOGY topology)
-+{
-+    switch (topology) {
-+    case D3D11_PRIMITIVE_TOPOLOGY_POINTLIST: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
-+    case D3D11_PRIMITIVE_TOPOLOGY_LINELIST: case D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
-+    default: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-+    }
-+}
 +
 +static D3D11_BLEND_DESC default_blend()
 +{
@@ -21135,6 +21176,7 @@ index 0000000..b6a6134
 +    ComPtr<ID3D12Device> device;
 +    ComPtr<ID3D12PipelineState> made;
 +    HRESULT result = S_OK;
++    double seconds = 0;
 +};
 +
 +class PipelineThreads {
@@ -21172,7 +21214,9 @@ index 0000000..b6a6134
 +                job = std::move(queue_.front());
 +                queue_.pop_front();
 +            }
++            auto started = std::chrono::steady_clock::now();
 +            job->result = job->device->CreateGraphicsPipelineState(&job->desc, IID_PPV_ARGS(&job->made));
++            job->seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
 +            std::lock_guard<std::mutex> hold(lock_);
 +            done_.push_back(std::move(job));
 +            done_count_.store(done_.size(), std::memory_order_release);
@@ -21210,18 +21254,25 @@ index 0000000..b6a6134
 +        DXGI_FORMAT formats[8], depth_format;
 +    } key;
 +    std::memset(&key, 0, sizeof key);
-+    D3D11_BLEND_DESC blend = blend_ ? static_cast<BlendState *>(blend_.Get())->desc() : default_blend();
-+    D3D11_RASTERIZER_DESC raster = raster_ ? static_cast<RasterizerState *>(raster_.Get())->desc() : default_raster();
-+    D3D11_DEPTH_STENCIL_DESC depth = depth_state_ ? static_cast<DepthStencilState *>(depth_state_.Get())->desc()
-+                                                  : default_depth();
++    static const D3D11_BLEND_DESC blend_default = default_blend();
++    static const D3D11_RASTERIZER_DESC raster_default = default_raster();
++    static const D3D11_DEPTH_STENCIL_DESC depth_default = default_depth();
++    static const uint64_t blend_default_hash = HashBytes(&blend_default, sizeof blend_default);
++    static const uint64_t raster_default_hash = HashBytes(&raster_default, sizeof raster_default);
++    static const uint64_t depth_default_hash = HashBytes(&depth_default, sizeof depth_default);
++    BlendState *blend_state = static_cast<BlendState *>(blend_.Get());
++    RasterizerState *raster_state = static_cast<RasterizerState *>(raster_.Get());
++    DepthStencilState *depth_stencil = static_cast<DepthStencilState *>(depth_state_.Get());
++    const D3D11_BLEND_DESC &blend = blend_state ? blend_state->desc() : blend_default;
++    const D3D11_RASTERIZER_DESC &raster = raster_state ? raster_state->desc() : raster_default;
++    const D3D11_DEPTH_STENCIL_DESC &depth = depth_stencil ? depth_stencil->desc() : depth_default;
 +    key.vs = vs_ ? static_cast<VertexShader *>(vs_.Get())->id : 0;
 +    key.ps = ps_ ? static_cast<PixelShader *>(ps_.Get())->id : 0;
 +    key.gs = gs_ ? static_cast<GeometryShader *>(gs_.Get())->id : 0;
 +    key.layout = layout_ ? static_cast<InputLayout *>(layout_.Get())->id : 0;
-+    key.blend = HashBytes(&blend, sizeof blend);
-+    raster.ScissorEnable = FALSE;   /* scissors are set per draw */
-+    key.raster = HashBytes(&raster, sizeof raster);
-+    key.depth = HashBytes(&depth, sizeof depth);
++    key.blend = blend_state ? blend_state->hash : blend_default_hash;
++    key.raster = raster_state ? raster_state->hash : raster_default_hash;   /* without the scissor test */
++    key.depth = depth_stencil ? depth_stencil->hash : depth_default_hash;
 +    key.mask = sample_mask_;
 +    key.type = topology_type(topology_);
 +    key.samples = 1;
@@ -21253,6 +21304,9 @@ index 0000000..b6a6134
 +                                    (int)job->desc.DSVFormat);
 +        pipelines_[job->hash] = job->made;
 +        pipelines_pending_.erase(job->hash);
++        counts.pipelines_made++;
++        counts.pipeline_seconds += job->seconds;
++        counts.pipeline_longest = std::max(counts.pipeline_longest, job->seconds);
 +    }
 +    if (!made.empty() && g_trace)
 +        std::fprintf(stderr, "[D3D12] %llu pipeline states made in the background, %llu draws waited for one\n",
@@ -21260,7 +21314,7 @@ index 0000000..b6a6134
 +    found = pipelines_.find(hash);
 +    if (found != pipelines_.end()) return found->second.Get();
 +    bool pending = pipelines_pending_.count(hash) != 0;
-+    if (pending && background_) { draws_waited_++; return nullptr; }
++    if (pending && background_) { draws_waited_++; counts.draws_waited++; return nullptr; }
 +
 +    D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {};
 +    d.pRootSignature = device->graphics_root.Get();
@@ -21320,13 +21374,19 @@ index 0000000..b6a6134
 +        pipelines_pending_.insert(hash);
 +        pipelines_background_++;
 +        draws_waited_++;
++        counts.draws_waited++;
 +        pipeline_threads().Add(std::move(job));
 +        return nullptr;
 +    }
 +    /* Here and now (a pass of the renderer's own, which must not be
 +     * skipped: made again even when the threads have it in hand). */
 +    ComPtr<ID3D12PipelineState> pipeline;
++    auto started = std::chrono::steady_clock::now();
 +    HRESULT result = engine.device()->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pipeline));
++    double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
++    counts.pipelines_made++;
++    counts.pipeline_seconds += seconds;
++    counts.pipeline_longest = std::max(counts.pipeline_longest, seconds);
 +    if (FAILED(result)) report_pipeline_failure(result, key.vs, key.ps, key.gs, key.targets, (int)key.depth_format);
 +    pipelines_[hash] = pipeline;
 +    if (g_trace && pipelines_.size() % 100 == 0)
@@ -21349,16 +21409,15 @@ index 0000000..b6a6134
 +    /* Every resource the draw touches, in the state it needs. */
 +    for (UINT i = 0; i < target_count_; i++)
 +        if (targets_[i])
-+            Transition(DataOf(static_cast<RenderTargetView *>(targets_[i].Get())->resource()),
-+                       D3D12_RESOURCE_STATE_RENDER_TARGET);
++            Transition(static_cast<RenderTargetView *>(targets_[i].Get())->data(), D3D12_RESOURCE_STATE_RENDER_TARGET);
 +    if (depth_) {
 +        DepthStencilView *view = static_cast<DepthStencilView *>(depth_.Get());
-+        Transition(DataOf(view->resource()), (view->desc().Flags & D3D11_DSV_READ_ONLY_DEPTH)
-+                                                 ? D3D12_RESOURCE_STATE_DEPTH_READ : D3D12_RESOURCE_STATE_DEPTH_WRITE);
++        Transition(view->data(), (view->desc().Flags & D3D11_DSV_READ_ONLY_DEPTH)
++                                     ? D3D12_RESOURCE_STATE_DEPTH_READ : D3D12_RESOURCE_STATE_DEPTH_WRITE);
 +    }
 +    for (auto &view : views_)
 +        if (view)
-+            Transition(DataOf(static_cast<ShaderResourceView *>(view.Get())->resource()),
++            Transition(static_cast<ShaderResourceView *>(view.Get())->data(),
 +                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 +    /* Buffers in one read state for any use: the renderer keeps vertices and
 +     * indices in one buffer. */
@@ -21372,13 +21431,20 @@ index 0000000..b6a6134
 +    if (gs_constants_[0].buffer) Transition(&static_cast<Buffer *>(gs_constants_[0].buffer.Get())->data, buffer_read);
 +    FlushBarriers();
 +
-+    ID3D12PipelineState *pipeline = Pipeline();
++    counts.draws++;
++    if (pipeline_dirty_ || !current_pipeline_) {
++        counts.pipeline_lookups++;
++        current_pipeline_ = Pipeline();
++        pipeline_dirty_ = false;
++    }
++    ID3D12PipelineState *pipeline = current_pipeline_;
 +    if (!pipeline) return false;
 +    /* The descriptor tables first: making room for one can submit the list
 +     * and begin another, which forgets everything set on the old one. The
 +     * samplers before the views: starting the sampler heap over waits for
 +     * the GPU, which begins a new list and asks for the views again. */
 +    if (samplers_dirty_) {
++        counts.sampler_tables++;
 +        uint64_t ids[4];
 +        for (int i = 0; i < 4; i++) ids[i] = samplers_[i] ? static_cast<SamplerState *>(samplers_[i].Get())->id : 0;
 +        uint64_t hash = HashBytes(ids, sizeof ids);
@@ -21407,17 +21473,27 @@ index 0000000..b6a6134
 +        samplers_dirty_ = false;
 +    }
 +    if (views_dirty_) {
-+        uint32_t at = engine.AllocateViews(12);
-+        D3D12_CPU_DESCRIPTOR_HANDLE sources[12];
-+        UINT ones[12];
-+        for (int i = 0; i < 12; i++) {
-+            sources[i] = views_[i] ? static_cast<ShaderResourceView *>(views_[i].Get())->handle : engine.null_views[i];
-+            ones[i] = 1;
++        uint64_t ids[12];
++        for (int i = 0; i < 12; i++) ids[i] = views_[i] ? static_cast<ShaderResourceView *>(views_[i].Get())->id : 0;
++        uint64_t hash = HashBytes(ids, sizeof ids);
++        auto found = view_tables_.find(hash);
++        if (found != view_tables_.end()) view_table_ = found->second;
++        else {
++            counts.view_tables++;
++            /* Making room can begin a new list, which forgets the tables. */
++            uint32_t at = engine.AllocateViews(12);
++            D3D12_CPU_DESCRIPTOR_HANDLE sources[12];
++            UINT ones[12];
++            for (int i = 0; i < 12; i++) {
++                sources[i] = views_[i] ? static_cast<ShaderResourceView *>(views_[i].Get())->handle : engine.null_views[i];
++                ones[i] = 1;
++            }
++            D3D12_CPU_DESCRIPTOR_HANDLE target = engine.ViewCpu(at);
++            UINT twelve = 12;
++            engine.device()->CopyDescriptors(1, &target, &twelve, 12, sources, ones, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++            view_table_ = engine.ViewGpu(at);
++            view_tables_[hash] = view_table_;
 +        }
-+        D3D12_CPU_DESCRIPTOR_HANDLE target = engine.ViewCpu(at);
-+        UINT twelve = 12;
-+        engine.device()->CopyDescriptors(1, &target, &twelve, 12, sources, ones, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-+        view_table_ = engine.ViewGpu(at);
 +        views_dirty_ = false;
 +    }
 +    if (!graphics_root_) {
@@ -21425,12 +21501,27 @@ index 0000000..b6a6134
 +        graphics_root_ = true;
 +    }
 +    if (pipeline != bound_pipeline_) { list->SetPipelineState(pipeline); bound_pipeline_ = pipeline; }
-+    D3D12_GPU_VIRTUAL_ADDRESS zero = zero_constants_->GetGPUVirtualAddress();
-+    for (int i = 0; i < 3; i++) list->SetGraphicsRootConstantBufferView(i, constants_at(vs_constants_[i], zero));
-+    for (int i = 0; i < 3; i++) list->SetGraphicsRootConstantBufferView(3 + i, constants_at(ps_constants_[i], zero));
-+    list->SetGraphicsRootConstantBufferView(6, constants_at(gs_constants_[0], zero));
-+    list->SetGraphicsRootDescriptorTable(7, view_table_);
-+    list->SetGraphicsRootDescriptorTable(8, sampler_table_);
++    /* What the list has not been given yet (all of it on a new list). A
++     * buffer's address is found each draw: a dynamic one moves when mapped. */
++    const bool fresh = !sent_.valid;
++    const D3D12_GPU_VIRTUAL_ADDRESS zero = zero_constants_->GetGPUVirtualAddress();
++    const ConstantSlot *slots[7] = {&vs_constants_[0], &vs_constants_[1], &vs_constants_[2],
++                                    &ps_constants_[0], &ps_constants_[1], &ps_constants_[2], &gs_constants_[0]};
++    for (UINT i = 0; i < 7; i++) {
++        D3D12_GPU_VIRTUAL_ADDRESS at = constants_at(*slots[i], zero);
++        if (fresh || at != sent_.constants[i]) {
++            list->SetGraphicsRootConstantBufferView(i, at);
++            sent_.constants[i] = at;
++        }
++    }
++    if (fresh || view_table_.ptr != sent_.views.ptr) {
++        list->SetGraphicsRootDescriptorTable(7, view_table_);
++        sent_.views = view_table_;
++    }
++    if (fresh || sampler_table_.ptr != sent_.samplers.ptr) {
++        list->SetGraphicsRootDescriptorTable(8, sampler_table_);
++        sent_.samplers = sampler_table_;
++    }
 +    if (targets_dirty_) {
 +        D3D12_CPU_DESCRIPTOR_HANDLE handles[8];
 +        UINT count = 0;
@@ -21453,21 +21544,37 @@ index 0000000..b6a6134
 +        }
 +        viewports_dirty_ = false;
 +    }
-+    list->OMSetBlendFactor(blend_factor_);
-+    list->OMSetStencilRef(stencil_ref_);
-+    list->IASetPrimitiveTopology((D3D12_PRIMITIVE_TOPOLOGY)topology_);
++    if (fresh || std::memcmp(blend_factor_, sent_.blend_factor, sizeof blend_factor_)) {
++        list->OMSetBlendFactor(blend_factor_);
++        std::memcpy(sent_.blend_factor, blend_factor_, sizeof blend_factor_);
++    }
++    if (fresh || stencil_ref_ != sent_.stencil_ref) {
++        list->OMSetStencilRef(stencil_ref_);
++        sent_.stencil_ref = stencil_ref_;
++    }
++    if (fresh || topology_ != sent_.topology) {
++        list->IASetPrimitiveTopology((D3D12_PRIMITIVE_TOPOLOGY)topology_);
++        sent_.topology = topology_;
++    }
 +    if (vertex_buffer_) {
 +        Buffer *buffer = static_cast<Buffer *>(vertex_buffer_.Get());
 +        D3D12_VERTEX_BUFFER_VIEW view = {buffer->Address() + vertex_offset_, buffer->desc_.ByteWidth - vertex_offset_,
 +                                         vertex_stride_};
-+        list->IASetVertexBuffers(0, 1, &view);
++        if (fresh || std::memcmp(&view, &sent_.vertices, sizeof view)) {
++            list->IASetVertexBuffers(0, 1, &view);
++            sent_.vertices = view;
++        }
 +    }
 +    if (index_buffer_) {
 +        Buffer *buffer = static_cast<Buffer *>(index_buffer_.Get());
 +        D3D12_INDEX_BUFFER_VIEW view = {buffer->Address() + index_offset_, buffer->desc_.ByteWidth - index_offset_,
 +                                        index_format_};
-+        list->IASetIndexBuffer(&view);
++        if (fresh || std::memcmp(&view, &sent_.indices, sizeof view)) {
++            list->IASetIndexBuffer(&view);
++            sent_.indices = view;
++        }
 +    }
++    sent_.valid = true;
 +    return true;
 +}
 +
@@ -21765,10 +21872,10 @@ index 0000000..b6a6134
 +}  // namespace d12
 diff --git a/src/kernel/d3d12/nv2a_d3d12_context.h b/src/kernel/d3d12/nv2a_d3d12_context.h
 new file mode 100644
-index 0000000..fbe0b9a
+index 0000000..f93e646
 --- /dev/null
 +++ b/src/kernel/d3d12/nv2a_d3d12_context.h
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,172 @@
 +/* The Direct3D 12 layer's immediate context (see nv2a_d3d12.h). */
 +#pragma once
 +#include "nv2a_d3d12_internal.h"
@@ -21856,6 +21963,12 @@ index 0000000..fbe0b9a
 +    void BackgroundPipelines(bool on) { background_ = on; }
 +    size_t pipeline_count() const { return pipelines_.size(); }
 +    size_t sampler_table_count() const { return sampler_tables_.size(); }
++    /* Per-draw work, for the stats (RECOMP_D3D12_STATS). */
++    struct Counts {
++        uint64_t draws, pipeline_lookups, view_tables, sampler_tables, barriers;
++        uint64_t pipelines_made, draws_waited;
++        double pipeline_seconds, pipeline_longest;   /* making them, all threads */
++    } counts = {};
 +
 +private:
 +    static void NewList(void *self);
@@ -21899,6 +22012,22 @@ index 0000000..fbe0b9a
 +    bool views_dirty_ = true, samplers_dirty_ = true, targets_dirty_ = true, viewports_dirty_ = true;
 +    bool graphics_root_ = false;
 +    ID3D12PipelineState *bound_pipeline_ = nullptr;
++    /* The pipeline state for what is bound, found again only once something
++     * in its key changed. */
++    bool pipeline_dirty_ = true;
++    ID3D12PipelineState *current_pipeline_ = nullptr;
++    /* What the list being recorded was given, so a draw sends only what
++     * changed (`valid` false: a new list, everything sent). */
++    struct Sent {
++        bool valid = false;
++        D3D12_GPU_VIRTUAL_ADDRESS constants[7] = {};
++        D3D12_GPU_DESCRIPTOR_HANDLE views = {}, samplers = {};
++        FLOAT blend_factor[4] = {};
++        UINT stencil_ref = 0;
++        D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
++        D3D12_VERTEX_BUFFER_VIEW vertices = {};
++        D3D12_INDEX_BUFFER_VIEW indices = {};
++    } sent_;
 +    D3D12_GPU_DESCRIPTOR_HANDLE view_table_ = {}, sampler_table_ = {};
 +    /* Pipeline states by key; sampler tables by their samplers. */
 +    std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> pipelines_;
@@ -21906,6 +22035,10 @@ index 0000000..fbe0b9a
 +    bool background_ = false;
 +    uint64_t pipelines_background_ = 0, draws_waited_ = 0;
 +    std::unordered_map<uint64_t, uint32_t> sampler_tables_;
++    /* View tables made on the list being recorded, by their views' ids: the
++     * renderer unbinds its textures after each draw and binds the same ones
++     * again, and its slots stay unused until the list is done. */
++    std::unordered_map<uint64_t, D3D12_GPU_DESCRIPTOR_HANDLE> view_tables_;
 +    uint32_t sampler_next_ = 0;
 +    D3D12_CPU_DESCRIPTOR_HANDLE default_sampler_ = {};
 +    ComPtr<ID3D12Resource> zero_constants_;
@@ -23160,10 +23293,10 @@ index 0000000..2ec9ca3
 +}
 diff --git a/src/kernel/d3d12/nv2a_d3d12_internal.h b/src/kernel/d3d12/nv2a_d3d12_internal.h
 new file mode 100644
-index 0000000..7b81185
+index 0000000..e053a3a
 --- /dev/null
 +++ b/src/kernel/d3d12/nv2a_d3d12_internal.h
-@@ -0,0 +1,560 @@
+@@ -0,0 +1,573 @@
 +/* The Direct3D 12 layer's own classes (see nv2a_d3d12.h). */
 +#pragma once
 +#include "nv2a_d3d12.h"
@@ -23446,19 +23579,25 @@ index 0000000..7b81185
 +/* The ResourceData of one of this layer's resources (null for anything else),
 + * a swap chain's back buffer brought up to the buffer to draw now. */
 +ResourceData *DataOf(ID3D11Resource *resource);
++uint64_t HashBytes(const void *data, size_t size, uint64_t seed = 0xCBF29CE484222325ull);
 +/* A dynamic buffer's next slice (a discard): `current` is fresh memory. */
 +bool RenameDynamic(Engine &engine, ResourceData &data);
 +
 +template <class Stub, class Desc> class View : public Child<Stub> {
 +public:
-+    View(Device *device, ID3D11Resource *resource, const Desc &desc) : Child<Stub>(device), resource_(resource), desc_(desc) {}
++    View(Device *device, ID3D11Resource *resource, const Desc &desc)
++        : Child<Stub>(device), resource_(resource), desc_(desc), data_(DataOf(resource)) {}
 +    void STDMETHODCALLTYPE GetResource(ID3D11Resource **out) override { *out = resource_.Get(); resource_->AddRef(); }
 +    void STDMETHODCALLTYPE GetDesc(Desc *out) override { *out = desc_; }
 +    ID3D11Resource *resource() const { return resource_.Get(); }
 +    const Desc &desc() const { return desc_; }
++    /* DataOf(resource()), found once (a draw asks for a dozen); a back
++     * buffer's still brought up to the buffer to draw now. */
++    ResourceData *data() { return data_ && data_->chain ? DataOf(resource_.Get()) : data_; }
 +protected:
 +    ComPtr<ID3D11Resource> resource_;
 +    Desc desc_;
++    ResourceData *data_;
 +};
 +
 +class ShaderResourceView : public View<StubID3D11ShaderResourceView, D3D11_SHADER_RESOURCE_VIEW_DESC> {
@@ -23506,11 +23645,13 @@ index 0000000..7b81185
 +/* A state object: its description, and a hash of it for pipeline keys. */
 +template <class Stub, class Desc> class StateObject : public Child<Stub> {
 +public:
-+    StateObject(Device *device, const Desc &desc) : Child<Stub>(device), desc_(desc) {}
++    StateObject(Device *device, const Desc &desc) : Child<Stub>(device), desc_(desc), hash(HashBytes(&desc, sizeof desc)) {}
 +    void STDMETHODCALLTYPE GetDesc(Desc *out) override { *out = desc_; }
 +    const Desc &desc() const { return desc_; }
 +protected:
 +    Desc desc_;
++public:
++    uint64_t hash;   /* of the description, for pipeline keys */
 +};
 +
 +class BlendState : public StateObject<StubID3D11BlendState, D3D11_BLEND_DESC> {
@@ -23527,7 +23668,13 @@ index 0000000..7b81185
 +};
 +class RasterizerState : public StateObject<StubID3D11RasterizerState, D3D11_RASTERIZER_DESC> {
 +public:
-+    using StateObject::StateObject;
++    /* Its hash leaves out the scissor test, which is set per draw. */
++    RasterizerState(Device *device, const D3D11_RASTERIZER_DESC &desc) : StateObject(device, desc)
++    {
++        D3D11_RASTERIZER_DESC keyed = desc;
++        keyed.ScissorEnable = FALSE;
++        hash = HashBytes(&keyed, sizeof keyed);
++    }
 +protected:
 +    bool Implements(REFIID iid) const override { return iid == __uuidof(ID3D11RasterizerState); }
 +};
@@ -23698,7 +23845,6 @@ index 0000000..7b81185
 +}  // namespace d12
 +d12::Device *nv2a_d3d12_device(ID3D11Device *device);   /* null unless one of these */
 +namespace d12 {
-+uint64_t HashBytes(const void *data, size_t size, uint64_t seed = 0xCBF29CE484222325ull);
 +extern bool g_trace;   /* RECOMP_D3D12_TRACE */
 +extern std::atomic<int64_t> g_live_children;   /* objects the renderer holds, for the stats */
 +/* The same by kind (Child's interface), a list made as kinds first appear. */
@@ -24220,10 +24366,10 @@ index 0000000..5079e6a
 +};
 diff --git a/src/kernel/d3d12/nv2a_d3d12_swapchain.cpp b/src/kernel/d3d12/nv2a_d3d12_swapchain.cpp
 new file mode 100644
-index 0000000..471ff73
+index 0000000..dcf88f8
 --- /dev/null
 +++ b/src/kernel/d3d12/nv2a_d3d12_swapchain.cpp
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,186 @@
 +/* The Direct3D 12 layer's swap chain: a flip-model DXGI swap chain on the
 + * engine's queue, behind the IDXGISwapChain1 calls the presenter makes
 + * (GetBuffer, Present, ResizeBuffers). Its back buffer, as the renderer sees
@@ -24341,6 +24487,20 @@ index 0000000..471ff73
 +        used += std::snprintf(kinds + used, sizeof kinds - used, "%s%s %lld", used ? ", " : "", name, count);
 +    }
 +    if (used) std::fprintf(stderr, "[D3D12]   objects by kind: %s\n", kinds);
++    static Context::Counts before = {};
++    const Context::Counts &counts = device->context->counts;
++    std::fprintf(stderr, "[D3D12]   per period: %llu draws, %llu pipeline lookups, %llu view tables, %llu sampler tables, "
++                 "%llu barriers; %llu pipeline states made in %.0f ms (longest %.0f ms), %llu draws waited for one\n",
++                 (unsigned long long)(counts.draws - before.draws),
++                 (unsigned long long)(counts.pipeline_lookups - before.pipeline_lookups),
++                 (unsigned long long)(counts.view_tables - before.view_tables),
++                 (unsigned long long)(counts.sampler_tables - before.sampler_tables),
++                 (unsigned long long)(counts.barriers - before.barriers),
++                 (unsigned long long)(counts.pipelines_made - before.pipelines_made),
++                 (counts.pipeline_seconds - before.pipeline_seconds) * 1e3, counts.pipeline_longest * 1e3,
++                 (unsigned long long)(counts.draws_waited - before.draws_waited));
++    device->context->counts.pipeline_longest = 0;
++    before = counts;
 +    std::fflush(stderr);
 +}
 +
@@ -25169,7 +25329,7 @@ index b8d804a..f353303 100644
  						  const float attributes[16][4], float constants[192][4]);
  
 diff --git a/src/kernel/nv2a_gpu_d3d11.cpp b/src/kernel/nv2a_gpu_d3d11.cpp
-index f031faf..d6ef37e 100644
+index f031faf..575d526 100644
 --- a/src/kernel/nv2a_gpu_d3d11.cpp
 +++ b/src/kernel/nv2a_gpu_d3d11.cpp
 @@ -1,11 +1,15 @@
@@ -25976,7 +26136,7 @@ index f031faf..d6ef37e 100644
                  write("vertexConstants[" + std::to_string(output) + "]", result, output_mask);
              }
              else if ((output & 15) == 15) source += "address=(int)floor(" + result + ".x);\n";
-@@ -622,1658 +1183,4181 @@ static std::string vertex_program_source(const std::vector<uint32_t> &key, bool
+@@ -622,1626 +1183,4155 @@ static std::string vertex_program_source(const std::vector<uint32_t> &key, bool
          }
          if (mac == 13) source += "address=(int)floor(aa.x);\n";
          else if (mac && mac_mask && !(ilu && destination == 1)) {
@@ -26524,23 +26684,17 @@ index f031faf..d6ef37e 100644
  }
  
 -static void decode_depth_row(uint32_t format, const uint8_t *source, uint8_t *destination, uint32_t columns)
--{
--    if (format == 1) {
--        if (source != destination) std::memcpy(destination, source, (size_t)columns * 2);
--    } else rotate_depth_row<true>(source, destination, columns);
--}
 +/* The title's projection registers, most specific first
 + * (nv2a_gpu_set_projection_registers): D3D's c0 by default. */
 +static int projection_registers[4] = {96};
 +static int projection_register_count = 1;
 +static uint32_t projection_registers_serial = 1;
- 
--static void encode_depth_row(uint32_t format, const uint8_t *source, uint8_t *destination, uint32_t columns)
++
 +extern "C" void nv2a_gpu_set_projection_registers(const int *registers, int count)
  {
 -    if (format == 1) {
 -        if (source != destination) std::memcpy(destination, source, (size_t)columns * 2);
--    } else rotate_depth_row<false>(source, destination, columns);
+-    } else rotate_depth_row<true>(source, destination, columns);
 +    projection_registers_serial++;
 +    projection_register_count = 0;
 +    for (int index = 0; index < count && index < 4; index++)
@@ -26548,21 +26702,14 @@ index f031faf..d6ef37e 100644
 +            projection_registers[projection_register_count++] = registers[index];
  }
  
--template<typename SurfaceType>
--static bool prepare_surface_snapshot(SurfaceType &surface, uint32_t bytes)
+-static void encode_depth_row(uint32_t format, const uint8_t *source, uint8_t *destination, uint32_t columns)
 +/* The register a draw projects x through, read directly (not through a0): -1
 + * for a draw in screen space. The fixed-function transform's is c[0]. */
 +static int projection_register_scan(const Nv2aGpuDraw &state)
  {
--    if (!surface.source_snapshot.empty()) return true;
--    const size_t budget = 64 * 1024 * 1024;
--    size_t required = (size_t)surface.width * surface.height * bytes;
--    size_t allocated = 0;
--    for (const auto &entry : surfaces) allocated += entry.source_snapshot.size();
--    for (const auto &entry : depth_surfaces) allocated += entry.source_snapshot.size();
--    if (required > budget - allocated) return false;
--    surface.source_snapshot.resize(required);
--    return true;
+-    if (format == 1) {
+-        if (source != destination) std::memcpy(destination, source, (size_t)columns * 2);
+-    } else rotate_depth_row<false>(source, destination, columns);
 +    uint32_t words = vertex_program_word_count(state), found = 0;
 +    for (uint32_t slot = state.vertex_start; slot < state.vertex_start + words / 4; slot++) {
 +        const uint32_t *word = state.vertex_program[slot];
@@ -26580,15 +26727,18 @@ index f031faf..d6ef37e 100644
  }
  
 -template<typename SurfaceType>
--static bool surface_memory_matches(const SurfaceType &surface, uint32_t bytes)
+-static bool prepare_surface_snapshot(SurfaceType &surface, uint32_t bytes)
 +/* Kept like vertex_program_word_count's answer, and for the same registers. */
 +static int projection_register(const Nv2aGpuDraw &state)
  {
--    if (!surface.snapshot_valid || surface.dirty) return false;
--    size_t row_bytes = (size_t)surface.width * bytes;
--    for (uint32_t row = 0; row < surface.height; row++)
--        if (std::memcmp(surface.memory + (size_t)row * surface.pitch,
--                        surface.source_snapshot.data() + (size_t)row * row_bytes, row_bytes)) return false;
+-    if (!surface.source_snapshot.empty()) return true;
+-    const size_t budget = 64 * 1024 * 1024;
+-    size_t required = (size_t)surface.width * surface.height * bytes;
+-    size_t allocated = 0;
+-    for (const auto &entry : surfaces) allocated += entry.source_snapshot.size();
+-    for (const auto &entry : depth_surfaces) allocated += entry.source_snapshot.size();
+-    if (required > budget - allocated) return false;
+-    surface.source_snapshot.resize(required);
 -    return true;
 +    if (!state.vertex_program) return state.fixed_transform ? 0 : -1;
 +    static thread_local const void *cached_program;
@@ -26607,7 +26757,8 @@ index f031faf..d6ef37e 100644
 +    return cached_projection;
  }
  
--static void refresh_surface(Surface &surface)
+-template<typename SurfaceType>
+-static bool surface_memory_matches(const SurfaceType &surface, uint32_t bytes)
 +/* Compiled shaders persist on disk: each guest shader variant costs fxc
 + * 50-200 ms, paid on the frame that first draws with it -- the stutter the
 + * first time a scene shows a new material. With the cache that happens once
@@ -26616,6 +26767,40 @@ index f031faf..d6ef37e 100644
 + * misses. Directory: RECOMP_SHADER_CACHE, default
 + * %LOCALAPPDATA%\xboxrecomp\shadercache; RECOMP_SHADER_CACHE=0 turns it off. */
 +static const std::wstring &shader_cache_directory()
+ {
+-    if (!surface.snapshot_valid || surface.dirty) return false;
+-    size_t row_bytes = (size_t)surface.width * bytes;
+-    for (uint32_t row = 0; row < surface.height; row++)
+-        if (std::memcmp(surface.memory + (size_t)row * surface.pitch,
+-                        surface.source_snapshot.data() + (size_t)row * row_bytes, row_bytes)) return false;
+-    return true;
++    static const std::wstring directory = [] {
++        std::wstring path;
++        const char *setting = std::getenv("RECOMP_SHADER_CACHE");
++        if (setting && !std::strcmp(setting, "0")) return path;
++        if (setting && *setting) {
++            int length = MultiByteToWideChar(CP_UTF8, 0, setting, -1, nullptr, 0);
++            path.resize(length > 0 ? length - 1 : 0);
++            if (length > 1) MultiByteToWideChar(CP_UTF8, 0, setting, -1, &path[0], length);
++        } else {
++            wchar_t base[MAX_PATH];
++            DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
++            if (!length || length >= MAX_PATH) return path;
++            path = std::wstring(base) + L"\\xboxrecomp";
++            CreateDirectoryW(path.c_str(), nullptr);
++            path += L"\\shadercache";
++        }
++        CreateDirectoryW(path.c_str(), nullptr);
++        DWORD attributes = GetFileAttributesW(path.c_str());
++        if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) path.clear();
++        return path;
++    }();
++    return directory;
+ }
+ 
+-static void refresh_surface(Surface &surface)
++/* The same folder for the other renderers' caches (empty: none). */
++extern "C" const wchar_t *nv2a_shader_cache_directory(void)
  {
 -    if (!surface.needs_refresh) return;
 -    /* A dirty surface holds GPU content newer than guest RAM (it has been drawn
@@ -26638,22 +26823,7 @@ index f031faf..d6ef37e 100644
 -            if (end > changed.right) changed.right = end;
 -            if (row < changed.top) changed.top = row;
 -            changed.bottom = row + 1;
-+    static const std::wstring directory = [] {
-+        std::wstring path;
-+        const char *setting = std::getenv("RECOMP_SHADER_CACHE");
-+        if (setting && !std::strcmp(setting, "0")) return path;
-+        if (setting && *setting) {
-+            int length = MultiByteToWideChar(CP_UTF8, 0, setting, -1, nullptr, 0);
-+            path.resize(length > 0 ? length - 1 : 0);
-+            if (length > 1) MultiByteToWideChar(CP_UTF8, 0, setting, -1, &path[0], length);
-+        } else {
-+            wchar_t base[MAX_PATH];
-+            DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
-+            if (!length || length >= MAX_PATH) return path;
-+            path = std::wstring(base) + L"\\xboxrecomp";
-+            CreateDirectoryW(path.c_str(), nullptr);
-+            path += L"\\shadercache";
-         }
+-        }
 -        if (changed.left < changed.right) {
 -            surface.clear_value_valid = false;
 -            for (uint32_t row = changed.top; row < changed.bottom; row++)
@@ -26679,12 +26849,7 @@ index f031faf..d6ef37e 100644
 -    surface.needs_refresh = false;
 -    surface.snapshot_valid = false;
 -    gpu_timing.color_refreshed++;
-+        CreateDirectoryW(path.c_str(), nullptr);
-+        DWORD attributes = GetFileAttributesW(path.c_str());
-+        if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) path.clear();
-+        return path;
-+    }();
-+    return directory;
++    return shader_cache_directory().c_str();
  }
  
 -static bool target_operation_succeeded(const char *kind, const char *operation, HRESULT result)
@@ -26798,9 +26963,7 @@ index f031faf..d6ef37e 100644
  }
  
 -static Surface *get_surface(const Nv2aGpuDraw &state, bool preserve = true, TargetExtent extent = {})
-+extern "C" int nv2a_gpu_execute_state(const uint32_t program[136][4], const uint32_t valid[136], uint32_t start,
-+                                      const float attributes[16][4], float constants[192][4])
- {
+-{
 -    if (!extent.width) extent = {state.width, state.height};
 -    for (auto &surface : surfaces)
 -        if (surface.memory == state.color && surface.width == extent.width && surface.height == extent.height && surface.pitch == state.pitch) {
@@ -26808,6 +26971,9 @@ index f031faf..d6ef37e 100644
 -            if (preserve) refresh_surface(surface);
 -            else surface.needs_refresh = false;
 -            return &surface;
++extern "C" int nv2a_gpu_execute_state(const uint32_t program[136][4], const uint32_t valid[136], uint32_t start,
++                                      const float attributes[16][4], float constants[192][4])
++{
 +    GpuTimer state_timer(gpu_timing.state);
 +    struct StateVariant {
 +        std::vector<uint32_t> key;
@@ -27750,6 +27916,10 @@ index f031faf..d6ef37e 100644
 -    if (pending_flip_overlaps(addr, bytes) && resolve_pending_flip())
 -        gpu_timing.async_resolved_publish++;
 -    gpu_sync_impl(true, addr, bytes);
+-}
+-
+-/* Completion-only sync for ordering events that do not read surfaces back. */
+-extern "C" void nv2a_gpu_wait(void)
 +    static const int forced = [] {
 +        const char *value = std::getenv("RECOMP_PIXEL_LIGHTING");
 +        return value && *value ? std::atoi(value) : -1;
@@ -27789,10 +27959,8 @@ index f031faf..d6ef37e 100644
 +    cached_start = state.vertex_start;
 +    cached_slot = slot;
 +    return chosen(slot);
- }
- 
--/* Completion-only sync for ordering events that do not read surfaces back. */
--extern "C" void nv2a_gpu_wait(void)
++}
++
 +/* A vertex program not in memory or on disk compiles on the workers too.
 + * There is no generic vertex shader to stand in, so its draws are skipped
 + * (*pending) until it is ready: an object missing for a few frames the
@@ -28181,7 +28349,9 @@ index f031faf..d6ef37e 100644
 - * still be published (and must not be refreshed from RAM). */
 -static void publish_staged_color(Surface &surface, ID3D11Texture2D *staging,
 -                                 const StagedCoverage &coverage, bool current)
--{
++template<typename SurfaceType>
++static bool prepare_surface_snapshot(SurfaceType &surface, uint32_t bytes)
+ {
 -    D3D11_MAPPED_SUBRESOURCE mapped = {};
 -    if (FAILED(context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped))) return;
 -    GpuTimer publish_timer(gpu_timing.sync_publish);
@@ -28223,13 +28393,22 @@ index f031faf..d6ef37e 100644
 -    context->Unmap(staging, 0);
 -    mark_target_aliases(&surface, surface.memory, (size_t)surface.pitch * surface.height);
 -    if (current) surface.dirty = false;
--}
--
++    if (!surface.source_snapshot.empty()) return true;
++    const size_t budget = 64 * 1024 * 1024;
++    size_t required = (size_t)surface.width * surface.height * bytes;
++    size_t allocated = 0;
++    for (const auto &entry : surfaces) allocated += entry.source_snapshot.size();
++    for (const auto &entry : depth_surfaces) allocated += entry.source_snapshot.size();
++    if (required > budget - allocated) return false;
++    surface.source_snapshot.resize(required);
++    return true;
+ }
+ 
 -/* Finish the deferred publish from the previous flip and return the guest VA
 - * that is now displayable (0 if there was none). */
 -static uint32_t resolve_pending_flip()
 +template<typename SurfaceType>
-+static bool prepare_surface_snapshot(SurfaceType &surface, uint32_t bytes)
++static bool surface_memory_matches(const SurfaceType &surface, uint32_t bytes)
  {
 -    if (!s_pending_flip.valid) return 0;
 -    uint32_t va = s_pending_flip.va;
@@ -28246,20 +28425,21 @@ index f031faf..d6ef37e 100644
 -    }
 -    s_pending_flip.valid = false;
 -    return va;
-+    if (!surface.source_snapshot.empty()) return true;
-+    const size_t budget = 64 * 1024 * 1024;
-+    size_t required = (size_t)surface.width * surface.height * bytes;
-+    size_t allocated = 0;
-+    for (const auto &entry : surfaces) allocated += entry.source_snapshot.size();
-+    for (const auto &entry : depth_surfaces) allocated += entry.source_snapshot.size();
-+    if (required > budget - allocated) return false;
-+    surface.source_snapshot.resize(required);
++    if (!surface.snapshot_valid || surface.dirty) return false;
++    size_t row_bytes = (size_t)surface.width * bytes;
++    for (uint32_t row = 0; row < surface.height; row++)
++        if (std::memcmp(surface.memory + (size_t)row * surface.pitch,
++                        surface.source_snapshot.data() + (size_t)row * row_bytes, row_bytes)) return false;
 +    return true;
  }
  
 -static bool stage_flip(const void *presented, size_t bytes, uint32_t va, uint32_t pitch)
-+template<typename SurfaceType>
-+static bool surface_memory_matches(const SurfaceType &surface, uint32_t bytes)
++/* Draw `source` onto a target of another size, nearest texel: colour onto a
++ * render target, or depth (the source's red channel, as SV_Depth) onto a depth
++ * view. Only `box` (target pixels) is written when one is given. This is the
++ * bridge between a scaled target and guest RAM's size, both ways. */
++static bool scale_blit(ID3D11ShaderResourceView *source, ID3D11RenderTargetView *color,
++                       ID3D11DepthStencilView *depth, UINT width, UINT height, const D3D11_BOX *box = nullptr)
  {
 -    Surface *surface = surface_for_memory(presented);
 -    if (!surface) return false;
@@ -28273,51 +28453,6 @@ index f031faf..d6ef37e 100644
 -    if (!s_pending_flip.event) {
 -        D3D11_QUERY_DESC description = {D3D11_QUERY_EVENT, 0};
 -        if (FAILED(device->CreateQuery(&description, &s_pending_flip.event))) return false;
--    }
--    context->End(s_pending_flip.event.Get());
--    context->Flush();
--    s_pending_flip.target = presented;
--    s_pending_flip.bytes = bytes;
--    s_pending_flip.va = va;
--    s_pending_flip.pitch = pitch;
--    s_pending_flip.content_serial = surface->content_serial;
--    s_pending_flip.coverage.written_region = surface->written_region;
--    s_pending_flip.coverage.written_mask = surface->written_mask;
--    s_pending_flip.coverage.width = surface->width;
--    s_pending_flip.valid = true;
-+    if (!surface.snapshot_valid || surface.dirty) return false;
-+    size_t row_bytes = (size_t)surface.width * bytes;
-+    for (uint32_t row = 0; row < surface.height; row++)
-+        if (std::memcmp(surface.memory + (size_t)row * surface.pitch,
-+                        surface.source_snapshot.data() + (size_t)row * row_bytes, row_bytes)) return false;
-     return true;
- }
- 
--/* Returns the guest VA the caller should display this flip. In the default
-- * (synchronous) path that is the buffer just published; with RECOMP_ASYNC_FLIP
-- * it is the previous frame's buffer, resolved without a GPU wait. */
--extern "C" uint32_t nv2a_gpu_flip(const void *presented, size_t bytes, uint32_t va, uint32_t pitch)
-+/* Draw `source` onto a target of another size, nearest texel: colour onto a
-+ * render target, or depth (the source's red channel, as SV_Depth) onto a depth
-+ * view. Only `box` (target pixels) is written when one is given. This is the
-+ * bridge between a scaled target and guest RAM's size, both ways. */
-+static bool scale_blit(ID3D11ShaderResourceView *source, ID3D11RenderTargetView *color,
-+                       ID3D11DepthStencilView *depth, UINT width, UINT height, const D3D11_BOX *box = nullptr)
- {
--    if (!presented) { nv2a_gpu_flush(); return va; }
--    uint32_t show = va;
--    if (async_flip_enabled()) {
--        show = resolve_pending_flip();
--        if (show) gpu_timing.async_resolved_flip++;
--        else {
--            gpu_timing.async_flip_syncs++;
--            /* Nothing staged to show: the first frame, or a mid-frame guest
--             * readback (cloak refraction blit) already consumed the staged
--             * frame and has since published a half-drawn frame into guest RAM.
--             * Publish this frame synchronously so the window never shows the
--             * mid-frame state; the stage below resumes the pipeline. */
--            gpu_sync_impl(true, presented, bytes);
--            show = va;
 +    struct BlitPipeline {
 +        ComPtr<ID3D11VertexShader> vertex;
 +        ComPtr<ID3D11PixelShader> color, depth;
@@ -28373,21 +28508,20 @@ index f031faf..d6ef37e 100644
 +                         errors ? (const char *)errors->GetBufferPointer() : "");
 +            failed = true;
 +            return false;
-         }
--        stage_flip(presented, bytes, va, pitch);
--    } else {
--        gpu_sync_impl(true, presented, bytes);
++        }
 +        pipeline = std::move(created);
      }
--    /* Frame boundary: the GPU has consumed the stream; release the held Map. */
--    for (auto &stream : vertex_streams) release_stream(stream);
--    release_stream(constant_stream);
--    s_texture_validate_serial++;
--    for (auto &surface : surfaces)
--        if (!surface.dirty) surface.needs_refresh = true;
--    for (auto &surface : depth_surfaces)
--        if (!surface.dirty) surface.needs_refresh = true;
--    return show;
+-    context->End(s_pending_flip.event.Get());
+-    context->Flush();
+-    s_pending_flip.target = presented;
+-    s_pending_flip.bytes = bytes;
+-    s_pending_flip.va = va;
+-    s_pending_flip.pitch = pitch;
+-    s_pending_flip.content_serial = surface->content_serial;
+-    s_pending_flip.coverage.written_region = surface->written_region;
+-    s_pending_flip.coverage.written_mask = surface->written_mask;
+-    s_pending_flip.coverage.width = surface->width;
+-    s_pending_flip.valid = true;
 +    D3D11_RECT clip = {0, 0, (LONG)width, (LONG)height};
 +    if (box) clip = {(LONG)box->left, (LONG)box->top, (LONG)box->right, (LONG)box->bottom};
 +    ID3D11ShaderResourceView *none[12] = {};
@@ -28410,13 +28544,13 @@ index f031faf..d6ef37e 100644
 +    context->Draw(3, 0);
 +    context->PSSetShaderResources(0, 1, none);
 +    context->OMSetRenderTargets(0, nullptr, nullptr);
-+    return true;
+     return true;
  }
  
--/* A GPU-engine blit wrote guest RAM a cached surface mirrors. Refresh only the
-- * surfaces that overlap those bytes from guest RAM; never bump the global
-- * texture-validation serial, which would re-upload GPU-only textures (UI). */
--extern "C" void nv2a_gpu_surface_modified(const void *addr, size_t bytes)
+-/* Returns the guest VA the caller should display this flip. In the default
+- * (synchronous) path that is the buffer just published; with RECOMP_ASYNC_FLIP
+- * it is the previous frame's buffer, resolved without a GPU wait. */
+-extern "C" uint32_t nv2a_gpu_flip(const void *presented, size_t bytes, uint32_t va, uint32_t pitch)
 +/* MSAA twins (with get_depth below). */
 +static bool create_ms_color(Surface &surface);
 +static void resolve_color(Surface &surface);
@@ -28425,6 +28559,49 @@ index f031faf..d6ef37e 100644
 +/* A box of guest pixels as the scaled texture's pixels, rounded outward. */
 +template<typename Target>
 +static D3D11_BOX texture_box(const Target &target, const D3D11_BOX &box)
+ {
+-    if (!presented) { nv2a_gpu_flush(); return va; }
+-    uint32_t show = va;
+-    if (async_flip_enabled()) {
+-        show = resolve_pending_flip();
+-        if (show) gpu_timing.async_resolved_flip++;
+-        else {
+-            gpu_timing.async_flip_syncs++;
+-            /* Nothing staged to show: the first frame, or a mid-frame guest
+-             * readback (cloak refraction blit) already consumed the staged
+-             * frame and has since published a half-drawn frame into guest RAM.
+-             * Publish this frame synchronously so the window never shows the
+-             * mid-frame state; the stage below resumes the pipeline. */
+-            gpu_sync_impl(true, presented, bytes);
+-            show = va;
+-        }
+-        stage_flip(presented, bytes, va, pitch);
+-    } else {
+-        gpu_sync_impl(true, presented, bytes);
+-    }
+-    /* Frame boundary: the GPU has consumed the stream; release the held Map. */
+-    for (auto &stream : vertex_streams) release_stream(stream);
+-    release_stream(constant_stream);
+-    s_texture_validate_serial++;
+-    for (auto &surface : surfaces)
+-        if (!surface.dirty) surface.needs_refresh = true;
+-    for (auto &surface : depth_surfaces)
+-        if (!surface.dirty) surface.needs_refresh = true;
+-    return show;
++    D3D11_BOX scaled = box;
++    scaled.left = (UINT)((uint64_t)box.left * target.texture_width / target.width);
++    scaled.top = (UINT)((uint64_t)box.top * target.texture_height / target.height);
++    scaled.right = (UINT)(((uint64_t)box.right * target.texture_width + target.width - 1) / target.width);
++    scaled.bottom = (UINT)(((uint64_t)box.bottom * target.texture_height + target.height - 1) / target.height);
++    return scaled;
+ }
+ 
+-/* A GPU-engine blit wrote guest RAM a cached surface mirrors. Refresh only the
+- * surfaces that overlap those bytes from guest RAM; never bump the global
+- * texture-validation serial, which would re-upload GPU-only textures (UI). */
+-extern "C" void nv2a_gpu_surface_modified(const void *addr, size_t bytes)
++/* Guest RAM's pixels (`box` of them, or all) into a colour target. */
++static void upload_surface(Surface &surface, const D3D11_BOX *box, const void *data, UINT row_pitch)
  {
 -    uintptr_t begin = (uintptr_t)addr, end = begin + bytes;
 -    for (auto &surface : surfaces) {
@@ -28436,31 +28613,13 @@ index f031faf..d6ef37e 100644
 -        uintptr_t texture_begin = (uintptr_t)texture.source;
 -        uintptr_t texture_end = texture_begin + texture.source_snapshot.size();
 -        if (begin < texture_end && end > texture_begin) texture.force_validate = true;
--    }
-+    D3D11_BOX scaled = box;
-+    scaled.left = (UINT)((uint64_t)box.left * target.texture_width / target.width);
-+    scaled.top = (UINT)((uint64_t)box.top * target.texture_height / target.height);
-+    scaled.right = (UINT)(((uint64_t)box.right * target.texture_width + target.width - 1) / target.width);
-+    scaled.bottom = (UINT)(((uint64_t)box.bottom * target.texture_height + target.height - 1) / target.height);
-+    return scaled;
- }
- 
--extern "C" void nv2a_gpu_invalidate(void)
-+/* Guest RAM's pixels (`box` of them, or all) into a colour target. */
-+static void upload_surface(Surface &surface, const D3D11_BOX *box, const void *data, UINT row_pitch)
- {
--    nv2a_gpu_sync();
--    for (auto &stream : vertex_streams) release_stream(stream);
--    release_stream(constant_stream);
--    surfaces.clear();
--    depth_surfaces.clear();
 +    resolve_color(surface);      /* a partial upload keeps the rest */
 +    surface.content_serial = ++target_content_serial;  /* CPU writes also invalidate scene snapshots */
 +    if (surface.ms_texture) surface.ms_stale = true;
 +    if (!is_scaled(surface)) {
 +        context->UpdateSubresource(surface.texture.Get(), 0, box, data, row_pitch, 0);
 +        return;
-+    }
+     }
 +    context->UpdateSubresource(surface.upload.Get(), 0, box, data, row_pitch, 0);
 +    D3D11_BOX all = {0, 0, 0, surface.width, surface.height, 1};
 +    D3D11_BOX target = texture_box(surface, box ? *box : all);
@@ -28468,58 +28627,38 @@ index f031faf..d6ef37e 100644
 +               surface.texture_width, surface.texture_height, &target);
  }
  
--static bool matches_color_target(const Surface &surface, const Nv2aGpuDraw &state, TargetExtent extent)
+-extern "C" void nv2a_gpu_invalidate(void)
 +/* What a guest-size staging copy reads: the target itself, or for a scaled
 + * one its resolve, drawn down from the texture first. */
 +static ID3D11Texture2D *publish_source(Surface &surface)
  {
--    return surface.memory == state.color && surface.width == extent.width &&
--        surface.height == extent.height && surface.pitch == state.pitch;
+-    nv2a_gpu_sync();
+-    for (auto &stream : vertex_streams) release_stream(stream);
+-    release_stream(constant_stream);
+-    surfaces.clear();
+-    depth_surfaces.clear();
 +    resolve_color(surface);
 +    if (!is_scaled(surface)) return surface.texture.Get();
 +    scale_blit(surface.view.Get(), surface.resolve_target.Get(), nullptr, surface.width, surface.height);
 +    return surface.resolve.Get();
  }
  
--static bool matches_depth_target(const DepthSurface &surface, const Nv2aGpuDraw &state, TargetExtent extent)
+-static bool matches_color_target(const Surface &surface, const Nv2aGpuDraw &state, TargetExtent extent)
 +static ID3D11Texture2D *publish_source(DepthSurface &surface)
  {
--    return surface.memory == state.depth && surface.width == extent.width &&
--        surface.height == extent.height && surface.pitch == state.depth_pitch && surface.format == state.depth_format;
+-    return surface.memory == state.color && surface.width == extent.width &&
+-        surface.height == extent.height && surface.pitch == state.pitch;
 +    resolve_depth(surface);
 +    if (!is_scaled(surface)) return surface.texture.Get();
 +    scale_blit(surface.sample_view.Get(), nullptr, surface.resolve_view.Get(), surface.width, surface.height);
 +    return surface.resolve.Get();
  }
  
--static TargetExtent reusable_target_extent(const Nv2aGpuDraw &state)
+-static bool matches_depth_target(const DepthSurface &surface, const Nv2aGpuDraw &state, TargetExtent extent)
 +static void refresh_surface(Surface &surface)
  {
--    static const bool enabled = []() {
--        const char *value = std::getenv("RECOMP_NV2A_COMPATIBLE_TARGETS");
--        return !value || std::strcmp(value, "0") != 0;
--    }();
--    TargetExtent chosen = {state.width, state.height};
--    if (!enabled) return chosen;
--    uint64_t area = 0;
--    bool needs_depth = state.depth_enable || state.stencil_enable;
--    // Keep a covering owner even when an exact smaller alias is already cached.
--    auto consider = [&](uint32_t width, uint32_t height) {
--        if (width < state.width || height < state.height || (uint64_t)width * height <= area) return;
--        TargetExtent candidate = {width, height};
--        if (needs_depth && state.color && std::none_of(depth_surfaces.begin(), depth_surfaces.end(),
--            [&](const DepthSurface &surface) { return matches_depth_target(surface, state, candidate); })) return;
--        chosen = candidate;
--        area = (uint64_t)width * height;
--    };
--    if (state.color) {
--        for (const auto &surface : surfaces)
--            if (surface.memory == state.color && surface.pitch == state.pitch)
--                consider(surface.width, surface.height);
--    } else if (needs_depth) {
--        for (const auto &surface : depth_surfaces)
--            if (surface.memory == state.depth && surface.pitch == state.depth_pitch && surface.format == state.depth_format)
--                consider(surface.width, surface.height);
+-    return surface.memory == state.depth && surface.width == extent.width &&
+-        surface.height == extent.height && surface.pitch == state.depth_pitch && surface.format == state.depth_format;
 +    if (!surface.needs_refresh) return;
 +    /* A dirty surface holds GPU content newer than guest RAM (it has been drawn
 +     * into but not published). Uploading RAM here would overwrite the rendered
@@ -28558,10 +28697,7 @@ index f031faf..d6ef37e 100644
 +        } else gpu_timing.color_refresh_reused++;
 +        surface.needs_refresh = false;
 +        return;
-     }
--    if (chosen.width != state.width || chosen.height != state.height)
--        gpu_timing.compatible_target_views++;
--    return chosen;
++    }
 +    upload_surface(surface, nullptr, surface.memory, surface.pitch);
 +    surface.clear_value_valid = false;
 +    surface.alias_copy_serial = 0;
@@ -28572,9 +28708,48 @@ index f031faf..d6ef37e 100644
 +    gpu_timing.color_refreshed++;
  }
  
+-static TargetExtent reusable_target_extent(const Nv2aGpuDraw &state)
++static bool target_operation_succeeded(const char *kind, const char *operation, HRESULT result)
+ {
+-    static const bool enabled = []() {
+-        const char *value = std::getenv("RECOMP_NV2A_COMPATIBLE_TARGETS");
+-        return !value || std::strcmp(value, "0") != 0;
+-    }();
+-    TargetExtent chosen = {state.width, state.height};
+-    if (!enabled) return chosen;
+-    uint64_t area = 0;
+-    bool needs_depth = state.depth_enable || state.stencil_enable;
+-    // Keep a covering owner even when an exact smaller alias is already cached.
+-    auto consider = [&](uint32_t width, uint32_t height) {
+-        if (width < state.width || height < state.height || (uint64_t)width * height <= area) return;
+-        TargetExtent candidate = {width, height};
+-        if (needs_depth && state.color && std::none_of(depth_surfaces.begin(), depth_surfaces.end(),
+-            [&](const DepthSurface &surface) { return matches_depth_target(surface, state, candidate); })) return;
+-        chosen = candidate;
+-        area = (uint64_t)width * height;
+-    };
+-    if (state.color) {
+-        for (const auto &surface : surfaces)
+-            if (surface.memory == state.color && surface.pitch == state.pitch)
+-                consider(surface.width, surface.height);
+-    } else if (needs_depth) {
+-        for (const auto &surface : depth_surfaces)
+-            if (surface.memory == state.depth && surface.pitch == state.depth_pitch && surface.format == state.depth_format)
+-                consider(surface.width, surface.height);
+-    }
+-    if (chosen.width != state.width || chosen.height != state.height)
+-        gpu_timing.compatible_target_views++;
+-    return chosen;
++    if (SUCCEEDED(result)) return true;
++    std::fprintf(stderr, "[GPU-D3D11] %s target %s failed: 0x%08X; device 0x%08X\n",
++                 kind, operation, (unsigned)result, (unsigned)device->GetDeviceRemovedReason());
++    std::fflush(stderr);
++    return false;
+ }
+ 
 -template<typename Target>
 -static bool overlaps_draw_target(const Target &surface, const Nv2aGpuDraw &state)
-+static bool target_operation_succeeded(const char *kind, const char *operation, HRESULT result)
++static bool refresh_depth(DepthSurface &surface)
  {
 -    uintptr_t begin = (uintptr_t)surface.memory, end = begin + (size_t)surface.pitch * surface.height;
 -    uintptr_t color_begin = (uintptr_t)state.color, color_end = color_begin + (size_t)state.pitch * state.height;
@@ -28582,50 +28757,13 @@ index f031faf..d6ef37e 100644
 -    if (state.depth && (state.depth_enable || state.stencil_enable)) {
 -        uintptr_t depth_begin = (uintptr_t)state.depth, depth_end = depth_begin + (size_t)state.depth_pitch * state.height;
 -        if (begin < depth_end && end > depth_begin) return true;
--    }
-+    if (SUCCEEDED(result)) return true;
-+    std::fprintf(stderr, "[GPU-D3D11] %s target %s failed: 0x%08X; device 0x%08X\n",
-+                 kind, operation, (unsigned)result, (unsigned)device->GetDeviceRemovedReason());
-+    std::fflush(stderr);
-     return false;
- }
- 
--static void prepare_target_cache(const Nv2aGpuDraw &state, TargetExtent extent = {})
-+static bool refresh_depth(DepthSurface &surface)
- {
--    if (!extent.width) extent = {state.width, state.height};
--    auto color_conflict = [&](const Surface &surface) {
--        return surface.dirty && !matches_color_target(surface, state, extent) && overlaps_draw_target(surface, state);
--    };
--    auto depth_conflict = [&](const DepthSurface &surface) {
--        return surface.dirty && !matches_depth_target(surface, state, extent) && overlaps_draw_target(surface, state);
--    };
--    bool new_color = state.color && std::none_of(surfaces.begin(), surfaces.end(),
--        [&](const Surface &surface) { return matches_color_target(surface, state, extent); });
--    bool new_depth = (state.depth_enable || state.stencil_enable) &&
--        std::none_of(depth_surfaces.begin(), depth_surfaces.end(),
--            [&](const DepthSurface &surface) { return matches_depth_target(surface, state, extent); });
--    bool layout_conflict = std::any_of(surfaces.begin(), surfaces.end(), color_conflict) ||
--        std::any_of(depth_surfaces.begin(), depth_surfaces.end(), depth_conflict);
--    if (!layout_conflict &&
--        !(new_color && surfaces.size() >= 64) && !(new_depth && depth_surfaces.size() >= 64)) return;
--    if (layout_conflict) gpu_timing.target_layout_syncs++;
--    nv2a_gpu_sync();
--    size_t old_count = surfaces.size() + depth_surfaces.size();
--    if (new_color && surfaces.size() >= 64) {
--        auto oldest = std::min_element(surfaces.begin(), surfaces.end(),
--            [](const Surface &left, const Surface &right) { return left.last_used < right.last_used; });
--        surfaces.erase(oldest);
 +    if (!surface.needs_refresh) return true;
 +    if (surface_memory_matches(surface, surface.format == 1 ? 2 : 4)) {
 +        surface.needs_refresh = false;
 +        gpu_timing.depth_refresh_reused++;
 +        return true;
      }
--    if (new_depth && depth_surfaces.size() >= 64) {
--        auto oldest = std::min_element(depth_surfaces.begin(), depth_surfaces.end(),
--            [](const DepthSurface &left, const DepthSurface &right) { return left.last_used < right.last_used; });
--        depth_surfaces.erase(oldest);
+-    return false;
 +    D3D11_MAPPED_SUBRESOURCE mapped = {};
 +    if (!target_operation_succeeded("depth", "upload map",
 +        context->Map(surface.staging.Get(), 0, D3D11_MAP_WRITE, 0, &mapped))) return false;
@@ -28633,8 +28771,7 @@ index f031faf..d6ef37e 100644
 +        const uint8_t *source = surface.memory + (size_t)row * surface.pitch;
 +        uint8_t *destination = (uint8_t *)mapped.pData + (size_t)row * mapped.RowPitch;
 +        encode_depth_row(surface.format, source, destination, surface.width);
-     }
--    gpu_timing.target_evictions += old_count - surfaces.size() - depth_surfaces.size();
++    }
 +    context->Unmap(surface.staging.Get(), 0);
 +    if (surface.ms_texture) { surface.ms_newer = false; surface.ms_stale = true; }
 +    if (is_scaled(surface)) {
@@ -28650,8 +28787,7 @@ index f031faf..d6ef37e 100644
 +    return true;
  }
  
--static bool clear_target_rectangle(const Nv2aGpuDraw &state, Surface *surface, DepthSurface *depth,
--                                   bool clear_depth, bool clear_stencil, uint32_t color, uint32_t depth_value);
+-static void prepare_target_cache(const Nv2aGpuDraw &state, TargetExtent extent = {})
 +/* A colour target's texture at its texture size, and for a scaled one the
 + * guest-size resolve and upload; `data` fills an unscaled texture. */
 +static bool create_color_textures(Surface &surface, const D3D11_SUBRESOURCE_DATA *data)
@@ -28674,9 +28810,77 @@ index f031faf..d6ef37e 100644
 +           target_operation_succeeded("color", "create upload", device->CreateTexture2D(&description, nullptr, &surface.upload)) &&
 +           target_operation_succeeded("color", "create upload view", device->CreateShaderResourceView(surface.upload.Get(), nullptr, &surface.upload_view));
 +}
- 
--extern "C" int nv2a_gpu_clear(const Nv2aGpuDraw *state, uint32_t flags, uint32_t color, uint32_t depth_value)
++
 +static Surface *get_surface(const Nv2aGpuDraw &state, bool preserve = true, TargetExtent extent = {})
+ {
+     if (!extent.width) extent = {state.width, state.height};
+-    auto color_conflict = [&](const Surface &surface) {
+-        return surface.dirty && !matches_color_target(surface, state, extent) && overlaps_draw_target(surface, state);
+-    };
+-    auto depth_conflict = [&](const DepthSurface &surface) {
+-        return surface.dirty && !matches_depth_target(surface, state, extent) && overlaps_draw_target(surface, state);
+-    };
+-    bool new_color = state.color && std::none_of(surfaces.begin(), surfaces.end(),
+-        [&](const Surface &surface) { return matches_color_target(surface, state, extent); });
+-    bool new_depth = (state.depth_enable || state.stencil_enable) &&
+-        std::none_of(depth_surfaces.begin(), depth_surfaces.end(),
+-            [&](const DepthSurface &surface) { return matches_depth_target(surface, state, extent); });
+-    bool layout_conflict = std::any_of(surfaces.begin(), surfaces.end(), color_conflict) ||
+-        std::any_of(depth_surfaces.begin(), depth_surfaces.end(), depth_conflict);
+-    if (!layout_conflict &&
+-        !(new_color && surfaces.size() >= 64) && !(new_depth && depth_surfaces.size() >= 64)) return;
+-    if (layout_conflict) gpu_timing.target_layout_syncs++;
+-    nv2a_gpu_sync();
+-    size_t old_count = surfaces.size() + depth_surfaces.size();
+-    if (new_color && surfaces.size() >= 64) {
+-        auto oldest = std::min_element(surfaces.begin(), surfaces.end(),
+-            [](const Surface &left, const Surface &right) { return left.last_used < right.last_used; });
+-        surfaces.erase(oldest);
+-    }
+-    if (new_depth && depth_surfaces.size() >= 64) {
+-        auto oldest = std::min_element(depth_surfaces.begin(), depth_surfaces.end(),
+-            [](const DepthSurface &left, const DepthSurface &right) { return left.last_used < right.last_used; });
+-        depth_surfaces.erase(oldest);
++    for (auto &surface : surfaces)
++        if (surface.memory == state.color && surface.width == extent.width && surface.height == extent.height && surface.pitch == state.pitch) {
++            surface.last_used = ++surface_use_serial;
++            surface.used_frame = surface_frame_serial;
++            if (preserve) refresh_surface(surface);
++            else surface.needs_refresh = false;
++            return &surface;
++        }
++    Surface surface = {};
++    surface.memory = state.color; surface.width = extent.width; surface.height = extent.height; surface.pitch = state.pitch;
++    texture_size(extent.width, extent.height, true, surface.texture_width, surface.texture_height);
++    surface.last_used = ++surface_use_serial;
++    surface.used_frame = surface_frame_serial;
++    bool scaled = is_scaled(surface);
++    D3D11_SUBRESOURCE_DATA data = {state.color, state.pitch, 0};
++    if (!create_color_textures(surface, preserve ? &data : nullptr) || !create_ms_color(surface)) return nullptr;
++    D3D11_TEXTURE2D_DESC description = {};
++    description.Width = extent.width; description.Height = extent.height;
++    description.MipLevels = description.ArraySize = 1;
++    description.Format = DXGI_FORMAT_B8G8R8A8_UNORM; description.SampleDesc.Count = 1;
++    description.Usage = D3D11_USAGE_STAGING; description.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++    if (!target_operation_succeeded("color", "create staging", device->CreateTexture2D(&description, nullptr, &surface.staging))) return nullptr;
++    surfaces.push_back(std::move(surface));
++    gpu_timing.color_created++;
++    Surface &created = surfaces.back();
++    if (preserve && scaled) {
++        created.needs_refresh = true;
++        refresh_surface(created);
+     }
+-    gpu_timing.target_evictions += old_count - surfaces.size() - depth_surfaces.size();
++    return &created;
+ }
+ 
+-static bool clear_target_rectangle(const Nv2aGpuDraw &state, Surface *surface, DepthSurface *depth,
+-                                   bool clear_depth, bool clear_stencil, uint32_t color, uint32_t depth_value);
+-
+-extern "C" int nv2a_gpu_clear(const Nv2aGpuDraw *state, uint32_t flags, uint32_t color, uint32_t depth_value)
++/* A depth target's texture, its depth and sample views, and for a scaled one
++ * the guest-size resolve and upload. */
++static bool create_depth_textures(DepthSurface &surface)
  {
 -    if (!state) {
 -        std::fprintf(stderr, "[GPU-D3D11] native clear has no surface state\n");
@@ -28749,51 +28953,10 @@ index f031faf..d6ef37e 100644
 -        mark_written_region(*depth, region);
 -        depth->clear_value = value;
 -        depth->clear_value_valid = known;
-+    if (!extent.width) extent = {state.width, state.height};
-+    for (auto &surface : surfaces)
-+        if (surface.memory == state.color && surface.width == extent.width && surface.height == extent.height && surface.pitch == state.pitch) {
-+            surface.last_used = ++surface_use_serial;
-+            surface.used_frame = surface_frame_serial;
-+            if (preserve) refresh_surface(surface);
-+            else surface.needs_refresh = false;
-+            return &surface;
-+        }
-+    Surface surface = {};
-+    surface.memory = state.color; surface.width = extent.width; surface.height = extent.height; surface.pitch = state.pitch;
-+    texture_size(extent.width, extent.height, true, surface.texture_width, surface.texture_height);
-+    surface.last_used = ++surface_use_serial;
-+    surface.used_frame = surface_frame_serial;
-+    bool scaled = is_scaled(surface);
-+    D3D11_SUBRESOURCE_DATA data = {state.color, state.pitch, 0};
-+    if (!create_color_textures(surface, preserve ? &data : nullptr) || !create_ms_color(surface)) return nullptr;
-+    D3D11_TEXTURE2D_DESC description = {};
-+    description.Width = extent.width; description.Height = extent.height;
-+    description.MipLevels = description.ArraySize = 1;
-+    description.Format = DXGI_FORMAT_B8G8R8A8_UNORM; description.SampleDesc.Count = 1;
-+    description.Usage = D3D11_USAGE_STAGING; description.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-+    if (!target_operation_succeeded("color", "create staging", device->CreateTexture2D(&description, nullptr, &surface.staging))) return nullptr;
-+    surfaces.push_back(std::move(surface));
-+    gpu_timing.color_created++;
-+    Surface &created = surfaces.back();
-+    if (preserve && scaled) {
-+        created.needs_refresh = true;
-+        refresh_surface(created);
-     }
+-    }
 -    pending_draws = true;
 -    gpu_timing.native_clears++;
 -    return 1;
-+    return &created;
- }
- 
--static void release_stream(DynamicStream &stream)
-+/* A depth target's texture, its depth and sample views, and for a scaled one
-+ * the guest-size resolve and upload. */
-+static bool create_depth_textures(DepthSurface &surface)
- {
--    if (stream.active && stream.buffer) {
--        context->Unmap(stream.buffer.Get(), 0);
--        stream.active = false;
--    }
 +    surface.texture.Reset(); surface.view.Reset(); surface.sample_view.Reset();
 +    surface.resolve.Reset(); surface.resolve_view.Reset(); surface.upload.Reset(); surface.upload_view.Reset();
 +    bool wide = surface.format != 1;
@@ -28825,15 +28988,40 @@ index f031faf..d6ef37e 100644
 +           target_operation_succeeded("depth", "create upload view", device->CreateShaderResourceView(surface.upload.Get(), &sample, &surface.upload_view));
  }
  
+-static void release_stream(DynamicStream &stream)
++/* The multisampled twins, for a screen-shaped target drawn with colour when
++ * MSAA is on; none otherwise. A new twin is stale: `texture` is drawn into it
++ * before the first draw. */
++static bool create_ms_color(Surface &surface)
+ {
+-    if (stream.active && stream.buffer) {
+-        context->Unmap(stream.buffer.Get(), 0);
+-        stream.active = false;
++    surface.ms_texture.Reset(); surface.ms_target.Reset();
++    surface.ms_newer = surface.ms_stale = false;
++    if (msaa_samples <= 1 || !screen_shaped(surface.width, surface.height)) return true;
++    D3D11_TEXTURE2D_DESC description = {};
++    description.Width = surface.texture_width; description.Height = surface.texture_height;
++    description.MipLevels = description.ArraySize = 1;
++    description.Format = DXGI_FORMAT_B8G8R8A8_UNORM; description.SampleDesc.Count = msaa_samples;
++    description.BindFlags = D3D11_BIND_RENDER_TARGET;
++    D3D11_RENDER_TARGET_VIEW_DESC view = {};
++    view.Format = description.Format; view.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMS;
++    if (!target_operation_succeeded("color", "create MSAA texture", device->CreateTexture2D(&description, nullptr, &surface.ms_texture)) ||
++        !target_operation_succeeded("color", "create MSAA view", device->CreateRenderTargetView(surface.ms_texture.Get(), &view, &surface.ms_target))) {
++        surface.ms_texture.Reset(); surface.ms_target.Reset();
++        return false;
+     }
++    surface.ms_stale = true;
++    return true;
+ }
+ 
 -/* Keep one Map alive across draws. A Map/Unmap pair per draw was ~800 driver
 - * round trips per frame (281 k appends / 10 s); only re-map (DISCARD) when the
 - * ring wraps or the buffer must be recreated. Draws issued while the buffer is
 - * mapped read the committed append region normally. */
 -static bool map_stream(DynamicStream &stream, UINT bytes, UINT bind, const char *kind, UINT &offset)
-+/* The multisampled twins, for a screen-shaped target drawn with colour when
-+ * MSAA is on; none otherwise. A new twin is stale: `texture` is drawn into it
-+ * before the first draw. */
-+static bool create_ms_color(Surface &surface)
++static bool create_ms_depth(DepthSurface &surface)
  {
 -    if (!stream.buffer || bytes > stream.capacity) {
 -        release_stream(stream);
@@ -28869,19 +29057,24 @@ index f031faf..d6ef37e 100644
 -        gpu_timing.stream_discards++;
 -    } else {
 -        gpu_timing.stream_appends++;
-+    surface.ms_texture.Reset(); surface.ms_target.Reset();
++    surface.ms_texture.Reset(); surface.ms_view.Reset(); surface.ms_sample_view.Reset();
 +    surface.ms_newer = surface.ms_stale = false;
-+    if (msaa_samples <= 1 || !screen_shaped(surface.width, surface.height)) return true;
++    if (msaa_samples <= 1 || !depth_scaled(surface.memory) || !screen_shaped(surface.width, surface.height)) return true;
++    bool wide = surface.format != 1;
 +    D3D11_TEXTURE2D_DESC description = {};
 +    description.Width = surface.texture_width; description.Height = surface.texture_height;
-+    description.MipLevels = description.ArraySize = 1;
-+    description.Format = DXGI_FORMAT_B8G8R8A8_UNORM; description.SampleDesc.Count = msaa_samples;
-+    description.BindFlags = D3D11_BIND_RENDER_TARGET;
-+    D3D11_RENDER_TARGET_VIEW_DESC view = {};
-+    view.Format = description.Format; view.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMS;
-+    if (!target_operation_succeeded("color", "create MSAA texture", device->CreateTexture2D(&description, nullptr, &surface.ms_texture)) ||
-+        !target_operation_succeeded("color", "create MSAA view", device->CreateRenderTargetView(surface.ms_texture.Get(), &view, &surface.ms_target))) {
-+        surface.ms_texture.Reset(); surface.ms_target.Reset();
++    description.MipLevels = description.ArraySize = 1; description.SampleDesc.Count = msaa_samples;
++    description.Format = wide ? DXGI_FORMAT_R24G8_TYPELESS : DXGI_FORMAT_R16_TYPELESS;
++    description.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
++    D3D11_DEPTH_STENCIL_VIEW_DESC view = {};
++    view.Format = wide ? DXGI_FORMAT_D24_UNORM_S8_UINT : DXGI_FORMAT_D16_UNORM; view.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
++    D3D11_SHADER_RESOURCE_VIEW_DESC sample = {};
++    sample.Format = wide ? DXGI_FORMAT_R24_UNORM_X8_TYPELESS : DXGI_FORMAT_R16_UNORM;
++    sample.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
++    if (!target_operation_succeeded("depth", "create MSAA texture", device->CreateTexture2D(&description, nullptr, &surface.ms_texture)) ||
++        !target_operation_succeeded("depth", "create MSAA view", device->CreateDepthStencilView(surface.ms_texture.Get(), &view, &surface.ms_view)) ||
++        !target_operation_succeeded("depth", "create MSAA sample view", device->CreateShaderResourceView(surface.ms_texture.Get(), &sample, &surface.ms_sample_view))) {
++        surface.ms_texture.Reset(); surface.ms_view.Reset(); surface.ms_sample_view.Reset();
 +        return false;
      }
 -    offset = aligned;
@@ -28891,7 +29084,8 @@ index f031faf..d6ef37e 100644
  }
  
 -static bool initialize_pipeline()
-+static bool create_ms_depth(DepthSurface &surface)
++/* `texture` up to date with what was drawn into the twin. */
++static void resolve_color(Surface &surface)
  {
 -    if (input_layout) return true;
 -    if (!nv2a_gpu_compile()) return false;
@@ -28918,28 +29112,9 @@ index f031faf..d6ef37e 100644
 -    uploaded_constants_valid = false;
 -    return SUCCEEDED(device->CreateInputLayout(elements, (UINT)(sizeof elements / sizeof elements[0]),
 -        vertex_code->GetBufferPointer(), vertex_code->GetBufferSize(), &input_layout));
-+    surface.ms_texture.Reset(); surface.ms_view.Reset(); surface.ms_sample_view.Reset();
-+    surface.ms_newer = surface.ms_stale = false;
-+    if (msaa_samples <= 1 || !depth_scaled(surface.memory) || !screen_shaped(surface.width, surface.height)) return true;
-+    bool wide = surface.format != 1;
-+    D3D11_TEXTURE2D_DESC description = {};
-+    description.Width = surface.texture_width; description.Height = surface.texture_height;
-+    description.MipLevels = description.ArraySize = 1; description.SampleDesc.Count = msaa_samples;
-+    description.Format = wide ? DXGI_FORMAT_R24G8_TYPELESS : DXGI_FORMAT_R16_TYPELESS;
-+    description.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
-+    D3D11_DEPTH_STENCIL_VIEW_DESC view = {};
-+    view.Format = wide ? DXGI_FORMAT_D24_UNORM_S8_UINT : DXGI_FORMAT_D16_UNORM; view.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
-+    D3D11_SHADER_RESOURCE_VIEW_DESC sample = {};
-+    sample.Format = wide ? DXGI_FORMAT_R24_UNORM_X8_TYPELESS : DXGI_FORMAT_R16_UNORM;
-+    sample.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
-+    if (!target_operation_succeeded("depth", "create MSAA texture", device->CreateTexture2D(&description, nullptr, &surface.ms_texture)) ||
-+        !target_operation_succeeded("depth", "create MSAA view", device->CreateDepthStencilView(surface.ms_texture.Get(), &view, &surface.ms_view)) ||
-+        !target_operation_succeeded("depth", "create MSAA sample view", device->CreateShaderResourceView(surface.ms_texture.Get(), &sample, &surface.ms_sample_view))) {
-+        surface.ms_texture.Reset(); surface.ms_view.Reset(); surface.ms_sample_view.Reset();
-+        return false;
-+    }
-+    surface.ms_stale = true;
-+    return true;
++    if (!surface.ms_texture || !surface.ms_newer) return;
++    context->ResolveSubresource(surface.texture.Get(), 0, surface.ms_texture.Get(), 0, DXGI_FORMAT_B8G8R8A8_UNORM);
++    surface.ms_newer = false;
  }
  
 -/* A draw samples the surface it is rendering to (cloak refraction reads the
@@ -28949,14 +29124,7 @@ index f031faf..d6ef37e 100644
 - * surface per draw feeds back, and the view is consumed immediately. */
 -static ComPtr<ID3D11Texture2D> feedback_texture;
 -static ComPtr<ID3D11ShaderResourceView> feedback_view;
-+/* `texture` up to date with what was drawn into the twin. */
-+static void resolve_color(Surface &surface)
-+{
-+    if (!surface.ms_texture || !surface.ms_newer) return;
-+    context->ResolveSubresource(surface.texture.Get(), 0, surface.ms_texture.Get(), 0, DXGI_FORMAT_B8G8R8A8_UNORM);
-+    surface.ms_newer = false;
-+}
- 
+-
 -static ID3D11ShaderResourceView *get_feedback_texture(const Surface &destination)
 +/* Depth has no ResolveSubresource: the first sample of each pixel, drawn as
 + * SV_Depth into the single-sampled view. Stencil is not carried. */
@@ -29394,28 +29562,6 @@ index f031faf..d6ef37e 100644
 -                   texture.source_snapshot.size() == binding.source_bytes;
 -        };
 -        auto check = [&](CachedTexture &texture) -> ID3D11ShaderResourceView * {
--            /* Already compared this entry this frame: the verdict still holds -- unless a
--             * GPU blit overwrote it since, which forces a fresh compare. */
--            if (tex_validate_once() && !texture.force_validate &&
--                    texture.validated_serial == s_texture_validate_serial)
--                return texture.view.Get();
--            gpu_timing.memcmp_bytes += binding.source_bytes;
--            if (hash_debug() && binding.source_bytes >= 262144u) {
--                static std::vector<uintptr_t> seen;
--                if (seen.size() < 64 && std::find(seen.begin(), seen.end(), (uintptr_t)binding.source) == seen.end()) {
--                    seen.push_back((uintptr_t)binding.source);
--                    const Surface *match = nullptr;
--                    for (const auto &surface : surfaces)
--                        if (surface.memory == binding.source) { match = &surface; break; }
--                    std::fprintf(stderr, "[HASHDBG] src=0x%08llX bytes=%llu %ux%u fmt=%X linear=%u pitch=%u; surface=%s",
--                                 (unsigned long long)(uintptr_t)binding.source,
--                                 (unsigned long long)binding.source_bytes,
--                                 binding.width, binding.height, binding.format, binding.linear, binding.pitch,
--                                 match ? "yes" : "no");
--                    if (match)
--                        std::fprintf(stderr, " (w%u h%u pitch%u dirty%u)",
--                                     match->width, match->height, match->pitch, (unsigned)match->dirty);
--                    std::fprintf(stderr, "\n");
 +    int haze = pending_heat_haze.exchange(-1);
 +    if (haze >= 0 && haze != heat_haze_mode()) {
 +        heat_haze = haze;
@@ -29780,13 +29926,9 @@ index f031faf..d6ef37e 100644
 +                } else {
 +                    context->CopyResource(surface.staging.Get(), source);
 +                    gpu_timing.color_copy_bytes += (uint64_t)surface.width * surface.height * 4;
-                 }
++                }
 +                has_readback = true;
-             }
--            if (std::memcmp(texture.source_snapshot.data(), binding.source, binding.source_bytes) == 0) {
--                texture.validated_serial = s_texture_validate_serial;
--                texture.force_validate = false;
--                return texture.view.Get();
++            }
 +        if (!only && publish_depth())
 +        for (auto &surface : depth_surfaces)
 +            if (surface.dirty) {
@@ -29796,10 +29938,7 @@ index f031faf..d6ef37e 100644
 +                }
 +                context->CopyResource(surface.staging.Get(), publish_source(surface));
 +                has_readback = true;
-             }
--            refresh = &texture;
--            return nullptr;
--        };
++            }
 +    }
 +    /* Targeted publish with nothing overlapping dirty: nothing to pull back,
 +     * so don't pay a GPU-completion wait per blit. */
@@ -31556,46 +31695,30 @@ index f031faf..d6ef37e 100644
 +                   texture.source_snapshot.size() == binding.source_bytes;
 +        };
 +        auto check = [&](CachedTexture &texture) -> ID3D11ShaderResourceView * {
-+            /* Already compared this entry this frame: the verdict still holds -- unless a
-+             * GPU blit overwrote it since, which forces a fresh compare. */
-+            if (tex_validate_once() && !texture.force_validate &&
-+                    texture.validated_serial == s_texture_validate_serial)
-+                return texture.view.Get();
-+            gpu_timing.memcmp_bytes += binding.source_bytes;
-+            if (hash_debug() && binding.source_bytes >= 262144u) {
-+                static std::vector<uintptr_t> seen;
-+                if (seen.size() < 64 && std::find(seen.begin(), seen.end(), (uintptr_t)binding.source) == seen.end()) {
-+                    seen.push_back((uintptr_t)binding.source);
-+                    const Surface *match = nullptr;
-+                    for (const auto &surface : surfaces)
-+                        if (surface.memory == binding.source) { match = &surface; break; }
-+                    std::fprintf(stderr, "[HASHDBG] src=0x%08llX bytes=%llu %ux%u fmt=%X linear=%u pitch=%u; surface=%s",
-+                                 (unsigned long long)(uintptr_t)binding.source,
-+                                 (unsigned long long)binding.source_bytes,
-+                                 binding.width, binding.height, binding.format, binding.linear, binding.pitch,
-+                                 match ? "yes" : "no");
-+                    if (match)
-+                        std::fprintf(stderr, " (w%u h%u pitch%u dirty%u)",
-+                                     match->width, match->height, match->pitch, (unsigned)match->dirty);
-+                    std::fprintf(stderr, "\n");
-+                }
-+            }
-+            if (std::memcmp(texture.source_snapshot.data(), binding.source, binding.source_bytes) == 0) {
-+                texture.validated_serial = s_texture_validate_serial;
-+                texture.force_validate = false;
-+                return texture.view.Get();
-+            }
+             /* Already compared this entry this frame: the verdict still holds -- unless a
+              * GPU blit overwrote it since, which forces a fresh compare. */
+             if (tex_validate_once() && !texture.force_validate &&
+@@ -2271,502 +5361,1721 @@ static ID3D11ShaderResourceView *get_texture(const Nv2aGpuTexture &binding, cons
+                 texture.force_validate = false;
+                 return texture.view.Get();
+             }
+-            refresh = &texture;
 +            refresh = &texture;
 +            return nullptr;
 +        };
-         if (texture_index_count != textures.size()) rebuild_texture_index();
-         /* key_matches includes source equality, so only same-source entries can
-          * match: a multimap bounds the search to that bucket instead of the
-@@ -2287,486 +5371,1705 @@ static ID3D11ShaderResourceView *get_texture(const Nv2aGpuTexture &binding, cons
-             if (auto *view = check(textures[it->second])) return view;
-             break;
-         }
--        if (candidates > 1) gpu_timing.scan_fallbacks++;
++        if (texture_index_count != textures.size()) rebuild_texture_index();
++        /* key_matches includes source equality, so only same-source entries can
++         * match: a multimap bounds the search to that bucket instead of the
++         * whole cache. */
++        auto range = texture_index_by_source.equal_range(binding.source);
++        int candidates = 0;
++        for (auto it = range.first; it != range.second; ++it) {
++            candidates++;
++            gpu_timing.scan_steps++;
++            if (!key_matches(textures[it->second])) continue;
++            if (auto *view = check(textures[it->second])) return view;
++            break;
++        }
 +        if (candidates > 1) gpu_timing.scan_fallbacks++;
 +    }
 +    GpuTimer upload_timer(gpu_timing.upload);
@@ -31745,8 +31868,22 @@ index f031faf..d6ef37e 100644
 +        if (FAILED(device->CreateTexture3D(&volume_description, data.data(), &volume)) ||
 +            FAILED(device->CreateShaderResourceView(volume.Get(), nullptr, &entry.view))) {
 +            gpu_timing.texture_create_failures++;
-+            return nullptr;
-+        }
+             return nullptr;
+-        };
+-        if (texture_index_count != textures.size()) rebuild_texture_index();
+-        /* key_matches includes source equality, so only same-source entries can
+-         * match: a multimap bounds the search to that bucket instead of the
+-         * whole cache. */
+-        auto range = texture_index_by_source.equal_range(binding.source);
+-        int candidates = 0;
+-        for (auto it = range.first; it != range.second; ++it) {
+-            candidates++;
+-            gpu_timing.scan_steps++;
+-            if (!key_matches(textures[it->second])) continue;
+-            if (auto *view = check(textures[it->second])) return view;
+-            break;
+         }
+-        if (candidates > 1) gpu_timing.scan_fallbacks++;
 +    } else if (FAILED(device->CreateTexture2D(&description, data.data(), &texture)) ||
 +        FAILED(device->CreateShaderResourceView(texture.Get(), nullptr, &entry.view))) {
 +        gpu_timing.texture_create_failures++;
@@ -33707,7 +33844,7 @@ index f031faf..d6ef37e 100644
      if (state->topology > NV2A_GPU_TOPOLOGY_POINTS) return reject("primitive topology");
      uint32_t primitive_width = state->topology == NV2A_GPU_TOPOLOGY_TRIANGLES ? 3u :
                                 state->topology == NV2A_GPU_TOPOLOGY_LINES ? 2u : 1u;
-@@ -2775,7 +7078,7 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -2775,7 +7084,7 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
          (state->indices && element_count > NV2A_GPU_MAX_INDICES)) return reject("primitive element count");
      if (state->topology == NV2A_GPU_TOPOLOGY_POINTS && state->point_size && state->point_size != 8)
          return reject("non-unit point size");
@@ -33716,7 +33853,7 @@ index f031faf..d6ef37e 100644
          for (uint32_t index = 0; index < state->index_count; index++)
              if (state->indices[index] >= count) return reject("vertex index extent");
      }
-@@ -2856,12 +7159,25 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -2856,12 +7165,25 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
      for (uint32_t vertex = 0; !state->vertex_program && !state->fixed_transform && vertex < count; vertex++)
          if (!nv_cpu_finite(vertices[vertex].position[0]) || !nv_cpu_finite(vertices[vertex].position[1]) ||
              !nv_cpu_finite(vertices[vertex].position[2]) || !nv_cpu_finite(vertices[vertex].position[3])) return 0;
@@ -33744,7 +33881,7 @@ index f031faf..d6ef37e 100644
      D3D11_DEPTH_STENCIL_DESC depth_description = {};
      depth_description.DepthEnable = state->depth_enable != 0;
      depth_description.DepthWriteMask = state->depth_mask ? D3D11_DEPTH_WRITE_MASK_ALL : D3D11_DEPTH_WRITE_MASK_ZERO;
-@@ -2903,8 +7219,27 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -2903,8 +7225,27 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
                        (LONG)std::min(state->clip_y + state->clip_height, state->height)};
      if (state->topology == NV2A_GPU_TOPOLOGY_TRIANGLES && state->cull_enable && state->cull_face == 0x408) { clip.right = clip.left; clip.bottom = clip.top; }
      configure_window_clip(*state, constants, clip);
@@ -33773,7 +33910,7 @@ index f031faf..d6ef37e 100644
      constants.misc[1] = state->control0;
      constants.misc[2] = state->fixed_transform; constants.misc[3] = state->flat_shading;
      constants.final_input[0] = state->combiners.final_input[0]; constants.final_input[1] = state->combiners.final_input[1];
-@@ -2971,14 +7306,80 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -2971,14 +7312,80 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
              }
          }
      }
@@ -33856,7 +33993,7 @@ index f031faf..d6ef37e 100644
      for (uint32_t stage = 0; stage < 8; stage++) {
          constants.stages[stage][0] = state->combiners.rgb_input[stage]; constants.stages[stage][1] = state->combiners.alpha_input[stage];
          constants.stages[stage][2] = state->combiners.rgb_output[stage]; constants.stages[stage][3] = state->combiners.alpha_output[stage];
-@@ -3052,7 +7453,8 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -3052,7 +7459,8 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
              constants.texture_info[stage][3] = 0.0f;
              continue;
          }
@@ -33866,7 +34003,7 @@ index f031faf..d6ef37e 100644
              return reject("projective volume texture dimensionality");
          uint32_t sign_mask = binding.filter >> 28;
          uint32_t key_mode = binding.control0_valid ? binding.control0 & 3u : 0;
-@@ -3090,9 +7492,50 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -3090,9 +7498,50 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
              if ((mode == 1 || mode == 2) && vertices[vertex].texture[stage][3] == 0) return reject("zero projective texture coordinate");
          }
          if (!binding.source_bytes) return reject("missing texture data");
@@ -33919,7 +34056,7 @@ index f031faf..d6ef37e 100644
          constants.texture_info[stage][0] = (float)binding.width; constants.texture_info[stage][1] = (float)binding.height; constants.texture_info[stage][2] = (float)binding.linear;
          constants.texture_key[stage][0] = binding.color_key;
          constants.texture_key[stage][1] = binding.format == 0x03 || binding.format == 0x07 ||
-@@ -3102,7 +7545,18 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -3102,7 +7551,18 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
          constants.texture_info[stage][3] = (float)((binding.format == 0x1E ? 1u : 0u) | (binding.cube ? 2u : 0u) |
              (binding.address_u == 5 ? 4u : 0u) | (binding.address_v == 5 ? 8u : 0u) |
              (binding.control0_valid && (binding.control0 & 4u) ? 16u : 0u) |
@@ -33939,7 +34076,7 @@ index f031faf..d6ef37e 100644
          if (sign_mask) signed_texture_stages++;
          switch (binding.format) {
          case 0x01: case 0x16: case 0x17: case 0x1A: case 0x1B: case 0x20: case 0x28: case 0x29:
-@@ -3111,32 +7565,94 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -3111,32 +7571,94 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
          }
      }
      phase_timer.next_phase(gpu_timing.draw_streams);
@@ -34052,7 +34189,7 @@ index f031faf..d6ef37e 100644
                  !std::memcmp(&uploaded_constants, &constants, sizeof constants)) {
              /* Same constants as the last upload this frame: rebind its offset. */
              gpu_timing.constant_reuses++;
-@@ -3146,6 +7662,8 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -3146,6 +7668,8 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
              if (!map_stream(constant_stream, kConstantSlot, D3D11_BIND_CONSTANT_BUFFER, "constants", constants_offset))
                  return 0;
              std::memcpy((uint8_t *)constant_stream.mapped.pData + constants_offset, &constants, sizeof constants);
@@ -34061,7 +34198,7 @@ index f031faf..d6ef37e 100644
              constant_upload_offset = constants_offset;
              uploaded_constants = constants;
              uploaded_constants_valid = true;
-@@ -3168,22 +7686,81 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -3168,22 +7692,81 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
          if (((state->stage_program >> (stage * 5)) & 31u) == 5u ||
              ((uint32_t)constants.texture_info[stage][3] & 16u) ||
              constants.texture_key[stage][2] == 3u) uncombined = false;
@@ -34148,7 +34285,7 @@ index f031faf..d6ef37e 100644
      context->OMSetDepthStencilState(depth_state.Get(), state->stencil_reference & 255u); context->OMSetBlendState(blending.Get(), blend_color, ~0u);
      context->IASetInputLayout(guest_vertex ? guest_vertex->layout.Get() : input_layout.Get()); context->IASetVertexBuffers(0, 1, buffers, &stride, &offset);
      context->IASetPrimitiveTopology(state->topology == NV2A_GPU_TOPOLOGY_LINES ? D3D11_PRIMITIVE_TOPOLOGY_LINELIST :
-@@ -3192,7 +7769,8 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -3192,7 +7775,8 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
      context->VSSetShader(guest_vertex ? guest_vertex->shader.Get() : vertex_shader.Get(), nullptr, 0);
      ID3D11GeometryShader *geometry = state->topology == NV2A_GPU_TOPOLOGY_LINES ? line_geometry_shader.Get() :
          state->topology == NV2A_GPU_TOPOLOGY_POINTS ? point_geometry_shader.Get() :
@@ -34158,7 +34295,7 @@ index f031faf..d6ef37e 100644
      context->GSSetShader(geometry, nullptr, 0);
      context->PSSetShader(program, nullptr, 0);
      if (constants_ring && context1) {
-@@ -3200,25 +7778,38 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -3200,25 +7784,38 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
          context1->VSSetConstantBuffers1(0, 1, &constant_ring_buffer, &first, &num);
          context1->PSSetConstantBuffers1(0, 1, &constant_ring_buffer, &first, &num);
          context1->GSSetConstantBuffers1(0, 1, &constant_ring_buffer, &first, &num);
@@ -34202,7 +34339,7 @@ index f031faf..d6ef37e 100644
      end_gpu_sample(sample);
      phase_timer.next_phase(gpu_timing.draw_bookkeeping);
      if (state->topology == NV2A_GPU_TOPOLOGY_LINES) gpu_timing.line_primitives += element_count / 2;
-@@ -3245,8 +7836,10 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -3245,8 +7842,10 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
          if (texture_matrix_used) gpu_timing.texture_matrix_draws++;
      }
      pending_draws = true;
@@ -34214,7 +34351,7 @@ index f031faf..d6ef37e 100644
      bool stencil_writes = state->stencil_enable && (state->stencil_write_mask & 255u) &&
          (state->stencil_fail != 0x1E00 || state->stencil_depth_fail != 0x1E00 || state->stencil_pass != 0x1E00);
      if (depth && ((state->depth_enable && state->depth_mask) || stencil_writes) && writes) mark_written_region(*depth, region);
-@@ -3260,8 +7853,8 @@ extern "C" int nv2a_gpu_compile(void)
+@@ -3260,8 +7859,8 @@ extern "C" int nv2a_gpu_compile(void)
      if (vertex_shader && uncombined_shader && geometry_shader && line_geometry_shader && point_geometry_shader) return 1;
      if (!nv2a_gpu_available()) return 0;
      ComPtr<ID3DBlob> pixel_code, errors;
@@ -34225,7 +34362,7 @@ index f031faf..d6ef37e 100644
      if (FAILED(result)) {
          std::fprintf(stderr, "[GPU-D3D11] shader compile: %s\n", errors ? (const char *)errors->GetBufferPointer() : "failed");
          return 0;
-@@ -3273,17 +7866,29 @@ extern "C" int nv2a_gpu_compile(void)
+@@ -3273,17 +7872,29 @@ extern "C" int nv2a_gpu_compile(void)
          return 0;
      }
      pixel_code.Reset(); errors.Reset();
@@ -34259,7 +34396,7 @@ index f031faf..d6ef37e 100644
          if (SUCCEEDED(result))
              result = device->CreateGeometryShader(pixel_code->GetBufferPointer(), pixel_code->GetBufferSize(), nullptr,
                                                     geometry.shader->ReleaseAndGetAddressOf());
-@@ -3296,28 +7901,115 @@ extern "C" int nv2a_gpu_compile(void)
+@@ -3296,28 +7907,115 @@ extern "C" int nv2a_gpu_compile(void)
      return 1;
  }
  
@@ -36944,10 +37081,10 @@ index 0000000..288ac36
 +std::string nv2a_spirv_entry_name(const void *code, size_t size);
 diff --git a/src/kernel/vulkan/nv2a_vulkan_api.h b/src/kernel/vulkan/nv2a_vulkan_api.h
 new file mode 100644
-index 0000000..48d7f33
+index 0000000..e772be5
 --- /dev/null
 +++ b/src/kernel/vulkan/nv2a_vulkan_api.h
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,135 @@
 +/* Vulkan through vulkan-1.dll, loaded at run time (no import library): the
 + * functions the layer calls, as pointers in namespace vkl. */
 +#pragma once
@@ -37034,6 +37171,7 @@ index 0000000..48d7f33
 +    X(vkDestroyPipelineLayout)               \
 +    X(vkCreatePipelineCache)                 \
 +    X(vkDestroyPipelineCache)                \
++    X(vkGetPipelineCacheData)                \
 +    X(vkCreateGraphicsPipelines)             \
 +    X(vkCreateComputePipelines)              \
 +    X(vkDestroyPipeline)                     \
@@ -38416,10 +38554,10 @@ index 0000000..e10ee3d
 +}  // namespace vkl
 diff --git a/src/kernel/vulkan/nv2a_vulkan_device.cpp b/src/kernel/vulkan/nv2a_vulkan_device.cpp
 new file mode 100644
-index 0000000..1faa481
+index 0000000..c216c91
 --- /dev/null
 +++ b/src/kernel/vulkan/nv2a_vulkan_device.cpp
-@@ -0,0 +1,2094 @@
+@@ -0,0 +1,2187 @@
 +/* The Vulkan layer: the loader, formats, memory, the engine, the device and
 + * the objects it makes. */
 +#include "nv2a_vulkan_internal.h"
@@ -38932,6 +39070,90 @@ index 0000000..1faa481
 +    VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME, VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME};
 +static const uint32_t kNvidia = 0x10DE;
 +
++/* The pipeline cache's file: in the shader cache folder, one per kind of
++ * GPU. The driver checks a cache it is given, but one of another GPU or
++ * driver is left out here before it gets that far. */
++extern "C" const wchar_t *nv2a_shader_cache_directory(void);
++
++static std::wstring pipeline_cache_path(const VkPhysicalDeviceProperties &properties)
++{
++    const char *setting = std::getenv("RECOMP_VULKAN_PIPELINE_CACHE");
++    const wchar_t *directory = nv2a_shader_cache_directory();
++    if ((setting && *setting == '0') || !directory || !*directory) return std::wstring();
++    wchar_t name[64];
++    std::swprintf(name, 64, L"\\vulkan_pipelines_%04x_%04x.bin", properties.vendorID, properties.deviceID);
++    return std::wstring(directory) + name;
++}
++
++static std::vector<uint8_t> load_pipeline_cache(const VkPhysicalDeviceProperties &properties)
++{
++    std::vector<uint8_t> data;
++    std::wstring path = pipeline_cache_path(properties);
++    if (path.empty()) return data;
++    FILE *file = _wfopen(path.c_str(), L"rb");
++    if (!file) return data;
++    std::fseek(file, 0, SEEK_END);
++    long size = std::ftell(file);
++    std::fseek(file, 0, SEEK_SET);
++    if (size >= 32 && size < (256l << 20)) {
++        data.resize((size_t)size);
++        if (std::fread(data.data(), 1, data.size(), file) != data.size()) data.clear();
++    }
++    std::fclose(file);
++    /* Its header: length, version 1, vendor, device, the driver's cache UUID. */
++    uint32_t header[4] = {};
++    if (data.size() >= 32) std::memcpy(header, data.data(), sizeof header);
++    if (data.size() < 32 || header[0] < 32 || header[1] != VK_PIPELINE_CACHE_HEADER_VERSION_ONE ||
++            header[2] != properties.vendorID || header[3] != properties.deviceID ||
++            std::memcmp(data.data() + 16, properties.pipelineCacheUUID, VK_UUID_SIZE)) {
++        if (!data.empty()) std::fprintf(stderr, "[VULKAN] the saved pipeline cache is another GPU's or driver's; not used\n");
++        data.clear();
++        return data;
++    }
++    std::fprintf(stderr, "[VULKAN] pipeline cache: %zu KB loaded\n", data.size() / 1024);
++    return data;
++}
++
++void Engine::SavePipelineCache(size_t pipelines, bool now)
++{
++    static std::atomic<bool> saving{false};
++    static size_t saved_pipelines = 0;
++    static ULONGLONG next = 0;
++    if (!pipeline_cache || !device) return;
++    if (!now) {
++        ULONGLONG tick = GetTickCount64();
++        if (pipelines == saved_pipelines || tick < next) return;
++        next = tick + 10000;
++    }
++    std::wstring path = pipeline_cache_path(properties);
++    if (path.empty() || saving.exchange(true)) return;
++    saved_pipelines = pipelines;
++    /* The cache may be read while pipelines are made from it (the driver
++     * guards it); the writing is on a thread of its own, but for the last. */
++    VkDevice owner = device;
++    VkPipelineCache cache = pipeline_cache;
++    auto write = [owner, cache, path]() {
++        size_t size = 0;
++        std::vector<uint8_t> data;
++        if (vkGetPipelineCacheData(owner, cache, &size, nullptr) == VK_SUCCESS && size) {
++            data.resize(size);
++            if (vkGetPipelineCacheData(owner, cache, &size, data.data()) != VK_SUCCESS) data.clear();
++            else data.resize(size);
++        }
++        if (!data.empty()) {
++            std::wstring temporary = path + L".tmp";
++            FILE *file = _wfopen(temporary.c_str(), L"wb");
++            bool written = file && std::fwrite(data.data(), 1, data.size(), file) == data.size();
++            if (file) written = std::fclose(file) == 0 && written;
++            if (written) MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
++            else DeleteFileW(temporary.c_str());
++        }
++        saving = false;
++    };
++    if (now) write();
++    else std::thread(write).detach();
++}
++
 +bool Engine::Init(IDXGIAdapter1 *adapter)
 +{
 +    if (!LoadGlobal()) { std::fprintf(stderr, "[VULKAN] no vulkan-1.dll\n"); return false; }
@@ -39006,7 +39228,15 @@ index 0000000..1faa481
 +        init_cmds_[i] = two[1];
 +    }
 +    VkPipelineCacheCreateInfo cache = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-+    vkCreatePipelineCache(device, &cache, nullptr, &pipeline_cache);
++    std::vector<uint8_t> saved = load_pipeline_cache(properties);
++    cache.initialDataSize = saved.size();
++    cache.pInitialData = saved.empty() ? nullptr : saved.data();
++    if (vkCreatePipelineCache(device, &cache, nullptr, &pipeline_cache) != VK_SUCCESS && !saved.empty()) {
++        std::fprintf(stderr, "[VULKAN] the saved pipeline cache was refused; starting a new one\n");
++        cache.initialDataSize = 0;
++        cache.pInitialData = nullptr;
++        vkCreatePipelineCache(device, &cache, nullptr, &pipeline_cache);
++    }
 +    if (!CreateBuffer(kRingSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
 +                                     VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
 +                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0, ring_, ring_memory_))
@@ -39237,6 +39467,7 @@ index 0000000..1faa481
 +void Engine::Shutdown()
 +{
 +    if (!device) return;
++    SavePipelineCache(0, true);
 +    vkDeviceWaitIdle(device);
 +    Release(~0ull);
 +}
@@ -40516,10 +40747,10 @@ index 0000000..1faa481
 +}
 diff --git a/src/kernel/vulkan/nv2a_vulkan_internal.h b/src/kernel/vulkan/nv2a_vulkan_internal.h
 new file mode 100644
-index 0000000..a8a537e
+index 0000000..2c6c631
 --- /dev/null
 +++ b/src/kernel/vulkan/nv2a_vulkan_internal.h
-@@ -0,0 +1,639 @@
+@@ -0,0 +1,643 @@
 +/* The Vulkan layer's own classes (see nv2a_vulkan.h). The shape follows the
 + * Direct3D 12 layer's (d3d12/nv2a_d3d12_internal.h): an engine that records
 + * on one command buffer at a time, and the Direct3D 11 objects the renderer
@@ -40637,6 +40868,10 @@ index 0000000..a8a537e
 +    uint32_t family = 0;
 +    VkPhysicalDeviceProperties properties = {};
 +    VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
++    /* The pipeline cache on disk (RECOMP_VULKAN_PIPELINE_CACHE=0: not):
++     * loaded at Init, saved now and then once `pipelines` has grown, and at
++     * Shutdown. */
++    void SavePipelineCache(size_t pipelines, bool now);
 +    Memory memory;
 +    bool custom_border = false, maintenance5 = false, d24s8 = false, a4r4g4b4 = false;
 +    float max_anisotropy = 1.0f;
@@ -41586,10 +41821,10 @@ index 0000000..0cf2be7
 +}
 diff --git a/src/kernel/vulkan/nv2a_vulkan_swapchain.cpp b/src/kernel/vulkan/nv2a_vulkan_swapchain.cpp
 new file mode 100644
-index 0000000..c539acc
+index 0000000..4c668a2
 --- /dev/null
 +++ b/src/kernel/vulkan/nv2a_vulkan_swapchain.cpp
-@@ -0,0 +1,358 @@
+@@ -0,0 +1,359 @@
 +/* The Vulkan layer's swap chain: a VkSwapchainKHR on the window, behind the
 + * IDXGISwapChain1 calls the presenter makes (GetBuffer, Present,
 + * ResizeBuffers). As on Direct3D 12 its back buffer, as the renderer sees it,
@@ -41844,6 +42079,7 @@ index 0000000..c539acc
 +    report_stats(device);
 +    Engine &engine = device->engine;
 +    if (engine.lost) return DXGI_ERROR_DEVICE_REMOVED;
++    engine.SavePipelineCache(device->context->pipeline_count(), false);
 +    VkPresentModeKHR wanted = pick_mode(engine, surface, interval);
 +    if (!have_image) {   /* minimised, or the chain could not be made */
 +        engine.Submit();
