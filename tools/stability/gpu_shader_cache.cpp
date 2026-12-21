@@ -17,6 +17,8 @@ int main()
     D3D_FEATURE_LEVEL level;
     assert(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
                                     D3D11_SDK_VERSION, &device, &level, &context)));
+    gpu = gfx::d3d11::wrap(device.Get(), context.Get());
+    gctx = &gpu->context();
     ComPtr<ID3DBlob> code, errors;
     const char source[] = "float4 vs_guest(float4 p:TEXCOORD0):SV_Position{return p;}";
     assert(SUCCEEDED(D3DCompile(source, sizeof source - 1, nullptr, nullptr, nullptr,
@@ -29,7 +31,7 @@ int main()
         VertexVariant variant;
         variant.key.assign(program[0], program[0] + 4);
         variant.input_mask = mask; variant.bytecode_bytes = code->GetBufferSize();
-        assert(create_vertex_objects(code.Get(), variant.shader, variant.layout, mask));
+        assert(create_vertex_objects(code.Get(), variant.input, mask));
         cache_shader_variant(vertex_variants, std::move(variant));
     }
     bool pending;
@@ -64,14 +66,14 @@ int main()
     code.Reset(); errors.Reset();
     assert(SUCCEEDED(D3DCompile(pixel, sizeof pixel - 1, nullptr, nullptr, nullptr,
                                "ps_main", "ps_5_0", 0, 0, &code, &errors)));
-    assert(SUCCEEDED(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
-                                               &generic_pixel_shader)));
+    generic_pixel_shader = gpu->create_shader(gfx::Stage::Pixel, code->GetBufferPointer(), code->GetBufferSize());
+    assert(generic_pixel_shader);
     auto pixel_failed = std::make_shared<PixelCompileJob>();
     pixel_failed->key.fill(0);
     pixel_jobs_done.push_back(pixel_failed); pixel_jobs_finished = 1;
     install_compiled_pixel_shaders();
     misses = gpu_timing.pixel_shader_misses;
-    for (int i = 0; i < 100; i++) assert(get_pixel_shader(state, 0, false) == generic_pixel_shader.Get());
+    for (int i = 0; i < 100; i++) assert(get_pixel_shader(state, 0, false) == generic_pixel_shader.get());
     assert(gpu_timing.pixel_shader_misses == misses);
     std::puts("PASS: failed shaders are not retried; pending layouts stay distinct; pixel fallback remains available");
     return 0;

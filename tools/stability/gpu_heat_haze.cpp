@@ -33,6 +33,8 @@ int main()
     D3D_FEATURE_LEVEL feature;
     checked(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
                              D3D11_SDK_VERSION, &device, &feature, &context));
+    gpu = gfx::d3d11::wrap(device.Get(), context.Get());
+    gctx = &gpu->context();
 
     uint8_t scene_copy = 0, target_memory = 0, static_texture = 0;
     Surface copy = {}; copy.memory = &scene_copy; copy.width = copy.height = 256; copy.pitch = 1024;
@@ -136,7 +138,7 @@ Pixel heat_vertex(uint id:SV_VertexID) {
             state.combiners.final_input[0] = 0x0A; state.combiners.final_input[1] = 0x1400;
             auto *specialized = get_pixel_shader(state, 0, false);
             assert(specialized && pixel_jobs_failed.empty());
-            context->PSSetShader(specialized, nullptr, 0);
+            context->PSSetShader(gfx::d3d11::pixel_shader(specialized), nullptr, 0);
         }
         UINT width = height * 4 / 3;
         std::vector<uint32_t> pixels((size_t)width * height);
@@ -246,7 +248,7 @@ Pixel heat_vertex(uint id:SV_VertexID) {
         xbox_impact.combiners.rgb_output[0] = xbox_impact.combiners.alpha_output[0] = 0xC0;
         xbox_impact.combiners.rgb_input[1] = 0xCA200000; xbox_impact.combiners.rgb_output[1] = 0xC0;
         auto *xbox_shader = get_pixel_shader(xbox_impact, 0, false); assert(xbox_shader);
-        context->PSSetShader(xbox_shader, nullptr, 0);
+        context->PSSetShader(gfx::d3d11::pixel_shader(xbox_shader), nullptr, 0);
         constants.control[0] = 2; constants.final_input[0] = 0x0E; constants.final_input[1] = 0x1C80;
         constants.final_input[2] = 0x11102;
         constants.stages[0][0] = 0xC4C90000; constants.stages[0][1] = 0xD4D91010;
@@ -269,32 +271,32 @@ Pixel heat_vertex(uint id:SV_VertexID) {
         context->Unmap(readback.Get(), 0);
         context->PSSetShaderResources(0, 4, empty); context->OMSetRenderTargets(0, nullptr, nullptr);
         std::printf("PASS: Xbox impact combiner retains refraction and original opacity at %ux%u\n", width, height);
-        Surface destination = {}; destination.texture = output;
+        Surface destination = {}; destination.texture = gfx::d3d11::adopt(output.Get(), gfx::RenderTarget);
         destination.content_serial = ++target_content_serial;
         assert(get_heat_scene(destination));
         const float red[] = {1, 0, 0, 1}, green[] = {0, 1, 0, 1}, blue[] = {0, 0, 1, 1};
         context->ClearRenderTargetView(rt, red);
         destination.content_serial = ++target_content_serial; heat_scene.serial = destination.content_serial;  /* a haze-only write */
         assert(get_heat_scene(destination));
-        context->CopyResource(readback.Get(), heat_scene.texture.Get());
+        context->CopyResource(readback.Get(), gfx::d3d11::resource(heat_scene.texture.get()));
         checked(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped));
         assert(at(x, y) == actual);  /* consecutive haze keeps its original scene */
         context->Unmap(readback.Get(), 0);
         context->ClearRenderTargetView(rt, green); destination.content_serial = ++target_content_serial;  /* new scene content */
         assert(get_heat_scene(destination));
-        context->CopyResource(readback.Get(), heat_scene.texture.Get());
+        context->CopyResource(readback.Get(), gfx::d3d11::resource(heat_scene.texture.get()));
         checked(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped)); assert(at(x, y) == 0xFF00FF00);
         context->Unmap(readback.Get(), 0);
         context->ClearRenderTargetView(rt, blue); surface_frame_serial++;
         assert(get_heat_scene(destination));
-        context->CopyResource(readback.Get(), heat_scene.texture.Get());
+        context->CopyResource(readback.Get(), gfx::d3d11::resource(heat_scene.texture.get()));
         checked(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped)); assert(at(x, y) == 0xFFFF0000);
         context->Unmap(readback.Get(), 0);
         destination.width = destination.texture_width = width;
         destination.height = destination.texture_height = height;
         upload_surface(destination, nullptr, pixels.data(), width * 4);
         assert(get_heat_scene(destination));
-        context->CopyResource(readback.Get(), heat_scene.texture.Get());
+        context->CopyResource(readback.Get(), gfx::d3d11::resource(heat_scene.texture.get()));
         checked(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped)); assert(at(x, y) == expected);
         context->Unmap(readback.Get(), 0);
         std::printf("PASS: production heat shader has seamless borders and filters signed offsets correctly at %ux%u\n", width, height);
