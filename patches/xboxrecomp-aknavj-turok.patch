@@ -20722,10 +20722,10 @@ index a1d3ccb..bbb9777 100644
      target_link_libraries(xbox_kernel PUBLIC platform kernel32 bcrypt)
 diff --git a/src/kernel/d3d12/nv2a_d3d12.h b/src/kernel/d3d12/nv2a_d3d12.h
 new file mode 100644
-index 0000000..77f082e
+index 0000000..bdfde91
 --- /dev/null
 +++ b/src/kernel/d3d12/nv2a_d3d12.h
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,63 @@
 +/* The renderer's Direct3D 11 calls, run on Direct3D 12.
 + *
 + * nv2a_gpu_d3d11.cpp draws through the part of Direct3D 11 it uses: about 57
@@ -20741,6 +20741,7 @@ index 0000000..77f082e
 +#pragma once
 +#include <d3d11_1.h>
 +#include <dxgi1_6.h>
++#include "../nv2a_direct.h"
 +
 +/* A Direct3D 11 device and immediate context on a Direct3D 12 device made on
 + * `adapter` (null: the default). */
@@ -20784,12 +20785,16 @@ index 0000000..77f082e
 + * whose shaders already wait the same way, and leaves it off for its own
 + * passes. Nothing on another device. */
 +void nv2a_d3d12_background_pipelines(ID3D11Device *device, int on);
++
++/* The renderer's direct path on `device` (see nv2a_direct.h); null when
++ * `device` is not one of these. */
++const Nv2aDirect *nv2a_d3d12_direct(ID3D11Device *device);
 diff --git a/src/kernel/d3d12/nv2a_d3d12_context.cpp b/src/kernel/d3d12/nv2a_d3d12_context.cpp
 new file mode 100644
-index 0000000..324d130
+index 0000000..34667a4
 --- /dev/null
 +++ b/src/kernel/d3d12/nv2a_d3d12_context.cpp
-@@ -0,0 +1,1080 @@
+@@ -0,0 +1,1132 @@
 +/* The Direct3D 12 layer's immediate context: the renderer's Direct3D 11
 + * state and calls, recorded on the engine's command list. */
 +#include "nv2a_d3d12_context.h"
@@ -20977,6 +20982,7 @@ index 0000000..324d130
 +                                 const UINT *offsets)
 +{
 +    if (start != 0 || !count) return;   /* the renderer uses slot 0 alone */
++    direct_vertices_ = false;
 +    change(vertex_buffer_, buffers[0]);
 +    vertex_stride_ = strides ? strides[0] : 0;
 +    vertex_offset_ = offsets ? offsets[0] : 0;
@@ -20984,6 +20990,7 @@ index 0000000..324d130
 +
 +void Context::IASetIndexBuffer(ID3D11Buffer *buffer, DXGI_FORMAT format, UINT offset)
 +{
++    direct_indices_ = false;
 +    change(index_buffer_, buffer);
 +    index_format_ = format;
 +    index_offset_ = offset;
@@ -20995,6 +21002,50 @@ index 0000000..324d130
 +    for (UINT i = 0; i < count && start + i < capacity; i++) {
 +        change(slots[start + i].buffer, buffers ? buffers[i] : nullptr);
 +        slots[start + i].first = first ? first[i] : 0;
++        slots[start + i].direct = 0;
++    }
++}
++
++Nv2aDirectMemory Context::Current(const Nv2aDirectMemory &memory)
++{
++    if (memory.serial == engine.pending()) return memory;
++    /* Allocated before a list was submitted: its bytes into this list's
++     * memory (a slow read of write-combined memory, but rare). */
++    Upload upload = engine.Allocate(memory.size, 256);
++    if (!upload.cpu) return memory;
++    std::memcpy(upload.cpu, memory.cpu, memory.size);
++    counts.direct_copies++;
++    return {upload.cpu, upload.gpu, 0, upload.offset, engine.pending(), memory.size};
++}
++
++void Context::DirectConstants(uint32_t slot, uint32_t stages, Nv2aDirectMemory memory)
++{
++    memory = Current(memory);
++    ConstantSlot *bound[3] = {(stages & 1) && slot < 3 ? &vs_constants_[slot] : nullptr,
++                              (stages & 2) && slot < 3 ? &ps_constants_[slot] : nullptr,
++                              (stages & 4) && slot < 1 ? &gs_constants_[slot] : nullptr};
++    for (ConstantSlot *s : bound)
++        if (s) {
++            change(s->buffer, (ID3D11Buffer *)nullptr);
++            s->first = 0;
++            s->direct = memory.gpu;
++        }
++}
++
++void Context::DirectGeometry(Nv2aDirectMemory memory, uint32_t stride, uint32_t index_at)
++{
++    memory = Current(memory);
++    change(vertex_buffer_, (ID3D11Buffer *)nullptr);
++    direct_vertices_ = true;
++    uint32_t vertex_bytes = index_at != UINT32_MAX && index_at < memory.size ? index_at : memory.size;
++    direct_vertex_view_ = {memory.gpu, vertex_bytes, stride};
++    if (index_at != UINT32_MAX && index_at < memory.size) {
++        change(index_buffer_, (ID3D11Buffer *)nullptr);
++        direct_indices_ = true;
++        direct_index_view_ = {memory.gpu + index_at, memory.size - index_at, DXGI_FORMAT_R32_UINT};
++    } else {
++        change(index_buffer_, (ID3D11Buffer *)nullptr);
++        direct_indices_ = false;
 +    }
 +}
 +
@@ -21114,6 +21165,7 @@ index 0000000..324d130
 +{
 +    vs_ = nullptr; ps_ = nullptr; gs_ = nullptr; cs_ = nullptr; layout_ = nullptr;
 +    vertex_buffer_ = nullptr; index_buffer_ = nullptr;
++    direct_vertices_ = direct_indices_ = false;
 +    for (auto &s : vs_constants_) s = ConstantSlot();
 +    for (auto &s : ps_constants_) s = ConstantSlot();
 +    for (auto &s : gs_constants_) s = ConstantSlot();
@@ -21398,6 +21450,7 @@ index 0000000..324d130
 +
 +static D3D12_GPU_VIRTUAL_ADDRESS constants_at(const Context::ConstantSlot &slot, D3D12_GPU_VIRTUAL_ADDRESS zero)
 +{
++    if (slot.direct) return slot.direct;
 +    if (!slot.buffer) return zero;
 +    D3D12_GPU_VIRTUAL_ADDRESS at = static_cast<Buffer *>(slot.buffer.Get())->Address();
 +    return at ? at + (UINT64)slot.first * 16 : zero;
@@ -21556,19 +21609,23 @@ index 0000000..324d130
 +        list->IASetPrimitiveTopology((D3D12_PRIMITIVE_TOPOLOGY)topology_);
 +        sent_.topology = topology_;
 +    }
-+    if (vertex_buffer_) {
-+        Buffer *buffer = static_cast<Buffer *>(vertex_buffer_.Get());
-+        D3D12_VERTEX_BUFFER_VIEW view = {buffer->Address() + vertex_offset_, buffer->desc_.ByteWidth - vertex_offset_,
-+                                         vertex_stride_};
++    if (vertex_buffer_ || direct_vertices_) {
++        D3D12_VERTEX_BUFFER_VIEW view = direct_vertex_view_;
++        if (!direct_vertices_) {
++            Buffer *buffer = static_cast<Buffer *>(vertex_buffer_.Get());
++            view = {buffer->Address() + vertex_offset_, buffer->desc_.ByteWidth - vertex_offset_, vertex_stride_};
++        }
 +        if (fresh || std::memcmp(&view, &sent_.vertices, sizeof view)) {
 +            list->IASetVertexBuffers(0, 1, &view);
 +            sent_.vertices = view;
 +        }
 +    }
-+    if (index_buffer_) {
-+        Buffer *buffer = static_cast<Buffer *>(index_buffer_.Get());
-+        D3D12_INDEX_BUFFER_VIEW view = {buffer->Address() + index_offset_, buffer->desc_.ByteWidth - index_offset_,
-+                                        index_format_};
++    if (index_buffer_ || direct_indices_) {
++        D3D12_INDEX_BUFFER_VIEW view = direct_index_view_;
++        if (!direct_indices_) {
++            Buffer *buffer = static_cast<Buffer *>(index_buffer_.Get());
++            view = {buffer->Address() + index_offset_, buffer->desc_.ByteWidth - index_offset_, index_format_};
++        }
 +        if (fresh || std::memcmp(&view, &sent_.indices, sizeof view)) {
 +            list->IASetIndexBuffer(&view);
 +            sent_.indices = view;
@@ -21872,10 +21929,10 @@ index 0000000..324d130
 +}  // namespace d12
 diff --git a/src/kernel/d3d12/nv2a_d3d12_context.h b/src/kernel/d3d12/nv2a_d3d12_context.h
 new file mode 100644
-index 0000000..f93e646
+index 0000000..a8d3b74
 --- /dev/null
 +++ b/src/kernel/d3d12/nv2a_d3d12_context.h
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,184 @@
 +/* The Direct3D 12 layer's immediate context (see nv2a_d3d12.h). */
 +#pragma once
 +#include "nv2a_d3d12_internal.h"
@@ -21885,7 +21942,9 @@ index 0000000..f93e646
 +
 +class Context : public StubID3D11DeviceContext1 {
 +public:
-+    struct ConstantSlot { ComPtr<ID3D11Buffer> buffer; UINT first = 0; };
++    /* A buffer bound through Direct3D 11, or memory bound directly (`direct`,
++     * its GPU address). */
++    struct ConstantSlot { ComPtr<ID3D11Buffer> buffer; UINT first = 0; D3D12_GPU_VIRTUAL_ADDRESS direct = 0; };
 +    explicit Context(Device *device);
 +    Device *device;
 +    Engine &engine;
@@ -21950,6 +22009,10 @@ index 0000000..f93e646
 +    void STDMETHODCALLTYPE Flush() override;
 +    void STDMETHODCALLTYPE ClearState() override;
 +
++    /* The renderer's direct path (nv2a_direct.h). */
++    void DirectConstants(uint32_t slot, uint32_t stages, Nv2aDirectMemory memory);
++    void DirectGeometry(Nv2aDirectMemory memory, uint32_t stride, uint32_t index_at);
++
 +    /* For the swap chain and the DLSS bridge. */
 +    void Transition(ResourceData *data, D3D12_RESOURCE_STATES state);
 +    void FlushBarriers();
@@ -21965,7 +22028,7 @@ index 0000000..f93e646
 +    size_t sampler_table_count() const { return sampler_tables_.size(); }
 +    /* Per-draw work, for the stats (RECOMP_D3D12_STATS). */
 +    struct Counts {
-+        uint64_t draws, pipeline_lookups, view_tables, sampler_tables, barriers;
++        uint64_t draws, pipeline_lookups, view_tables, sampler_tables, barriers, direct_copies;
 +        uint64_t pipelines_made, draws_waited;
 +        double pipeline_seconds, pipeline_longest;   /* making them, all threads */
 +    } counts = {};
@@ -21991,6 +22054,12 @@ index 0000000..f93e646
 +    ComPtr<ID3D11Buffer> index_buffer_;
 +    DXGI_FORMAT index_format_ = DXGI_FORMAT_R16_UINT;
 +    UINT index_offset_ = 0;
++    /* Vertices and indices bound directly, in place of the buffers. */
++    bool direct_vertices_ = false, direct_indices_ = false;
++    D3D12_VERTEX_BUFFER_VIEW direct_vertex_view_ = {};
++    D3D12_INDEX_BUFFER_VIEW direct_index_view_ = {};
++    /* Direct memory of an earlier list, copied to this one. */
++    Nv2aDirectMemory Current(const Nv2aDirectMemory &memory);
 +    ConstantSlot vs_constants_[3], ps_constants_[3], gs_constants_[1], cs_constants_[2];
 +    ComPtr<ID3D11ShaderResourceView> views_[12];
 +    ComPtr<ID3D11SamplerState> samplers_[4];
@@ -22050,10 +22119,10 @@ index 0000000..f93e646
 +}  // namespace d12
 diff --git a/src/kernel/d3d12/nv2a_d3d12_device.cpp b/src/kernel/d3d12/nv2a_d3d12_device.cpp
 new file mode 100644
-index 0000000..2ec9ca3
+index 0000000..aaedbae
 --- /dev/null
 +++ b/src/kernel/d3d12/nv2a_d3d12_device.cpp
-@@ -0,0 +1,1237 @@
+@@ -0,0 +1,1278 @@
 +/* The Direct3D 12 layer: engine, device, resources, views and states. */
 +#include "nv2a_d3d12_internal.h"
 +#include "nv2a_d3d12_context.h"
@@ -22415,6 +22484,19 @@ index 0000000..2ec9ca3
 +    }
 +}
 +
++void Engine::Reserve(uint64_t size)
++{
++    for (;;) {
++        uint64_t position = ring_head_ % ring_size_;
++        /* Its pieces' alignment, and a wrap to the start. */
++        uint64_t need = size + 4 * 256;
++        if (position + need > ring_size_) need += ring_size_ - position;
++        if (ring_size_ - (ring_head_ - ring_tail_) >= need) return;
++        if (ring_marks_.empty()) Submit();
++        Wait(ring_marks_.front().first);
++    }
++}
++
 +uint32_t Engine::AllocateViews(uint32_t count)
 +{
 +    for (;;) {
@@ -22741,6 +22823,28 @@ index 0000000..2ec9ca3
 +    };
 +    access.restore = [](void *self) { ((Device *)self)->context->Restore(); };
 +    access.idle = [](void *self) { ((Device *)self)->engine.WaitIdle(); };
++    direct.self = this;
++    direct.reserve = [](void *self, uint32_t bytes) -> int {
++        Engine &engine = ((Device *)self)->engine;
++        if (bytes > engine.ring_size() / 8) return 0;
++        engine.Reserve(bytes);
++        return 1;
++    };
++    direct.allocate = [](void *self, uint32_t bytes, uint32_t align, Nv2aDirectMemory *out) -> int {
++        Engine &engine = ((Device *)self)->engine;
++        if (!bytes || bytes > engine.ring_size() / 8) return 0;
++        Upload upload = engine.Allocate(bytes, align < 16 ? 16 : align);
++        if (!upload.cpu) return 0;
++        *out = {upload.cpu, upload.gpu, 0, upload.offset, engine.pending(), bytes};
++        return 1;
++    };
++    direct.serial = [](void *self) -> uint64_t { return ((Device *)self)->engine.pending(); };
++    direct.constants = [](void *self, uint32_t slot, uint32_t stages, const Nv2aDirectMemory *memory) {
++        ((Device *)self)->context->DirectConstants(slot, stages, *memory);
++    };
++    direct.geometry = [](void *self, const Nv2aDirectMemory *memory, uint32_t stride, uint32_t index_at) {
++        ((Device *)self)->context->DirectGeometry(*memory, stride, index_at);
++    };
 +    return true;
 +}
 +
@@ -23291,12 +23395,18 @@ index 0000000..2ec9ca3
 +{
 +    if (d12::Device *ours = nv2a_d3d12_device(device)) ours->context->BackgroundPipelines(on != 0);
 +}
++
++const Nv2aDirect *nv2a_d3d12_direct(ID3D11Device *device)
++{
++    d12::Device *ours = nv2a_d3d12_device(device);
++    return ours ? &ours->direct : nullptr;
++}
 diff --git a/src/kernel/d3d12/nv2a_d3d12_internal.h b/src/kernel/d3d12/nv2a_d3d12_internal.h
 new file mode 100644
-index 0000000..e053a3a
+index 0000000..27639e0
 --- /dev/null
 +++ b/src/kernel/d3d12/nv2a_d3d12_internal.h
-@@ -0,0 +1,573 @@
+@@ -0,0 +1,579 @@
 +/* The Direct3D 12 layer's own classes (see nv2a_d3d12.h). */
 +#pragma once
 +#include "nv2a_d3d12.h"
@@ -23393,6 +23503,10 @@ index 0000000..e053a3a
 +
 +    /* `size` bytes of upload memory for the list being recorded. */
 +    Upload Allocate(uint64_t size, uint64_t align = 256);
++    /* Room in the ring for `size` bytes of Allocate calls (256-byte aligned at
++     * most) that then do not wait: any waiting is done here. */
++    void Reserve(uint64_t size);
++    uint64_t ring_size() const { return ring_size_; }
 +    /* Kept alive until the GPU is past what is recorded now. */
 +    void Retire(ComPtr<ID3D12Resource> resource);
 +
@@ -23754,6 +23868,8 @@ index 0000000..e053a3a
 +    ComPtr<ID3D12RootSignature> graphics_root, compute_root;
 +    /* The DLSS bridge's view of this device. */
 +    Nv2aD3D12Access access = {};
++    /* The renderer's direct path (nv2a_direct.h). */
++    Nv2aDirect direct = {};
 +
 +    /* IUnknown, shared by both interfaces */
 +    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override;
@@ -24366,10 +24482,10 @@ index 0000000..5079e6a
 +};
 diff --git a/src/kernel/d3d12/nv2a_d3d12_swapchain.cpp b/src/kernel/d3d12/nv2a_d3d12_swapchain.cpp
 new file mode 100644
-index 0000000..dcf88f8
+index 0000000..1c92b67
 --- /dev/null
 +++ b/src/kernel/d3d12/nv2a_d3d12_swapchain.cpp
-@@ -0,0 +1,186 @@
+@@ -0,0 +1,187 @@
 +/* The Direct3D 12 layer's swap chain: a flip-model DXGI swap chain on the
 + * engine's queue, behind the IDXGISwapChain1 calls the presenter makes
 + * (GetBuffer, Present, ResizeBuffers). Its back buffer, as the renderer sees
@@ -24490,12 +24606,13 @@ index 0000000..dcf88f8
 +    static Context::Counts before = {};
 +    const Context::Counts &counts = device->context->counts;
 +    std::fprintf(stderr, "[D3D12]   per period: %llu draws, %llu pipeline lookups, %llu view tables, %llu sampler tables, "
-+                 "%llu barriers; %llu pipeline states made in %.0f ms (longest %.0f ms), %llu draws waited for one\n",
++                 "%llu barriers, %llu direct copies; %llu pipeline states made in %.0f ms (longest %.0f ms), %llu draws waited for one\n",
 +                 (unsigned long long)(counts.draws - before.draws),
 +                 (unsigned long long)(counts.pipeline_lookups - before.pipeline_lookups),
 +                 (unsigned long long)(counts.view_tables - before.view_tables),
 +                 (unsigned long long)(counts.sampler_tables - before.sampler_tables),
 +                 (unsigned long long)(counts.barriers - before.barriers),
++                 (unsigned long long)(counts.direct_copies - before.direct_copies),
 +                 (unsigned long long)(counts.pipelines_made - before.pipelines_made),
 +                 (counts.pipeline_seconds - before.pipeline_seconds) * 1e3, counts.pipeline_longest * 1e3,
 +                 (unsigned long long)(counts.draws_waited - before.draws_waited));
@@ -25207,6 +25324,55 @@ index 6f8b112..3add01b 100644
              if (Type) *Type = 4; /* REG_DWORD */
              if (ResultLength) *ResultLength = sizeof(ULONG);
          }
+diff --git a/src/kernel/nv2a_direct.h b/src/kernel/nv2a_direct.h
+new file mode 100644
+index 0000000..2fd6f97
+--- /dev/null
++++ b/src/kernel/nv2a_direct.h
+@@ -0,0 +1,43 @@
++/* The renderer's direct path on the Direct3D 12 and Vulkan layers.
++ *
++ * Each game draw uploads its vertices, indices and constants. Through the
++ * Direct3D 11 interface that is a Map of a dynamic buffer, a copy, an Unmap,
++ * and a buffer bound per stage, all turned by the layer into its own upload
++ * memory. Here the renderer writes into that memory itself and binds it by
++ * place: no buffer objects, no Map, no per-stage binding.
++ *
++ * Memory comes from the layer's upload ring for the command list being
++ * recorded. `reserve` first makes room for all of a draw's uploads, so that
++ * none of the draw's `allocate` calls waits for the GPU (which would begin
++ * another list between them). Memory bound on a later list than the one it
++ * was allocated on is copied to that list's first (rare: a readback between
++ * the upload and the draw). Bound memory stays bound until the renderer binds
++ * something else in its place through either interface. All calls on the
++ * renderer's thread. */
++#pragma once
++#include <stdint.h>
++
++typedef struct Nv2aDirectMemory {
++    uint8_t *cpu;       /* write-combined: write it, never read it */
++    uint64_t gpu;       /* Direct3D 12: its GPU address */
++    uint64_t buffer;    /* Vulkan: its VkBuffer */
++    uint64_t offset;    /* Vulkan: where in the buffer */
++    uint64_t serial;    /* the list it belongs to */
++    uint32_t size;
++} Nv2aDirectMemory;
++
++typedef struct Nv2aDirect {
++    void *self;
++    /* Room for `bytes` of allocations (each 256-byte aligned at most) without
++     * waiting; false when that is more than the direct path takes. */
++    int (*reserve)(void *self, uint32_t bytes);
++    int (*allocate)(void *self, uint32_t bytes, uint32_t align, Nv2aDirectMemory *out);
++    /* The list being recorded: memory of another may not be reused. */
++    uint64_t (*serial)(void *self);
++    /* Constant buffer `slot` of the vertex, pixel and geometry shaders
++     * (`stages`: 1 vertex, 2 pixel, 4 geometry), `memory` from its start. */
++    void (*constants)(void *self, uint32_t slot, uint32_t stages, const Nv2aDirectMemory *memory);
++    /* Vertex buffer 0 at the start of `memory`, `stride` apart; 32-bit
++     * indices `index_at` bytes in (UINT32_MAX: none). */
++    void (*geometry)(void *self, const Nv2aDirectMemory *memory, uint32_t stride, uint32_t index_at);
++} Nv2aDirect;
 diff --git a/src/kernel/nv2a_gpu.h b/src/kernel/nv2a_gpu.h
 index b8d804a..f353303 100644
 --- a/src/kernel/nv2a_gpu.h
@@ -25329,7 +25495,7 @@ index b8d804a..f353303 100644
  						  const float attributes[16][4], float constants[192][4]);
  
 diff --git a/src/kernel/nv2a_gpu_d3d11.cpp b/src/kernel/nv2a_gpu_d3d11.cpp
-index f031faf..575d526 100644
+index f031faf..ba6f044 100644
 --- a/src/kernel/nv2a_gpu_d3d11.cpp
 +++ b/src/kernel/nv2a_gpu_d3d11.cpp
 @@ -1,11 +1,15 @@
@@ -26011,7 +26177,7 @@ index f031faf..575d526 100644
  static uint64_t target_content_serial;
  static std::vector<CachedTexture> textures;
  /* Bind-time lookup is limited to entries with the same guest source address.
-@@ -429,8 +970,16 @@ struct DynamicStream {
+@@ -429,8 +970,24 @@ struct DynamicStream {
      ComPtr<ID3D11Buffer> buffer;
      UINT capacity = 0, used = 0;
      D3D11_MAPPED_SUBRESOURCE mapped = {};
@@ -26024,12 +26190,20 @@ index f031faf..575d526 100644
 +static bool constant_no_overwrite;
 +static bool d3d12_layer;   /* the device is the Direct3D 12 layer's (RECOMP_RENDERER=d3d12) */
 +static bool vulkan_layer;  /* the device is the Vulkan layer's (RECOMP_RENDERER=vulkan) */
++/* On either layer: game draws write their vertices, indices and constants
++ * straight into the layer's upload memory and bind it there (nv2a_direct.h).
++ * RECOMP_DIRECT_UPLOAD=0 keeps them on the Direct3D 11 calls. */
++static const Nv2aDirect *direct;
++/* Whether uploaded_constants is in direct memory (`direct_constants`), not
++ * constant_stream. */
++static bool uploaded_direct;
++static Nv2aDirectMemory direct_constants;
 +/* constant_stream.generation when uploaded_constants was written. */
 +static uint64_t constant_upload_generation;
  static std::array<DynamicStream,2> vertex_streams;
  static DynamicStream constant_stream;
  static DynamicStream index_stream;
-@@ -460,9 +1009,10 @@ struct SamplerVariant {
+@@ -460,9 +1017,10 @@ struct SamplerVariant {
  static std::vector<SamplerVariant> sampler_cache;
  
  struct ShaderVariant {
@@ -26041,7 +26215,7 @@ index f031faf..575d526 100644
  };
  static std::vector<ShaderVariant> shader_variants;
  
-@@ -470,7 +1020,9 @@ struct VertexVariant {
+@@ -470,7 +1028,9 @@ struct VertexVariant {
      std::vector<uint32_t> key;
      ComPtr<ID3D11VertexShader> shader;
      ComPtr<ID3D11InputLayout> layout;
@@ -26051,7 +26225,7 @@ index f031faf..575d526 100644
  };
  static std::vector<VertexVariant> vertex_variants;
  
-@@ -531,7 +1083,7 @@ static std::string vertex_source(uint32_t mux, uint32_t temporary, uint32_t swiz
+@@ -531,7 +1091,7 @@ static std::string vertex_source(uint32_t mux, uint32_t temporary, uint32_t swiz
      return negate ? "-(" + result + ")" : result;
  }
  
@@ -26060,7 +26234,7 @@ index f031faf..575d526 100644
  {
      if (!state.vertex_program || !state.vertex_valid || !state.vertex_constants || state.vertex_start >= 136) return 0;
      for (uint32_t slot = state.vertex_start; slot < 136; slot++) {
-@@ -541,6 +1093,24 @@ static uint32_t vertex_program_word_count(const Nv2aGpuDraw &state)
+@@ -541,6 +1101,24 @@ static uint32_t vertex_program_word_count(const Nv2aGpuDraw &state)
      return 0;
  }
  
@@ -26085,7 +26259,7 @@ index f031faf..575d526 100644
  static bool vertex_program_key(const Nv2aGpuDraw &state, std::vector<uint32_t> &key)
  {
      uint32_t words = vertex_program_word_count(state);
-@@ -550,34 +1120,25 @@ static bool vertex_program_key(const Nv2aGpuDraw &state, std::vector<uint32_t> &
+@@ -550,34 +1128,25 @@ static bool vertex_program_key(const Nv2aGpuDraw &state, std::vector<uint32_t> &
      return true;
  }
  
@@ -26127,7 +26301,7 @@ index f031faf..575d526 100644
          source += "{ float4 aa=" + operand_a + ",bb=" + operand_b + ",cc=" + operand_c + "; precise float4 macResult=0; float4 iluResult=0;\n";
          switch (mac) {
          case 0: case 13: break;
-@@ -613,7 +1174,7 @@ static std::string vertex_program_source(const std::vector<uint32_t> &key, bool
+@@ -613,7 +1182,7 @@ static std::string vertex_program_source(const std::vector<uint32_t> &key, bool
          if (output_mask && (selected_ilu ? ilu : mac)) {
              std::string result = selected_ilu ? "iluResult" : "macResult";
              if (!(words[3] & 0x800)) {
@@ -26136,7 +26310,7 @@ index f031faf..575d526 100644
                  write("vertexConstants[" + std::to_string(output) + "]", result, output_mask);
              }
              else if ((output & 15) == 15) source += "address=(int)floor(" + result + ".x);\n";
-@@ -622,1626 +1183,4155 @@ static std::string vertex_program_source(const std::vector<uint32_t> &key, bool
+@@ -622,1627 +1191,4161 @@ static std::string vertex_program_source(const std::vector<uint32_t> &key, bool
          }
          if (mac == 13) source += "address=(int)floor(aa.x);\n";
          else if (mac && mac_mask && !(ilu && destination == 1)) {
@@ -29562,6 +29736,7 @@ index f031faf..575d526 100644
 -                   texture.source_snapshot.size() == binding.source_bytes;
 -        };
 -        auto check = [&](CachedTexture &texture) -> ID3D11ShaderResourceView * {
+-            /* Already compared this entry this frame: the verdict still holds -- unless a
 +    int haze = pending_heat_haze.exchange(-1);
 +    if (haze >= 0 && haze != heat_haze_mode()) {
 +        heat_haze = haze;
@@ -29756,7 +29931,11 @@ index f031faf..575d526 100644
 +    static int lag = -1;
 +    if (lag < 0) {
 +        const char *value = std::getenv("RECOMP_SYNC_LAG");
-+        lag = value ? std::atoi(value) : 16;
++        /* The Direct3D 12 and Vulkan layers submit and wait on their own
++         * fences, cheaply: there the render thread may run further ahead
++         * (lag 31, submit each 16th: 336/340/368 -> 345/347/399 fps at the
++         * test spot, half the time waited). */
++        lag = value ? std::atoi(value) : d3d12_layer || vulkan_layer ? 31 : 16;
 +        if (lag < 0) lag = 0;
 +        if (lag > 31) lag = 31;
 +    }
@@ -29770,7 +29949,7 @@ index f031faf..575d526 100644
 +    static unsigned flushed;   /* events submitted so far */
 +    if (flush_every < 0) {
 +        const char *value = std::getenv("RECOMP_SYNC_FLUSH");
-+        flush_every = value ? std::atoi(value) : 8;
++        flush_every = value ? std::atoi(value) : d3d12_layer || vulkan_layer ? 16 : 8;
 +        if (flush_every < 1) flush_every = 1;
 +    }
 +    unsigned slot = produced++ & 31u;
@@ -31160,6 +31339,7 @@ index f031faf..575d526 100644
 +    if (FAILED(device->CreateBuffer(&buffer, nullptr, &constant_buffer)) ||
 +        FAILED(device->CreateRasterizerState(&raster, &rasterizer))) return false;
 +    uploaded_constants_valid = false;
++    uploaded_direct = false;
 +    return SUCCEEDED(device->CreateInputLayout(elements, (UINT)(sizeof elements / sizeof elements[0]),
 +        vertex_code->GetBufferPointer(), vertex_code->GetBufferSize(), &input_layout));
 +}
@@ -31695,10 +31875,11 @@ index f031faf..575d526 100644
 +                   texture.source_snapshot.size() == binding.source_bytes;
 +        };
 +        auto check = [&](CachedTexture &texture) -> ID3D11ShaderResourceView * {
-             /* Already compared this entry this frame: the verdict still holds -- unless a
++            /* Already compared this entry this frame: the verdict still holds -- unless a
               * GPU blit overwrote it since, which forces a fresh compare. */
              if (tex_validate_once() && !texture.force_validate &&
-@@ -2271,502 +5361,1721 @@ static ID3D11ShaderResourceView *get_texture(const Nv2aGpuTexture &binding, cons
+                     texture.validated_serial == s_texture_validate_serial)
+@@ -2271,502 +5374,1721 @@ static ID3D11ShaderResourceView *get_texture(const Nv2aGpuTexture &binding, cons
                  texture.force_validate = false;
                  return texture.view.Get();
              }
@@ -32277,6 +32458,7 @@ index f031faf..575d526 100644
 -            if (width > 1) width >>= 1;
 -            if (height > 1) height >>= 1;
 -            if (depth > 1) depth >>= 1;
+-        }
 +    constants.window_clip_control[0] = state.window_clip_type ? 2u : 1u;
 +    constants.window_clip_control[1] = count;
 +    for (uint32_t rectangle = 0; rectangle < count; rectangle++) {
@@ -32285,7 +32467,18 @@ index f031faf..575d526 100644
 +        constants.window_clip_rects[rectangle][1] = (uint32_t)region.top;
 +        constants.window_clip_rects[rectangle][2] = (uint32_t)region.right;
 +        constants.window_clip_rects[rectangle][3] = (uint32_t)region.bottom;
-+    }
+     }
+-    if (refresh) {
+-        ComPtr<ID3D11Resource> resource;
+-        refresh->view->GetResource(&resource);
+-        for (uint32_t subresource = 0; subresource < faces * levels; subresource++)
+-            context->UpdateSubresource(resource.Get(), subresource, nullptr,
+-                                      data[subresource].pSysMem, data[subresource].SysMemPitch, data[subresource].SysMemSlicePitch);
+-        refresh->source_snapshot.assign(binding.source, binding.source + binding.source_bytes);
+-        refresh->validated_serial = s_texture_validate_serial;
+-        gpu_timing.texture_updated++;
+-        gpu_timing.texture_update_bytes += resource_bytes;
+-        return refresh->view.Get();
 +    if (!state.window_clip_type) {
 +        clip = rectangles[0];
 +        for (uint32_t rectangle = 1; rectangle < count; rectangle++) {
@@ -32294,7 +32487,30 @@ index f031faf..575d526 100644
 +            clip.right = std::max(clip.right, rectangles[rectangle].right);
 +            clip.bottom = std::max(clip.bottom, rectangles[rectangle].bottom);
 +        }
-+    }
+     }
+-    D3D11_TEXTURE2D_DESC description = {};
+-    description.Width = binding.width; description.Height = binding.height;
+-    description.MipLevels = levels; description.ArraySize = faces; description.Format = format;
+-    description.MiscFlags = binding.cube ? D3D11_RESOURCE_MISC_TEXTURECUBE : 0;
+-    description.SampleDesc.Count = 1; description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+-    ComPtr<ID3D11Texture2D> texture;
+-    CachedTexture entry = {};
+-    entry.source = binding.source; entry.width = binding.width; entry.height = binding.height; entry.format = binding.format;
+-    entry.pitch = binding.pitch; entry.linear = binding.linear; entry.face_stride = binding.face_stride;
+-    entry.cube = binding.cube;
+-    entry.depth = binding.depth;
+-    entry.mip_levels = levels; entry.bytes = resource_bytes;
+-    entry.validated_serial = s_texture_validate_serial;
+-    if (binding.depth) {
+-        D3D11_TEXTURE3D_DESC volume_description = {};
+-        volume_description.Width = binding.width; volume_description.Height = binding.height;
+-        volume_description.Depth = binding.depth; volume_description.MipLevels = levels;
+-        volume_description.Format = format; volume_description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+-        ComPtr<ID3D11Texture3D> volume;
+-        if (FAILED(device->CreateTexture3D(&volume_description, data.data(), &volume)) ||
+-            FAILED(device->CreateShaderResourceView(volume.Get(), nullptr, &entry.view))) {
+-            gpu_timing.texture_create_failures++;
+-            return nullptr;
 +}
 +
 +static bool clear_target_rectangle(const Nv2aGpuDraw &state, Surface *surface, DepthSurface *depth,
@@ -32326,7 +32542,11 @@ index f031faf..575d526 100644
 +            std::fprintf(stderr, "[GPU-D3D11] rectangle clear shader compile: 0x%08X %s\n",
 +                         (unsigned)result, errors ? (const char *)errors->GetBufferPointer() : "");
 +            return false;
-+        }
+         }
+-    } else if (FAILED(device->CreateTexture2D(&description, data.data(), &texture)) ||
+-        FAILED(device->CreateShaderResourceView(texture.Get(), nullptr, &entry.view))) {
+-        gpu_timing.texture_create_failures++;
+-        return nullptr;
 +        if (!target_operation_succeeded("rectangle clear", "create vertex shader",
 +                device->CreateVertexShader(vertex->GetBufferPointer(), vertex->GetBufferSize(), nullptr, &created.vertex)) ||
 +            !target_operation_succeeded("rectangle clear", "create pixel shader",
@@ -32349,7 +32569,7 @@ index f031faf..575d526 100644
 +            blend.RenderTarget[0].BlendOp = blend.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
 +            if (!target_operation_succeeded("rectangle clear", "create blend state",
 +                    device->CreateBlendState(&blend, &created.blend[index]))) return false;
-         }
++        }
 +        for (uint32_t index = 0; index < 4; index++) {
 +            D3D11_DEPTH_STENCIL_DESC description = {};
 +            description.DepthEnable = (index & 1u) != 0;
@@ -32437,15 +32657,42 @@ index f031faf..575d526 100644
 +            geometry_cache_bytes -= it->second.bytes;
 +            it = geometry_cache.erase(it);
 +        } else ++it;
-+    }
+     }
+-    gpu_timing.texture_created++;
+-    entry.source_snapshot.assign(binding.source, binding.source + binding.source_bytes);
+-    entry.bytes += entry.source_snapshot.size();
+-    uint64_t cache_bytes = entry.bytes;
+-    for (const auto &cached : textures) cache_bytes += cached.bytes;
+-    while (!textures.empty() && (textures.size() >= 1024 || cache_bytes > 256ull * 1024 * 1024)) {
+-        cache_bytes -= textures.front().bytes;
+-        textures.erase(textures.begin());
+-        gpu_timing.texture_evicted++;
 +    if (geometry_cache.size() >= kGeometryCacheEntries || geometry_cache_bytes >= kGeometryCacheBytes) {
 +        geometry_cache.clear();
 +        geometry_cache_bytes = 0;
-+    }
-+}
-+
+     }
+-    textures.push_back(std::move(entry));
+-    texture_index_count = (size_t)-1;
+-    gpu_timing.texture_cache_entries = textures.size();
+-    gpu_timing.texture_cache_bytes = cache_bytes;
+-    return textures.back().view.Get();
+ }
+ 
+-static D3D11_BLEND blend_factor(uint32_t value, bool alpha)
 +extern "C" int nv2a_gpu_geometry_find(uint64_t key, uint32_t *count, uint32_t *index_count)
-+{
+ {
+-    switch (value) {
+-    case 0: return D3D11_BLEND_ZERO; case 1: return D3D11_BLEND_ONE;
+-    case 0x300: return alpha ? D3D11_BLEND_SRC_ALPHA : D3D11_BLEND_SRC_COLOR;
+-    case 0x301: return alpha ? D3D11_BLEND_INV_SRC_ALPHA : D3D11_BLEND_INV_SRC_COLOR;
+-    case 0x302: return D3D11_BLEND_SRC_ALPHA; case 0x303: return D3D11_BLEND_INV_SRC_ALPHA;
+-    case 0x304: return D3D11_BLEND_DEST_ALPHA; case 0x305: return D3D11_BLEND_INV_DEST_ALPHA;
+-    case 0x306: return alpha ? D3D11_BLEND_DEST_ALPHA : D3D11_BLEND_DEST_COLOR;
+-    case 0x307: return alpha ? D3D11_BLEND_INV_DEST_ALPHA : D3D11_BLEND_INV_DEST_COLOR;
+-    case 0x308: return alpha ? D3D11_BLEND_ONE : D3D11_BLEND_SRC_ALPHA_SAT;
+-    case 0x8001: return D3D11_BLEND_BLEND_FACTOR; case 0x8002: return D3D11_BLEND_INV_BLEND_FACTOR;
+-    default: return (D3D11_BLEND)0;
+-    }
 +    auto it = geometry_cache.find(key);
 +    geometry_clock++;
 +    if (it == geometry_cache.end()) return 0;
@@ -32453,10 +32700,27 @@ index f031faf..575d526 100644
 +    *count = it->second.count;
 +    *index_count = it->second.index_count;
 +    return 1;
-+}
-+
+ }
+ 
+-static bool make_blend(const Nv2aGpuDraw &state, ComPtr<ID3D11BlendState> &result)
 +extern "C" void nv2a_gpu_geometry_hint(uint64_t key, int mode)
-+{
+ {
+-    D3D11_BLEND_DESC description = {};
+-    auto &target = description.RenderTarget[0];
+-    target.BlendEnable = state.blend_enable != 0;
+-    target.RenderTargetWriteMask = ((state.color_mask & 0x10000) ? D3D11_COLOR_WRITE_ENABLE_RED : 0) |
+-        ((state.color_mask & 0x100) ? D3D11_COLOR_WRITE_ENABLE_GREEN : 0) |
+-        ((state.color_mask & 1) ? D3D11_COLOR_WRITE_ENABLE_BLUE : 0) |
+-        ((state.color_mask & 0x1000000) ? D3D11_COLOR_WRITE_ENABLE_ALPHA : 0);
+-    target.SrcBlend = blend_factor(state.blend_source, false); target.DestBlend = blend_factor(state.blend_destination, false);
+-    target.SrcBlendAlpha = blend_factor(state.blend_source, true); target.DestBlendAlpha = blend_factor(state.blend_destination, true);
+-    switch (state.blend_equation) {
+-    case 0x8006: target.BlendOp = D3D11_BLEND_OP_ADD; break;
+-    case 0x800A: target.BlendOp = D3D11_BLEND_OP_SUBTRACT; break;
+-    case 0x800B: target.BlendOp = D3D11_BLEND_OP_REV_SUBTRACT; break;
+-    case 0x8007: target.BlendOp = D3D11_BLEND_OP_MIN; break;
+-    case 0x8008: target.BlendOp = D3D11_BLEND_OP_MAX; break;
+-    default: if (state.blend_enable) return false; target.BlendOp = D3D11_BLEND_OP_ADD;
 +    geometry_hint_key = key;
 +    geometry_hint_mode = mode;
 +}
@@ -32564,17 +32828,14 @@ index f031faf..575d526 100644
 +        taa_setting.compare_exchange_strong(expected, setting);
 +        setting = taa_setting.load();
      }
--    if (refresh) {
--        ComPtr<ID3D11Resource> resource;
--        refresh->view->GetResource(&resource);
--        for (uint32_t subresource = 0; subresource < faces * levels; subresource++)
--            context->UpdateSubresource(resource.Get(), subresource, nullptr,
--                                      data[subresource].pSysMem, data[subresource].SysMemPitch, data[subresource].SysMemSlicePitch);
--        refresh->source_snapshot.assign(binding.source, binding.source + binding.source_bytes);
--        refresh->validated_serial = s_texture_validate_serial;
--        gpu_timing.texture_updated++;
--        gpu_timing.texture_update_bytes += resource_bytes;
--        return refresh->view.Get();
+-    if (state.blend_enable && (!target.SrcBlend || !target.DestBlend)) return false;
+-    if (!state.blend_enable) target.SrcBlend = target.DestBlend = target.SrcBlendAlpha = target.DestBlendAlpha = D3D11_BLEND_ONE;
+-    target.BlendOpAlpha = target.BlendOp;
+-    const std::array<uint32_t,7> key = {(uint32_t)target.BlendEnable, (uint32_t)target.SrcBlend,
+-        (uint32_t)target.DestBlend, (uint32_t)target.SrcBlendAlpha, (uint32_t)target.DestBlendAlpha,
+-        (uint32_t)target.BlendOp, target.RenderTargetWriteMask};
+-    for (const auto &variant : blend_variants) {
+-        if (variant.key == key) { result = variant.state; return true; }
 +    return setting > 0 && context1 && !taa.failed;
 +}
 +
@@ -32690,35 +32951,29 @@ index f031faf..575d526 100644
 +                     (unsigned long long)call.frame, at_names[call.at < 3 ? call.at : 0], call.reset, call.evaluated,
 +                     (unsigned long long)call.draws, (unsigned long long)call.ms);
      }
--    D3D11_TEXTURE2D_DESC description = {};
--    description.Width = binding.width; description.Height = binding.height;
--    description.MipLevels = levels; description.ArraySize = faces; description.Format = format;
--    description.MiscFlags = binding.cube ? D3D11_RESOURCE_MISC_TEXTURECUBE : 0;
--    description.SampleDesc.Count = 1; description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
--    ComPtr<ID3D11Texture2D> texture;
--    CachedTexture entry = {};
--    entry.source = binding.source; entry.width = binding.width; entry.height = binding.height; entry.format = binding.format;
--    entry.pitch = binding.pitch; entry.linear = binding.linear; entry.face_stride = binding.face_stride;
--    entry.cube = binding.cube;
--    entry.depth = binding.depth;
--    entry.mip_levels = levels; entry.bytes = resource_bytes;
--    entry.validated_serial = s_texture_validate_serial;
--    if (binding.depth) {
--        D3D11_TEXTURE3D_DESC volume_description = {};
--        volume_description.Width = binding.width; volume_description.Height = binding.height;
--        volume_description.Depth = binding.depth; volume_description.MipLevels = levels;
--        volume_description.Format = format; volume_description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
--        ComPtr<ID3D11Texture3D> volume;
--        if (FAILED(device->CreateTexture3D(&volume_description, data.data(), &volume)) ||
--            FAILED(device->CreateShaderResourceView(volume.Get(), nullptr, &entry.view))) {
--            gpu_timing.texture_create_failures++;
+-    if (FAILED(device->CreateBlendState(&description, &result))) return false;
+-    gpu_timing.blend_created++;
+-    if (blend_variants.size() >= 128) blend_variants.erase(blend_variants.begin());
+-    blend_variants.push_back({key, result});
+-    return true;
 +    std::fflush(stderr);
-+}
-+
+ }
+ 
+-static D3D11_STENCIL_OP stencil_operation(uint32_t operation)
 +/* Loads the bridge and starts NVIDIA's runtime: about 3 s, most of it NGX's
 + * own start-up (its models from disk). Stores dlss.state. */
 +static bool dlss_load()
-+{
+ {
+-    switch (operation) {
+-    case 0x1E00: return D3D11_STENCIL_OP_KEEP;
+-    case 0: return D3D11_STENCIL_OP_ZERO;
+-    case 0x1E01: return D3D11_STENCIL_OP_REPLACE;
+-    case 0x1E02: return D3D11_STENCIL_OP_INCR_SAT;
+-    case 0x1E03: return D3D11_STENCIL_OP_DECR_SAT;
+-    case 0x150A: return D3D11_STENCIL_OP_INVERT;
+-    case 0x8507: return D3D11_STENCIL_OP_INCR;
+-    case 0x8508: return D3D11_STENCIL_OP_DECR;
+-    default: return (D3D11_STENCIL_OP)0;
 +    ULONGLONG started = GetTickCount64();
 +    bool ready = [&]() -> bool {
 +        /* On the Direct3D 12 and Vulkan renderers the bridge records DLSS on
@@ -32807,29 +33062,10 @@ index f031faf..575d526 100644
 +        if (FAILED(device->CreateTexture2D(&description, nullptr, &texture)) ||
 +            FAILED(device->CreateRenderTargetView(texture.Get(), nullptr, &texture_target))) {
 +            texture.Reset(); texture_target.Reset();
-             return nullptr;
-         }
--    } else if (FAILED(device->CreateTexture2D(&description, data.data(), &texture)) ||
--        FAILED(device->CreateShaderResourceView(texture.Get(), nullptr, &entry.view))) {
--        gpu_timing.texture_create_failures++;
--        return nullptr;
++            return nullptr;
++        }
 +        texture_width = width; texture_height = height;
      }
--    gpu_timing.texture_created++;
--    entry.source_snapshot.assign(binding.source, binding.source + binding.source_bytes);
--    entry.bytes += entry.source_snapshot.size();
--    uint64_t cache_bytes = entry.bytes;
--    for (const auto &cached : textures) cache_bytes += cached.bytes;
--    while (!textures.empty() && (textures.size() >= 1024 || cache_bytes > 256ull * 1024 * 1024)) {
--        cache_bytes -= textures.front().bytes;
--        textures.erase(textures.begin());
--        gpu_timing.texture_evicted++;
--    }
--    textures.push_back(std::move(entry));
--    texture_index_count = (size_t)-1;
--    gpu_timing.texture_cache_entries = textures.size();
--    gpu_timing.texture_cache_bytes = cache_bytes;
--    return textures.back().view.Get();
 +    ID3D11ShaderResourceView *none[4] = {};
 +    context->PSSetShaderResources(0, 4, none);
 +    ID3D11RenderTargetView *target = texture_target.Get();
@@ -32853,21 +33089,16 @@ index f031faf..575d526 100644
 +    return texture.Get();
  }
  
--static D3D11_BLEND blend_factor(uint32_t value, bool alpha)
+-static D3D11_TEXTURE_ADDRESS_MODE texture_address(uint32_t address)
 +/* The scene's depth as R32_FLOAT, the size of the scene, within 0..1. */
 +static ID3D11Texture2D *dlss_depth(ID3D11ShaderResourceView *source, UINT width, UINT height)
  {
--    switch (value) {
--    case 0: return D3D11_BLEND_ZERO; case 1: return D3D11_BLEND_ONE;
--    case 0x300: return alpha ? D3D11_BLEND_SRC_ALPHA : D3D11_BLEND_SRC_COLOR;
--    case 0x301: return alpha ? D3D11_BLEND_INV_SRC_ALPHA : D3D11_BLEND_INV_SRC_COLOR;
--    case 0x302: return D3D11_BLEND_SRC_ALPHA; case 0x303: return D3D11_BLEND_INV_SRC_ALPHA;
--    case 0x304: return D3D11_BLEND_DEST_ALPHA; case 0x305: return D3D11_BLEND_INV_DEST_ALPHA;
--    case 0x306: return alpha ? D3D11_BLEND_DEST_ALPHA : D3D11_BLEND_DEST_COLOR;
--    case 0x307: return alpha ? D3D11_BLEND_INV_DEST_ALPHA : D3D11_BLEND_INV_DEST_COLOR;
--    case 0x308: return alpha ? D3D11_BLEND_ONE : D3D11_BLEND_SRC_ALPHA_SAT;
--    case 0x8001: return D3D11_BLEND_BLEND_FACTOR; case 0x8002: return D3D11_BLEND_INV_BLEND_FACTOR;
--    default: return (D3D11_BLEND)0;
+-    switch (address) {
+-    case 0: case 3: return D3D11_TEXTURE_ADDRESS_CLAMP;
+-    case 1: return D3D11_TEXTURE_ADDRESS_WRAP;
+-    case 2: return D3D11_TEXTURE_ADDRESS_MIRROR;
+-    case 4: case 5: return D3D11_TEXTURE_ADDRESS_BORDER;
+-    default: return (D3D11_TEXTURE_ADDRESS_MODE)0;
 +    return dlss_copy_pass(source, 3, dlss.depth_copy.Get(), dlss.depth, dlss.depth_target, dlss.depth_width,
 +                          dlss.depth_height, DXGI_FORMAT_R32_FLOAT, width, height);
 +}
@@ -32917,25 +33148,30 @@ index f031faf..575d526 100644
 +    return hash;
  }
  
--static bool make_blend(const Nv2aGpuDraw &state, ComPtr<ID3D11BlendState> &result)
+-static bool make_sampler(const Nv2aGpuTexture &binding, ComPtr<ID3D11SamplerState> &result)
 +static float taa_projection_distance(const float *before, const float (*now)[4], int projection)
  {
--    D3D11_BLEND_DESC description = {};
--    auto &target = description.RenderTarget[0];
--    target.BlendEnable = state.blend_enable != 0;
--    target.RenderTargetWriteMask = ((state.color_mask & 0x10000) ? D3D11_COLOR_WRITE_ENABLE_RED : 0) |
--        ((state.color_mask & 0x100) ? D3D11_COLOR_WRITE_ENABLE_GREEN : 0) |
--        ((state.color_mask & 1) ? D3D11_COLOR_WRITE_ENABLE_BLUE : 0) |
--        ((state.color_mask & 0x1000000) ? D3D11_COLOR_WRITE_ENABLE_ALPHA : 0);
--    target.SrcBlend = blend_factor(state.blend_source, false); target.DestBlend = blend_factor(state.blend_destination, false);
--    target.SrcBlendAlpha = blend_factor(state.blend_source, true); target.DestBlendAlpha = blend_factor(state.blend_destination, true);
--    switch (state.blend_equation) {
--    case 0x8006: target.BlendOp = D3D11_BLEND_OP_ADD; break;
--    case 0x800A: target.BlendOp = D3D11_BLEND_OP_SUBTRACT; break;
--    case 0x800B: target.BlendOp = D3D11_BLEND_OP_REV_SUBTRACT; break;
--    case 0x8007: target.BlendOp = D3D11_BLEND_OP_MIN; break;
--    case 0x8008: target.BlendOp = D3D11_BLEND_OP_MAX; break;
--    default: if (state.blend_enable) return false; target.BlendOp = D3D11_BLEND_OP_ADD;
+-    uint32_t minimum = (binding.filter >> 16) & 255u, maximum = (binding.filter >> 24) & 15u;
+-    if (!minimum) minimum = 1;
+-    if (!maximum) maximum = 1;
+-    if (minimum > 6 || maximum > 2) return false;
+-    D3D11_SAMPLER_DESC description = {};
+-    description.AddressU = texture_address(binding.address_u);
+-    description.AddressV = texture_address(binding.address_v);
+-    description.AddressW = texture_address(binding.address_w);
+-    if (!description.AddressU || !description.AddressV || !description.AddressW) return false;
+-    description.Filter = (D3D11_FILTER)D3D11_ENCODE_BASIC_FILTER(
+-        minimum == 2 || minimum == 4 || minimum == 6 ? D3D11_FILTER_TYPE_LINEAR : D3D11_FILTER_TYPE_POINT,
+-        maximum == 2 ? D3D11_FILTER_TYPE_LINEAR : D3D11_FILTER_TYPE_POINT,
+-        minimum >= 5 ? D3D11_FILTER_TYPE_LINEAR : D3D11_FILTER_TYPE_POINT, D3D11_FILTER_REDUCTION_TYPE_STANDARD);
+-    int32_t bias = (int32_t)(binding.filter & 0x1FFFu);
+-    if (bias & 0x1000) bias -= 0x2000;
+-    description.MipLODBias = (float)bias / 256.0f;
+-    if (description.MipLODBias > D3D11_MIP_LOD_BIAS_MAX) return false;
+-    description.MaxAnisotropy = binding.control0_valid ? 1u << ((binding.control0 >> 4) & 3u) : 1u;
+-    if (description.MaxAnisotropy > 1) {
+-        if (maximum != 2 || (minimum != 2 && minimum != 6)) return false;
+-        description.Filter = D3D11_FILTER_ANISOTROPIC;
 +    float distance = 0.0f;
 +    for (int row = projection; row < projection + 4; row++)
 +        for (int column = 0; column < 4; column++) distance += std::fabs(before[row * 4 + column] - now[row][column]);
@@ -32953,14 +33189,14 @@ index f031faf..575d526 100644
 +        uint32_t tag[2] = {state.fixed_transform, state.skin_mode};
 +        program = taa_mix(program, tag, sizeof tag);
      }
--    if (state.blend_enable && (!target.SrcBlend || !target.DestBlend)) return false;
--    if (!state.blend_enable) target.SrcBlend = target.DestBlend = target.SrcBlendAlpha = target.DestBlendAlpha = D3D11_BLEND_ONE;
--    target.BlendOpAlpha = target.BlendOp;
--    const std::array<uint32_t,7> key = {(uint32_t)target.BlendEnable, (uint32_t)target.SrcBlend,
--        (uint32_t)target.DestBlend, (uint32_t)target.SrcBlendAlpha, (uint32_t)target.DestBlendAlpha,
--        (uint32_t)target.BlendOp, target.RenderTargetWriteMask};
--    for (const auto &variant : blend_variants) {
--        if (variant.key == key) { result = variant.state; return true; }
+-    description.ComparisonFunc = D3D11_COMPARISON_ALWAYS;
+-    description.MaxLOD = D3D11_FLOAT32_MAX;
+-    if (minimum <= 2) {
+-        description.MinLOD = description.MaxLOD = 0;
+-    } else if (binding.control0_valid) {
+-        description.MinLOD = (float)((binding.control0 >> 18) & 0xFFFu) / 256.0f;
+-        description.MaxLOD = (float)((binding.control0 >> 6) & 0xFFFu) / 256.0f;
+-        if (description.MinLOD > description.MaxLOD) return false;
 +    uint64_t draw = program;
 +    uint32_t shape[2] = {count, state.indices ? state.index_count : 0u};
 +    draw = taa_mix(draw, shape, sizeof shape);
@@ -33000,10 +33236,18 @@ index f031faf..575d526 100644
 +            taa_frame.by_program++;
 +        } else taa_frame.unmatched++;
      }
--    if (FAILED(device->CreateBlendState(&description, &result))) return false;
--    gpu_timing.blend_created++;
--    if (blend_variants.size() >= 128) blend_variants.erase(blend_variants.begin());
--    blend_variants.push_back({key, result});
+-    nv_cpu_unpack_argb(binding.border_color, description.BorderColor);
+-    std::array<uint32_t,9> key = {(uint32_t)description.Filter, (uint32_t)description.AddressU,
+-        (uint32_t)description.AddressV, (uint32_t)description.AddressW, binding.filter & 0x1FFFu,
+-        minimum > 2 && binding.control0_valid ? (binding.control0 >> 18) & 0xFFFu : 0,
+-        minimum <= 2 ? 0 : binding.control0_valid ? (binding.control0 >> 6) & 0xFFFu : UINT32_MAX,
+-        binding.border_color, description.MaxAnisotropy};
+-    for (const auto &entry : sampler_cache)
+-        if (entry.key == key) { result = entry.state; return true; }
+-    if (FAILED(device->CreateSamplerState(&description, &result))) return false;
+-    if (sampler_cache.size() >= 256) sampler_cache.clear();
+-    sampler_cache.push_back({key, result});
+-    gpu_timing.sampler_created++;
 -    return true;
 +    auto &pool = taa_motion.pool[now];
 +    if (pool.size() < 16384) {
@@ -33016,37 +33260,44 @@ index f031faf..575d526 100644
 +    return previous;
  }
  
--static D3D11_STENCIL_OP stencil_operation(uint32_t operation)
+-static bool make_rasterizer(const Nv2aGpuDraw &state, ComPtr<ID3D11RasterizerState> &result)
 +static void taa_release()
  {
--    switch (operation) {
--    case 0x1E00: return D3D11_STENCIL_OP_KEEP;
--    case 0: return D3D11_STENCIL_OP_ZERO;
--    case 0x1E01: return D3D11_STENCIL_OP_REPLACE;
--    case 0x1E02: return D3D11_STENCIL_OP_INCR_SAT;
--    case 0x1E03: return D3D11_STENCIL_OP_DECR_SAT;
--    case 0x150A: return D3D11_STENCIL_OP_INVERT;
--    case 0x8507: return D3D11_STENCIL_OP_INCR;
--    case 0x8508: return D3D11_STENCIL_OP_DECR;
--    default: return (D3D11_STENCIL_OP)0;
+-    uint32_t front = state.front_face ? state.front_face : 0x900;
+-    uint32_t front_fill = state.polygon_front ? state.polygon_front : 0x1B02;
+-    uint32_t back_fill = state.polygon_back ? state.polygon_back : 0x1B02;
+-    if (front != 0x900 && front != 0x901) return false;
+-    D3D11_RASTERIZER_DESC description = {};
+-    description.CullMode = D3D11_CULL_NONE;
+-    if (state.cull_enable && state.topology == NV2A_GPU_TOPOLOGY_TRIANGLES) {
+-        switch (state.cull_face) {
+-        case 0x404: description.CullMode = D3D11_CULL_FRONT; break;
+-        case 0x405: description.CullMode = D3D11_CULL_BACK; break;
+-        case 0x408: break;
+-        default: return false;
+-        }
 +    taa.motion.Reset(); taa.motion_target.Reset(); taa.motion_view.Reset();
 +    taa.motion_width = taa.motion_height = taa.motion_samples = 0;
 +    for (int index = 0; index < 2; index++) {
 +        taa.history[index].Reset(); taa.history_target[index].Reset(); taa.history_view[index].Reset();
      }
+-    if (state.topology != NV2A_GPU_TOPOLOGY_TRIANGLES) front_fill = back_fill = 0x1B02;
+-    uint32_t fill = description.CullMode == D3D11_CULL_FRONT ? back_fill : front_fill;
+-    if (description.CullMode == D3D11_CULL_NONE && front_fill != back_fill && !(state.cull_enable && state.cull_face == 0x408)) return false;
+-    if (fill != 0x1B01 && fill != 0x1B02) return false;
+-    description.FillMode = fill == 0x1B01 ? D3D11_FILL_WIREFRAME : D3D11_FILL_SOLID;
+-    description.FrontCounterClockwise = front == 0x901;
+-    description.ScissorEnable = TRUE; description.DepthClipEnable = FALSE;
+-    uint32_t key = ((uint32_t)description.CullMode - 1) * 4 + (description.FrontCounterClockwise ? 2u : 0u) + (fill == 0x1B01 ? 1u : 0u);
+-    auto &entry = raster_states[key];
+-    if (!entry && FAILED(device->CreateRasterizerState(&description, &entry))) return false;
+-    result = entry;
 +    taa.history_width = taa.history_height = 0;
 +    taa.input.Reset(); taa.input_view.Reset();
- }
- 
--static D3D11_TEXTURE_ADDRESS_MODE texture_address(uint32_t address)
++}
++
 +static bool taa_pipeline()
- {
--    switch (address) {
--    case 0: case 3: return D3D11_TEXTURE_ADDRESS_CLAMP;
--    case 1: return D3D11_TEXTURE_ADDRESS_WRAP;
--    case 2: return D3D11_TEXTURE_ADDRESS_MIRROR;
--    case 4: case 5: return D3D11_TEXTURE_ADDRESS_BORDER;
--    default: return (D3D11_TEXTURE_ADDRESS_MODE)0;
++{
 +    if (taa.failed) return false;
 +    if (taa.vertex) return true;
 +    static const char text[] =
@@ -33206,36 +33457,14 @@ index f031faf..575d526 100644
 +        taa.failed = true;
 +        taa.vertex.Reset();
 +        return false;
-     }
++    }
 +    std::fprintf(stderr, "[TAA] on\n");
 +    return true;
- }
- 
--static bool make_sampler(const Nv2aGpuTexture &binding, ComPtr<ID3D11SamplerState> &result)
++}
++
 +/* The motion target for a scene of this size and sample count, cleared once a frame. */
 +static bool taa_motion_target(UINT width, UINT height, UINT samples)
- {
--    uint32_t minimum = (binding.filter >> 16) & 255u, maximum = (binding.filter >> 24) & 15u;
--    if (!minimum) minimum = 1;
--    if (!maximum) maximum = 1;
--    if (minimum > 6 || maximum > 2) return false;
--    D3D11_SAMPLER_DESC description = {};
--    description.AddressU = texture_address(binding.address_u);
--    description.AddressV = texture_address(binding.address_v);
--    description.AddressW = texture_address(binding.address_w);
--    if (!description.AddressU || !description.AddressV || !description.AddressW) return false;
--    description.Filter = (D3D11_FILTER)D3D11_ENCODE_BASIC_FILTER(
--        minimum == 2 || minimum == 4 || minimum == 6 ? D3D11_FILTER_TYPE_LINEAR : D3D11_FILTER_TYPE_POINT,
--        maximum == 2 ? D3D11_FILTER_TYPE_LINEAR : D3D11_FILTER_TYPE_POINT,
--        minimum >= 5 ? D3D11_FILTER_TYPE_LINEAR : D3D11_FILTER_TYPE_POINT, D3D11_FILTER_REDUCTION_TYPE_STANDARD);
--    int32_t bias = (int32_t)(binding.filter & 0x1FFFu);
--    if (bias & 0x1000) bias -= 0x2000;
--    description.MipLODBias = (float)bias / 256.0f;
--    if (description.MipLODBias > D3D11_MIP_LOD_BIAS_MAX) return false;
--    description.MaxAnisotropy = binding.control0_valid ? 1u << ((binding.control0 >> 4) & 3u) : 1u;
--    if (description.MaxAnisotropy > 1) {
--        if (maximum != 2 || (minimum != 2 && minimum != 6)) return false;
--        description.Filter = D3D11_FILTER_ANISOTROPIC;
++{
 +    if (taa.motion && taa.motion_width == width && taa.motion_height == height && taa.motion_samples == samples)
 +        return true;
 +    taa.motion.Reset(); taa.motion_target.Reset(); taa.motion_view.Reset();
@@ -33251,39 +33480,22 @@ index f031faf..575d526 100644
 +        std::fprintf(stderr, "[TAA] motion target %ux%u x%u could not be made\n", width, height, samples);
 +        taa.motion.Reset(); taa.motion_target.Reset(); taa.motion_view.Reset();
 +        return false;
-     }
--    description.ComparisonFunc = D3D11_COMPARISON_ALWAYS;
--    description.MaxLOD = D3D11_FLOAT32_MAX;
--    if (minimum <= 2) {
--        description.MinLOD = description.MaxLOD = 0;
--    } else if (binding.control0_valid) {
--        description.MinLOD = (float)((binding.control0 >> 18) & 0xFFFu) / 256.0f;
--        description.MaxLOD = (float)((binding.control0 >> 6) & 0xFFFu) / 256.0f;
--        if (description.MinLOD > description.MaxLOD) return false;
++    }
 +    taa.motion_width = width; taa.motion_height = height; taa.motion_samples = samples;
-+    return true;
-+}
-+
+     return true;
+ }
+ 
+-static bool rectangle_contains(const D3D11_RECT &outer, const D3D11_RECT &inner)
 +static bool taa_history(UINT width, UINT height, bool &fresh)
-+{
+ {
+-    return outer.left <= inner.left && outer.top <= inner.top &&
+-           outer.right >= inner.right && outer.bottom >= inner.bottom;
 +    fresh = false;
 +    if (taa.history[0] && taa.history_width == width && taa.history_height == height) return true;
 +    fresh = true;
 +    for (int index = 0; index < 2; index++) {
 +        taa.history[index].Reset(); taa.history_target[index].Reset(); taa.history_view[index].Reset();
-     }
--    nv_cpu_unpack_argb(binding.border_color, description.BorderColor);
--    std::array<uint32_t,9> key = {(uint32_t)description.Filter, (uint32_t)description.AddressU,
--        (uint32_t)description.AddressV, (uint32_t)description.AddressW, binding.filter & 0x1FFFu,
--        minimum > 2 && binding.control0_valid ? (binding.control0 >> 18) & 0xFFFu : 0,
--        minimum <= 2 ? 0 : binding.control0_valid ? (binding.control0 >> 6) & 0xFFFu : UINT32_MAX,
--        binding.border_color, description.MaxAnisotropy};
--    for (const auto &entry : sampler_cache)
--        if (entry.key == key) { result = entry.state; return true; }
--    if (FAILED(device->CreateSamplerState(&description, &result))) return false;
--    if (sampler_cache.size() >= 256) sampler_cache.clear();
--    sampler_cache.push_back({key, result});
--    gpu_timing.sampler_created++;
++    }
 +    taa.history_width = taa.history_height = 0;
 +    D3D11_TEXTURE2D_DESC description = {};
 +    description.Width = width; description.Height = height;
@@ -33302,93 +33514,15 @@ index f031faf..575d526 100644
 +            return false;
 +        }
 +    taa.history_width = width; taa.history_height = height;
-     return true;
++    return true;
  }
  
--static bool make_rasterizer(const Nv2aGpuDraw &state, ComPtr<ID3D11RasterizerState> &result)
+-static void configure_window_clip(const Nv2aGpuDraw &state, Constants &constants, D3D11_RECT &clip)
 +/* A 3D draw into the scene: its jitter and previous constants. Returns
 + * whether it is one (constants.taa set, *previous the constants or null). */
 +static bool taa_scene_draw(Surface &surface, const Nv2aGpuDraw &state, const Nv2aGpuVertex *vertices, uint32_t count,
 +                           int geometry_mode, uint64_t geometry_key, int projection, Constants &constants,
 +                           float viewport_width, float viewport_height, const float (*&previous)[4])
- {
--    uint32_t front = state.front_face ? state.front_face : 0x900;
--    uint32_t front_fill = state.polygon_front ? state.polygon_front : 0x1B02;
--    uint32_t back_fill = state.polygon_back ? state.polygon_back : 0x1B02;
--    if (front != 0x900 && front != 0x901) return false;
--    D3D11_RASTERIZER_DESC description = {};
--    description.CullMode = D3D11_CULL_NONE;
--    if (state.cull_enable && state.topology == NV2A_GPU_TOPOLOGY_TRIANGLES) {
--        switch (state.cull_face) {
--        case 0x404: description.CullMode = D3D11_CULL_FRONT; break;
--        case 0x405: description.CullMode = D3D11_CULL_BACK; break;
--        case 0x408: break;
--        default: return false;
-+    previous = nullptr;
-+    if (taa_frame.resolved) { taa_frame.late_3d++; return false; }
-+    if (taa_frame.scene && taa_frame.scene != surface.memory) return false;
-+    if (!taa_frame.scene) {
-+        if (!taa_pipeline()) return false;
-+        taa_frame.scene = surface.memory;
-+        taa_frame.pending = true;
-+        UINT samples = surface.ms_texture ? (UINT)msaa_samples : 1u;
-+        taa_frame.motion_ready = taa_motion_target(surface.texture_width, surface.texture_height, samples);
-+        if (taa_frame.motion_ready) {
-+            const float zero[4] = {};
-+            context->ClearRenderTargetView(taa.motion_target.Get(), zero);
-         }
-     }
--    if (state.topology != NV2A_GPU_TOPOLOGY_TRIANGLES) front_fill = back_fill = 0x1B02;
--    uint32_t fill = description.CullMode == D3D11_CULL_FRONT ? back_fill : front_fill;
--    if (description.CullMode == D3D11_CULL_NONE && front_fill != back_fill && !(state.cull_enable && state.cull_face == 0x408)) return false;
--    if (fill != 0x1B01 && fill != 0x1B02) return false;
--    description.FillMode = fill == 0x1B01 ? D3D11_FILL_WIREFRAME : D3D11_FILL_SOLID;
--    description.FrontCounterClockwise = front == 0x901;
--    description.ScissorEnable = TRUE; description.DepthClipEnable = FALSE;
--    uint32_t key = ((uint32_t)description.CullMode - 1) * 4 + (description.FrontCounterClockwise ? 2u : 0u) + (fill == 0x1B01 ? 1u : 0u);
--    auto &entry = raster_states[key];
--    if (!entry && FAILED(device->CreateRasterizerState(&description, &entry))) return false;
--    result = entry;
-+    taa_frame.draws++;
-+    previous = taa_previous(state, vertices, count, geometry_mode, geometry_key, constants.vertex_constants, projection);
-+    constants.taa[0] = viewport_width > 0 ? taa_frame.jitter[0] * 2.0f / viewport_width : 0.0f;
-+    constants.taa[1] = viewport_height > 0 ? -taa_frame.jitter[1] * 2.0f / viewport_height : 0.0f;
-+    constants.taa[2] = previous ? 1.0f : 0.0f;
-     return true;
- }
- 
--static bool rectangle_contains(const D3D11_RECT &outer, const D3D11_RECT &inner)
-+/* The scene so far, blended with the frames before, written back into it. */
-+static bool dlss_inputs_match(ID3D11Resource *color, ID3D11Resource *depth, ID3D11Resource *motion,
-+                              ID3D11Resource *output, UINT width, UINT height)
- {
--    return outer.left <= inner.left && outer.top <= inner.top &&
--           outer.right >= inner.right && outer.bottom >= inner.bottom;
-+    ID3D11Resource *resources[] = {color, depth, motion, output};
-+    const DXGI_FORMAT formats[] = {DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R32_FLOAT,
-+                                   DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
-+    for (unsigned i = 0; i < 4; i++) {
-+        ComPtr<ID3D11Texture2D> texture;
-+        D3D11_TEXTURE2D_DESC description = {};
-+        ID3D11Resource *resource = resources[i];
-+        UINT binding = i == 3 ? D3D11_BIND_UNORDERED_ACCESS : D3D11_BIND_SHADER_RESOURCE;
-+        if (!resource || FAILED(resource->QueryInterface(IID_PPV_ARGS(&texture)))) return false;
-+        texture->GetDesc(&description);
-+        if (description.Width != width || description.Height != height || description.SampleDesc.Count != 1 ||
-+            description.Format != formats[i] || description.ArraySize != 1 ||
-+            !(description.BindFlags & binding) || description.Usage != D3D11_USAGE_DEFAULT)
-+            return false;
-+    }
-+    return true;
- }
- 
--static void configure_window_clip(const Nv2aGpuDraw &state, Constants &constants, D3D11_RECT &clip)
-+/* Screen-width 3D (double_width_density): asked for by the title
-+ * (nv2a_gpu_set_scene_width), or RECOMP_SCENE_HALF_WIDTH=1 (the older
-+ * RECOMP_DLAA_HALF_WIDTH too). Any anti-aliasing: it was DLAA's alone at
-+ * first. Changing it remakes the targets once, between frames. */
-+static std::atomic<int> scene_half_width_setting{-1};
-+extern "C" void nv2a_gpu_set_scene_width(int screen)
  {
 -    if (!state.window_clip_valid || clip.left >= clip.right || clip.top >= clip.bottom) return;
 -    std::array<D3D11_RECT,8> rectangles = {};
@@ -33410,17 +33544,65 @@ index f031faf..575d526 100644
 -        for (uint32_t previous = 0; previous < count;) {
 -            if (rectangle_contains(region, rectangles[previous])) rectangles[previous] = rectangles[--count];
 -            else previous++;
--        }
++    previous = nullptr;
++    if (taa_frame.resolved) { taa_frame.late_3d++; return false; }
++    if (taa_frame.scene && taa_frame.scene != surface.memory) return false;
++    if (!taa_frame.scene) {
++        if (!taa_pipeline()) return false;
++        taa_frame.scene = surface.memory;
++        taa_frame.pending = true;
++        UINT samples = surface.ms_texture ? (UINT)msaa_samples : 1u;
++        taa_frame.motion_ready = taa_motion_target(surface.texture_width, surface.texture_height, samples);
++        if (taa_frame.motion_ready) {
++            const float zero[4] = {};
++            context->ClearRenderTargetView(taa.motion_target.Get(), zero);
+         }
 -        rectangles[count++] = region;
--    }
+     }
 -    if (!count) {
 -        if (!state.window_clip_type) { clip.right = clip.left; clip.bottom = clip.top; }
 -        return;
--    }
++    taa_frame.draws++;
++    previous = taa_previous(state, vertices, count, geometry_mode, geometry_key, constants.vertex_constants, projection);
++    constants.taa[0] = viewport_width > 0 ? taa_frame.jitter[0] * 2.0f / viewport_width : 0.0f;
++    constants.taa[1] = viewport_height > 0 ? -taa_frame.jitter[1] * 2.0f / viewport_height : 0.0f;
++    constants.taa[2] = previous ? 1.0f : 0.0f;
++    return true;
++}
++
++/* The scene so far, blended with the frames before, written back into it. */
++static bool dlss_inputs_match(ID3D11Resource *color, ID3D11Resource *depth, ID3D11Resource *motion,
++                              ID3D11Resource *output, UINT width, UINT height)
++{
++    ID3D11Resource *resources[] = {color, depth, motion, output};
++    const DXGI_FORMAT formats[] = {DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R32_FLOAT,
++                                   DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
++    for (unsigned i = 0; i < 4; i++) {
++        ComPtr<ID3D11Texture2D> texture;
++        D3D11_TEXTURE2D_DESC description = {};
++        ID3D11Resource *resource = resources[i];
++        UINT binding = i == 3 ? D3D11_BIND_UNORDERED_ACCESS : D3D11_BIND_SHADER_RESOURCE;
++        if (!resource || FAILED(resource->QueryInterface(IID_PPV_ARGS(&texture)))) return false;
++        texture->GetDesc(&description);
++        if (description.Width != width || description.Height != height || description.SampleDesc.Count != 1 ||
++            description.Format != formats[i] || description.ArraySize != 1 ||
++            !(description.BindFlags & binding) || description.Usage != D3D11_USAGE_DEFAULT)
++            return false;
+     }
 -    if (!state.window_clip_type && count == 1) { clip = rectangles[0]; return; }
 -    if (state.window_clip_type && count == 1 && rectangle_contains(rectangles[0], clip)) {
 -        clip.right = clip.left; clip.bottom = clip.top;
 -        return;
++    return true;
++}
++
++/* Screen-width 3D (double_width_density): asked for by the title
++ * (nv2a_gpu_set_scene_width), or RECOMP_SCENE_HALF_WIDTH=1 (the older
++ * RECOMP_DLAA_HALF_WIDTH too). Any anti-aliasing: it was DLAA's alone at
++ * first. Changing it remakes the targets once, between frames. */
++static std::atomic<int> scene_half_width_setting{-1};
++extern "C" void nv2a_gpu_set_scene_width(int screen)
++{
 +    scene_half_width_setting.store(screen ? 1 : 0, std::memory_order_relaxed);
 +}
 +
@@ -33844,7 +34026,7 @@ index f031faf..575d526 100644
      if (state->topology > NV2A_GPU_TOPOLOGY_POINTS) return reject("primitive topology");
      uint32_t primitive_width = state->topology == NV2A_GPU_TOPOLOGY_TRIANGLES ? 3u :
                                 state->topology == NV2A_GPU_TOPOLOGY_LINES ? 2u : 1u;
-@@ -2775,7 +7084,7 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -2775,7 +7097,7 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
          (state->indices && element_count > NV2A_GPU_MAX_INDICES)) return reject("primitive element count");
      if (state->topology == NV2A_GPU_TOPOLOGY_POINTS && state->point_size && state->point_size != 8)
          return reject("non-unit point size");
@@ -33853,7 +34035,19 @@ index f031faf..575d526 100644
          for (uint32_t index = 0; index < state->index_count; index++)
              if (state->indices[index] >= count) return reject("vertex index extent");
      }
-@@ -2856,12 +7165,25 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -2849,19 +7171,35 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+             }
+         }
+     }
+-    ComPtr<ID3D11BlendState> blending;
++    /* The draw's state objects and views are kept from draw to draw: the same
++     * object again (most draws) is then no AddRef and Release, here or in the
++     * Direct3D 12 and Vulkan layers. Every draw sets every one of them. */
++    static ComPtr<ID3D11BlendState> blending;
+     if (!make_blend(*state, blending)) return reject("blend state");
+-    ComPtr<ID3D11RasterizerState> raster_state;
++    static ComPtr<ID3D11RasterizerState> raster_state;
+     if (!make_rasterizer(*state, raster_state)) return reject("culling, front face or polygon fill");
      for (uint32_t vertex = 0; !state->vertex_program && !state->fixed_transform && vertex < count; vertex++)
          if (!nv_cpu_finite(vertices[vertex].position[0]) || !nv_cpu_finite(vertices[vertex].position[1]) ||
              !nv_cpu_finite(vertices[vertex].position[2]) || !nv_cpu_finite(vertices[vertex].position[3])) return 0;
@@ -33881,7 +34075,36 @@ index f031faf..575d526 100644
      D3D11_DEPTH_STENCIL_DESC depth_description = {};
      depth_description.DepthEnable = state->depth_enable != 0;
      depth_description.DepthWriteMask = state->depth_mask ? D3D11_DEPTH_WRITE_MASK_ALL : D3D11_DEPTH_WRITE_MASK_ZERO;
-@@ -2903,8 +7225,27 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -2881,11 +7219,13 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+         depth_description.StencilReadMask, depth_description.StencilWriteMask,
+         (uint32_t)depth_description.FrontFace.StencilFailOp, (uint32_t)depth_description.FrontFace.StencilDepthFailOp,
+         (uint32_t)depth_description.FrontFace.StencilPassOp};
+-    ComPtr<ID3D11DepthStencilState> depth_state;
+-    if (!state->stencil_enable) depth_state = depth_states[depth_key];
++    static ComPtr<ID3D11DepthStencilState> depth_state;
++    ID3D11DepthStencilState *found_depth_state = nullptr;
++    if (!state->stencil_enable) found_depth_state = depth_states[depth_key].Get();
+     else for (const auto &entry : stencil_states)
+-        if (entry.key == stencil_key) { depth_state = entry.state; break; }
+-    if (!depth_state) {
++        if (entry.key == stencil_key) { found_depth_state = entry.state.Get(); break; }
++    if (found_depth_state) depth_state = found_depth_state;
++    else {
+         if (FAILED(device->CreateDepthStencilState(&depth_description, &depth_state))) return 0;
+         if (!state->stencil_enable) depth_states[depth_key] = depth_state;
+         else {
+@@ -2894,8 +7234,8 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+         }
+         gpu_timing.depth_created++;
+     }
+-    std::array<ComPtr<ID3D11ShaderResourceView>,4> views;
+-    std::array<ComPtr<ID3D11SamplerState>,4> samplers;
++    static std::array<ComPtr<ID3D11ShaderResourceView>,4> views;
++    static std::array<ComPtr<ID3D11SamplerState>,4> samplers;
+     uint32_t signed_texture_stages = 0, packed_texture_stages = 0;
+     Constants constants = {};
+     D3D11_RECT clip = {(LONG)std::min(state->clip_x, state->width), (LONG)std::min(state->clip_y, state->height),
+@@ -2903,8 +7243,27 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
                        (LONG)std::min(state->clip_y + state->clip_height, state->height)};
      if (state->topology == NV2A_GPU_TOPOLOGY_TRIANGLES && state->cull_enable && state->cull_face == 0x408) { clip.right = clip.left; clip.bottom = clip.top; }
      configure_window_clip(*state, constants, clip);
@@ -33910,7 +34133,7 @@ index f031faf..575d526 100644
      constants.misc[1] = state->control0;
      constants.misc[2] = state->fixed_transform; constants.misc[3] = state->flat_shading;
      constants.final_input[0] = state->combiners.final_input[0]; constants.final_input[1] = state->combiners.final_input[1];
-@@ -2971,14 +7312,80 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -2971,14 +7330,80 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
              }
          }
      }
@@ -33993,7 +34216,27 @@ index f031faf..575d526 100644
      for (uint32_t stage = 0; stage < 8; stage++) {
          constants.stages[stage][0] = state->combiners.rgb_input[stage]; constants.stages[stage][1] = state->combiners.alpha_input[stage];
          constants.stages[stage][2] = state->combiners.rgb_output[stage]; constants.stages[stage][3] = state->combiners.alpha_output[stage];
-@@ -3052,7 +7459,8 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -3037,7 +7462,11 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+                     return reject("diffuse reflection look-ahead has no color result");
+             }
+         }
+-        if (!nv2a_gpu_texture_mode_samples(mode)) continue;
++        if (!nv2a_gpu_texture_mode_samples(mode)) {
++            views[stage] = nullptr;
++            samplers[stage] = nullptr;
++            continue;
++        }
+         const auto &binding = state->textures[stage];
+         if (binding.disabled || !nv2a_gpu_texture_enabled(&binding)) {
+             /* See gpu_raster_batch: a disabled texture sampled by the shader
+@@ -3046,13 +7475,15 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+             ID3D11ShaderResourceView *white = default_white_view();
+             if (!white) return reject("default white texture");
+             views[stage] = white;
++            samplers[stage] = nullptr;
+             constants.texture_info[stage][0] = 1.0f;
+             constants.texture_info[stage][1] = 1.0f;
+             constants.texture_info[stage][2] = 0.0f;
              constants.texture_info[stage][3] = 0.0f;
              continue;
          }
@@ -34003,7 +34246,7 @@ index f031faf..575d526 100644
              return reject("projective volume texture dimensionality");
          uint32_t sign_mask = binding.filter >> 28;
          uint32_t key_mode = binding.control0_valid ? binding.control0 & 3u : 0;
-@@ -3090,9 +7498,50 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -3090,9 +7521,50 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
              if ((mode == 1 || mode == 2) && vertices[vertex].texture[stage][3] == 0) return reject("zero projective texture coordinate");
          }
          if (!binding.source_bytes) return reject("missing texture data");
@@ -34056,7 +34299,7 @@ index f031faf..575d526 100644
          constants.texture_info[stage][0] = (float)binding.width; constants.texture_info[stage][1] = (float)binding.height; constants.texture_info[stage][2] = (float)binding.linear;
          constants.texture_key[stage][0] = binding.color_key;
          constants.texture_key[stage][1] = binding.format == 0x03 || binding.format == 0x07 ||
-@@ -3102,7 +7551,18 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -3102,7 +7574,18 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
          constants.texture_info[stage][3] = (float)((binding.format == 0x1E ? 1u : 0u) | (binding.cube ? 2u : 0u) |
              (binding.address_u == 5 ? 4u : 0u) | (binding.address_v == 5 ? 8u : 0u) |
              (binding.control0_valid && (binding.control0 & 4u) ? 16u : 0u) |
@@ -34076,7 +34319,7 @@ index f031faf..575d526 100644
          if (sign_mask) signed_texture_stages++;
          switch (binding.format) {
          case 0x01: case 0x16: case 0x17: case 0x1A: case 0x1B: case 0x20: case 0x28: case 0x29:
-@@ -3111,32 +7571,94 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -3111,32 +7594,130 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
          }
      }
      phase_timer.next_phase(gpu_timing.draw_streams);
@@ -34110,6 +34353,13 @@ index f031faf..575d526 100644
 -    if (state->indices) context->IASetIndexBuffer(vertex_stream.buffer.Get(), DXGI_FORMAT_R32_UINT, index_offset);
 +    UINT vertex_offset = 0, index_offset = 0;
 +    ID3D11Buffer *geometry_buffer = vertex_stream.buffer.Get();
++    /* Room for all of this draw's direct uploads at once, so none of them
++     * waits (and starts another command list) between the others. */
++    const bool direct_draw = direct &&
++        direct->reserve(direct->self, (cached_geometry ? 0u : vertex_bytes + index_bytes) + kConstantSlot +
++                                      (taa_draw && taa_before ? 3072u : 0u));
++    Nv2aDirectMemory direct_geometry = {};
++    bool direct_geometry_bound = false;
 +    if (cached_geometry) {
 +        if (cached_geometry->stride != vertex_stride ||
 +            cached_geometry->index_count != (state->indices ? state->index_count : 0u))
@@ -34123,13 +34373,23 @@ index f031faf..575d526 100644
 +        static std::vector<uint8_t> keep;
 +        const bool keeping = geometry_mode == 2 && vertex_bytes + index_bytes <= (64u << 20);
 +        /* Vertex and index data share one dynamic buffer, appended and unmapped
-+         * before the draw (see map_stream). */
-+        if (!map_stream(vertex_stream, vertex_bytes + index_bytes,
-+                        D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER, "geometry", vertex_offset))
-+            return 0;
-+        geometry_buffer = vertex_stream.buffer.Get();
++         * before the draw (see map_stream) -- or one piece of direct memory. */
++        uint8_t *stream_destination;
++        if (direct_draw) {
++            if (!direct->allocate(direct->self, vertex_bytes + index_bytes, 16, &direct_geometry))
++                return reject("direct geometry");
++            stream_destination = direct_geometry.cpu;
++            direct_geometry_bound = true;
++            gpu_timing.stream_appends++;
++        } else {
++            if (!map_stream(vertex_stream, vertex_bytes + index_bytes,
++                            D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER, "geometry", vertex_offset))
++                return 0;
++            geometry_buffer = vertex_stream.buffer.Get();
++            stream_destination = (uint8_t *)vertex_stream.mapped.pData + vertex_offset;
++        }
 +        if (keeping) keep.resize(vertex_bytes + index_bytes);
-+        uint8_t *vertex_destination = keeping ? keep.data() : (uint8_t *)vertex_stream.mapped.pData + vertex_offset;
++        uint8_t *vertex_destination = keeping ? keep.data() : stream_destination;
 +        if (state->vertex_program) for (uint32_t vertex = 0; vertex < count; vertex++) {
 +            uint8_t *packed = vertex_destination + vertex * vertex_stride;
 +            for (uint32_t a = 0; a < packed_count; a++)
@@ -34138,10 +34398,9 @@ index f031faf..575d526 100644
 +        else for (uint32_t vertex = 0; vertex < count; vertex++)
 +            std::memcpy(vertex_destination + vertex * vertex_stride, &vertices[vertex], offsetof(Nv2aGpuVertex, attributes));
 +        if (state->indices) std::memcpy(vertex_destination + vertex_bytes, state->indices, index_bytes);
-+        if (keeping)
-+            std::memcpy((uint8_t *)vertex_stream.mapped.pData + vertex_offset, keep.data(), vertex_bytes + index_bytes);
++        if (keeping) std::memcpy(stream_destination, keep.data(), vertex_bytes + index_bytes);
 +        if (state->indices) index_offset = vertex_offset + vertex_bytes;
-+        release_stream(vertex_stream);
++        if (!direct_draw) release_stream(vertex_stream);
 +        if (keeping) {
 +            D3D11_BUFFER_DESC description = {};
 +            description.ByteWidth = vertex_bytes + index_bytes;
@@ -34165,12 +34424,18 @@ index f031faf..575d526 100644
 +            }
 +        }
 +    }
-+    if (state->indices) context->IASetIndexBuffer(geometry_buffer, DXGI_FORMAT_R32_UINT, index_offset);
++    if (direct_geometry_bound) {}   /* bound with the vertices below */
++    else if (state->indices) context->IASetIndexBuffer(geometry_buffer, DXGI_FORMAT_R32_UINT, index_offset);
      else context->IASetIndexBuffer(nullptr, DXGI_FORMAT_R32_UINT, 0);
 +    /* A temporal-AA draw's constants of the frame before (cbuffer b2). */
 +    ID3D11Buffer *previous_buffer = nullptr;
 +    UINT previous_first = 0;
-+    if (taa_draw && taa_before) {
++    Nv2aDirectMemory direct_previous = {};
++    if (taa_draw && taa_before && direct_draw) {
++        if (direct->allocate(direct->self, 3072, 256, &direct_previous))
++            std::memcpy(direct_previous.cpu, taa_before, 3072);
++        else constants.taa[2] = 0.0f;
++    } else if (taa_draw && taa_before) {
 +        UINT offset = 0;
 +        if (map_stream(taa.previous_stream, 3072, D3D11_BIND_CONSTANT_BUFFER, "TAA constants", offset)) {
 +            std::memcpy((uint8_t *)taa.previous_stream.mapped.pData + offset, taa_before, 3072);
@@ -34184,12 +34449,26 @@ index f031faf..575d526 100644
      {
          GpuTimer constants_timer(gpu_timing.constants);
 -        if (context1 && uploaded_constants_valid && constant_stream.active &&
-+        if (context1 && uploaded_constants_valid && constant_stream.buffer &&
++        if (direct_draw) {
++            /* Reused only on the same command list: memory of an earlier one
++             * would be copied to this one at the bind. */
++            if (uploaded_constants_valid && uploaded_direct && direct_constants.serial == direct->serial(direct->self) &&
++                    !std::memcmp(&uploaded_constants, &constants, sizeof constants)) {
++                gpu_timing.constant_reuses++;
++            } else {
++                if (!direct->allocate(direct->self, kConstantSlot, 256, &direct_constants))
++                    return reject("direct constants");
++                std::memcpy(direct_constants.cpu, &constants, sizeof constants);
++                uploaded_constants = constants;
++                uploaded_constants_valid = uploaded_direct = true;
++                gpu_timing.constant_uploads++;
++            }
++        } else if (context1 && uploaded_constants_valid && !uploaded_direct && constant_stream.buffer &&
 +                constant_upload_generation == constant_stream.generation &&
                  !std::memcmp(&uploaded_constants, &constants, sizeof constants)) {
              /* Same constants as the last upload this frame: rebind its offset. */
              gpu_timing.constant_reuses++;
-@@ -3146,6 +7668,8 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -3146,9 +7727,12 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
              if (!map_stream(constant_stream, kConstantSlot, D3D11_BIND_CONSTANT_BUFFER, "constants", constants_offset))
                  return 0;
              std::memcpy((uint8_t *)constant_stream.mapped.pData + constants_offset, &constants, sizeof constants);
@@ -34198,7 +34477,19 @@ index f031faf..575d526 100644
              constant_upload_offset = constants_offset;
              uploaded_constants = constants;
              uploaded_constants_valid = true;
-@@ -3168,22 +7692,81 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
++            uploaded_direct = false;
+             gpu_timing.constant_uploads++;
+             constants_ring = true;
+         } else {
+@@ -3159,6 +7743,7 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+             context->Unmap(constant_buffer.Get(), 0);
+             uploaded_constants = constants;
+             uploaded_constants_valid = true;
++            uploaded_direct = false;
+             gpu_timing.constant_uploads++;
+         }
+     }
+@@ -3168,57 +7753,136 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
          if (((state->stage_program >> (stage * 5)) & 31u) == 5u ||
              ((uint32_t)constants.texture_info[stage][3] & 16u) ||
              constants.texture_key[stage][2] == 3u) uncombined = false;
@@ -34283,9 +34574,14 @@ index f031faf..575d526 100644
 +        taa_frame.motion_draws++;
 +    } else context->OMSetRenderTargets(1, &target, depth_target);
      context->OMSetDepthStencilState(depth_state.Get(), state->stencil_reference & 255u); context->OMSetBlendState(blending.Get(), blend_color, ~0u);
-     context->IASetInputLayout(guest_vertex ? guest_vertex->layout.Get() : input_layout.Get()); context->IASetVertexBuffers(0, 1, buffers, &stride, &offset);
+-    context->IASetInputLayout(guest_vertex ? guest_vertex->layout.Get() : input_layout.Get()); context->IASetVertexBuffers(0, 1, buffers, &stride, &offset);
++    context->IASetInputLayout(guest_vertex ? guest_vertex->layout.Get() : input_layout.Get());
++    if (direct_geometry_bound)
++        direct->geometry(direct->self, &direct_geometry, stride, state->indices ? vertex_bytes : UINT32_MAX);
++    else context->IASetVertexBuffers(0, 1, buffers, &stride, &offset);
      context->IASetPrimitiveTopology(state->topology == NV2A_GPU_TOPOLOGY_LINES ? D3D11_PRIMITIVE_TOPOLOGY_LINELIST :
-@@ -3192,7 +7775,8 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+                                     state->topology == NV2A_GPU_TOPOLOGY_POINTS ? D3D11_PRIMITIVE_TOPOLOGY_POINTLIST :
+                                     D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
      context->VSSetShader(guest_vertex ? guest_vertex->shader.Get() : vertex_shader.Get(), nullptr, 0);
      ID3D11GeometryShader *geometry = state->topology == NV2A_GPU_TOPOLOGY_LINES ? line_geometry_shader.Get() :
          state->topology == NV2A_GPU_TOPOLOGY_POINTS ? point_geometry_shader.Get() :
@@ -34294,8 +34590,12 @@ index f031faf..575d526 100644
 +        guest_vertex || state->fixed_transform || state->flat_shading || squeeze_2d ? geometry_shader.Get() : nullptr;
      context->GSSetShader(geometry, nullptr, 0);
      context->PSSetShader(program, nullptr, 0);
-     if (constants_ring && context1) {
-@@ -3200,25 +7784,38 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+-    if (constants_ring && context1) {
++    if (direct_draw) {
++        direct->constants(direct->self, 0, 1 | 2 | 4, &direct_constants);
++        if (direct_previous.cpu) direct->constants(direct->self, 2, 1, &direct_previous);
++    } else if (constants_ring && context1) {
+         UINT first = constants_offset / 16u, num = kConstantCount;
          context1->VSSetConstantBuffers1(0, 1, &constant_ring_buffer, &first, &num);
          context1->PSSetConstantBuffers1(0, 1, &constant_ring_buffer, &first, &num);
          context1->GSSetConstantBuffers1(0, 1, &constant_ring_buffer, &first, &num);
@@ -34339,7 +34639,7 @@ index f031faf..575d526 100644
      end_gpu_sample(sample);
      phase_timer.next_phase(gpu_timing.draw_bookkeeping);
      if (state->topology == NV2A_GPU_TOPOLOGY_LINES) gpu_timing.line_primitives += element_count / 2;
-@@ -3245,8 +7842,10 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
+@@ -3245,13 +7909,21 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices,
          if (texture_matrix_used) gpu_timing.texture_matrix_draws++;
      }
      pending_draws = true;
@@ -34351,7 +34651,20 @@ index f031faf..575d526 100644
      bool stencil_writes = state->stencil_enable && (state->stencil_write_mask & 255u) &&
          (state->stencil_fail != 0x1E00 || state->stencil_depth_fail != 0x1E00 || state->stencil_pass != 0x1E00);
      if (depth && ((state->depth_enable && state->depth_mask) || stencil_writes) && writes) mark_written_region(*depth, region);
-@@ -3260,8 +7859,8 @@ extern "C" int nv2a_gpu_compile(void)
+-    ID3D11ShaderResourceView *empty[12] = {};
+-    context->PSSetShaderResources(0, 12, empty);
++    /* Direct3D 11 would unbind these itself when one became a target, with a
++     * warning; unbinding after every draw avoids that. The layers unbind and
++     * refuse alike without a word (Context::ForgetShaderResource), and leaving
++     * the views bound lets the next draw's same views cost nothing there. */
++    if (!d3d12_layer && !vulkan_layer) {
++        ID3D11ShaderResourceView *empty[12] = {};
++        context->PSSetShaderResources(0, 12, empty);
++    }
+     return 1;
+ }
+ 
+@@ -3260,8 +7932,8 @@ extern "C" int nv2a_gpu_compile(void)
      if (vertex_shader && uncombined_shader && geometry_shader && line_geometry_shader && point_geometry_shader) return 1;
      if (!nv2a_gpu_available()) return 0;
      ComPtr<ID3DBlob> pixel_code, errors;
@@ -34362,7 +34675,7 @@ index f031faf..575d526 100644
      if (FAILED(result)) {
          std::fprintf(stderr, "[GPU-D3D11] shader compile: %s\n", errors ? (const char *)errors->GetBufferPointer() : "failed");
          return 0;
-@@ -3273,17 +7872,29 @@ extern "C" int nv2a_gpu_compile(void)
+@@ -3273,17 +7945,29 @@ extern "C" int nv2a_gpu_compile(void)
          return 0;
      }
      pixel_code.Reset(); errors.Reset();
@@ -34396,7 +34709,7 @@ index f031faf..575d526 100644
          if (SUCCEEDED(result))
              result = device->CreateGeometryShader(pixel_code->GetBufferPointer(), pixel_code->GetBufferSize(), nullptr,
                                                     geometry.shader->ReleaseAndGetAddressOf());
-@@ -3296,28 +7907,115 @@ extern "C" int nv2a_gpu_compile(void)
+@@ -3296,28 +7980,121 @@ extern "C" int nv2a_gpu_compile(void)
      return 1;
  }
  
@@ -34468,6 +34781,12 @@ index f031faf..575d526 100644
 +            if (SUCCEEDED(result)) level = D3D_FEATURE_LEVEL_11_0;
 +            vulkan_layer = vulkan_shaders = SUCCEEDED(result);
 +            std::fprintf(stderr, "[GPU-D3D11] Vulkan: %s\n", SUCCEEDED(result) ? "in use" : "unavailable, Direct3D 11");
++        }
++        if (SUCCEEDED(result) && (d3d12_layer || vulkan_layer)) {
++            const char *upload = std::getenv("RECOMP_DIRECT_UPLOAD");
++            if (!upload || std::strcmp(upload, "0"))
++                direct = d3d12_layer ? nv2a_d3d12_direct(device.Get()) : nv2a_vulkan_direct(device.Get());
++            std::fprintf(stderr, "[GPU-D3D11] direct uploads: %s\n", direct ? "on" : "off");
 +        }
 +        if (FAILED(result) && adapter)
 +            result = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0,
@@ -35093,7 +35412,7 @@ index e27083f..4889958 100644
 \ No newline at end of file
 +#endif
 diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
-index d7c0f20..ca93005 100644
+index d7c0f20..850022d 100644
 --- a/src/kernel/nv2a_pb_exec.c
 +++ b/src/kernel/nv2a_pb_exec.c
 @@ -31,6 +31,8 @@
@@ -35682,7 +36001,7 @@ index d7c0f20..ca93005 100644
      if ((!frequency.QuadPart && (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0)) ||
          !QueryPerformanceCounter(&counter)) {
          fprintf(stderr, "[GPU-D3D11] native performance clock failed (win32 %lu)\n", GetLastError());
-@@ -2625,6 +2957,168 @@ static double gpu_clock_seconds(void)
+@@ -2625,6 +2957,188 @@ static double gpu_clock_seconds(void)
      return (double)counter.QuadPart / (double)frequency.QuadPart;
  }
  
@@ -35730,7 +36049,27 @@ index d7c0f20..ca93005 100644
 +{
 +    uint64_t a = h->a, b = h->b, w;
 +    size_t i = 0;
-+    /* Two independent lanes over alternating words keep the CRC unit busy. */
++    /* Independent lanes over successive words keep the CRC unit busy: it
++     * takes a word a cycle but gives the result three later, so four lanes
++     * run at its full rate where two ran at two thirds of it. */
++    if (n >= 64) {
++        /* The new lanes start from constants and are folded in through a
++         * multiply: CRC is linear, so lanes seeded from a and b and folded in
++         * by CRC alone cancel everything hashed into a and b before (the
++         * layout words), and same-bytes geometry of another layout collided. */
++        uint64_t c = 0x452821E638D01377ull, e = 0xBE5466CF34E90C6Cull;
++        for (; i + 32 <= n; i += 32) {
++            uint64_t w0, w1, w2, w3;
++            memcpy(&w0, p + i, 8); memcpy(&w1, p + i + 8, 8);
++            memcpy(&w2, p + i + 16, 8); memcpy(&w3, p + i + 24, 8);
++            a = _mm_crc32_u64(a, w0);
++            b = _mm_crc32_u64(b, w1);
++            c = _mm_crc32_u64(c, w2);
++            e = _mm_crc32_u64(e, w3);
++        }
++        a = _mm_crc32_u64(a, c * 0x9E3779B97F4A7C15ull);
++        b = _mm_crc32_u64(b, e * 0xC2B2AE3D27D4EB4Full);
++    }
 +    for (; i + 16 <= n; i += 16) {
 +        uint64_t w0, w1;
 +        memcpy(&w0, p + i, 8); memcpy(&w1, p + i + 8, 8);
@@ -35851,7 +36190,7 @@ index d7c0f20..ca93005 100644
  static int gpu_append_primitive(Nv2aGpuDraw *state, uint32_t *count, const uint32_t *indices, uint32_t vertex_count)
  {
      Nv2aCpuVertex vertices[3];
-@@ -2645,16 +3139,27 @@ static int gpu_append_primitive(Nv2aGpuDraw *state, uint32_t *count, const uint3
+@@ -2645,16 +3159,27 @@ static int gpu_append_primitive(Nv2aGpuDraw *state, uint32_t *count, const uint3
          const VertexAttr *tattr0 = texcoord_attr();
          uint32_t fetch_mask = program ? (gpu_attribute_mask & 0xFFFFu) : 0u;
  
@@ -35884,7 +36223,7 @@ index d7c0f20..ca93005 100644
              gpu_indices[gpu_index_count++] = *count;
              destination = &gpu_vertices[(*count)++];
              s_gpu.gpu_unique_vertices++;
-@@ -2663,16 +3168,20 @@ static int gpu_append_primitive(Nv2aGpuDraw *state, uint32_t *count, const uint3
+@@ -2663,16 +3188,20 @@ static int gpu_append_primitive(Nv2aGpuDraw *state, uint32_t *count, const uint3
                   * it does are overwritten by the fetch below. The named fields
                   * (diffuse/specular/texture/...) are unused on this path, so a
                   * whole-struct memset is pure waste. */
@@ -35914,7 +36253,7 @@ index d7c0f20..ca93005 100644
                  memcpy(destination->position, destination->attributes[0], sizeof destination->position);
              } else {
                  memset(destination, 0, offsetof(Nv2aGpuVertex, attributes));
-@@ -2745,6 +3254,31 @@ static int gpu_batch_rejected(const char *reason)
+@@ -2745,6 +3274,31 @@ static int gpu_batch_rejected(const char *reason)
      return 0;
  }
  
@@ -35946,7 +36285,7 @@ index d7c0f20..ca93005 100644
  static int gpu_raster_batch(void)
  {
      uint8_t *memory = (uint8_t *)xbox_GetMemoryOffset();
-@@ -2769,16 +3303,30 @@ static int gpu_raster_batch(void)
+@@ -2769,16 +3323,30 @@ static int gpu_raster_batch(void)
          gpu_indices = grown; gpu_index_capacity = index_capacity;
      }
      gpu_begin_chunk();
@@ -35984,7 +36323,7 @@ index d7c0f20..ca93005 100644
      state.stage_program = s_gpu.shader_stage_program; state.combiners = s_gpu.combiners;
      state.shader_clip_mode = s_gpu.shader_clip_mode;
      state.shader_other_stage_input = s_gpu.shader_other_stage_input;
-@@ -2788,14 +3336,29 @@ static int gpu_raster_batch(void)
+@@ -2788,14 +3356,29 @@ static int gpu_raster_batch(void)
      if ((s_gpu.transform_execution_mode & 3u) == 2u) {
          state.vertex_program = s_gpu.vp_program; state.vertex_valid = s_gpu.vp_valid;
          state.vertex_constants = s_gpu.vp_constants; state.vertex_start = s_gpu.vp_start;
@@ -36017,7 +36356,7 @@ index d7c0f20..ca93005 100644
      } else if ((s_gpu.transform_execution_mode & 3u) == 0u && s_gpu.composite_valid == 0xFFFFu) {
          state.fixed_transform = 1; state.vertex_constants = s_gpu.vp_constants;
          state.lighting_enable = s_gpu.lighting_enable; state.specular_enable = s_gpu.specular_enable;
-@@ -2869,6 +3432,45 @@ static int gpu_raster_batch(void)
+@@ -2869,6 +3452,45 @@ static int gpu_raster_batch(void)
          if (!texture->valid) return gpu_batch_rejected("invalid texture binding");
          if (((texture->raw_format >> 4) & 15u) == 3u)
              binding->depth = 1u << (texture->raw_format >> 28);
@@ -36063,7 +36402,7 @@ index d7c0f20..ca93005 100644
          if ((mode == 2) != (binding->depth != 0) || (binding->depth && (texture->raw_format & 4u)))
              return gpu_batch_rejected("projective volume texture dimensionality");
          binding->source = memory + texture->offset; binding->width = texture->width; binding->height = texture->height;
-@@ -2937,6 +3539,27 @@ static int gpu_raster_batch(void)
+@@ -2937,6 +3559,27 @@ static int gpu_raster_batch(void)
          if (!bytes || (uint64_t)physical_alias(texture->offset) + bytes > XBOX_CONTIG_SIZE) return gpu_batch_rejected("texture memory extent");
          binding->source_bytes = (uint32_t)bytes;
      }
@@ -36091,7 +36430,7 @@ index d7c0f20..ca93005 100644
      switch (s_gpu.prim) {
      case NV_PRIM_POINTS:
          for (index = 0; index < s_gpu.idx_count; index++)
-@@ -2979,6 +3602,8 @@ static int gpu_raster_batch(void)
+@@ -2979,6 +3622,8 @@ static int gpu_raster_batch(void)
          break;
      default: return 0;
      }
@@ -36100,7 +36439,7 @@ index d7c0f20..ca93005 100644
      if (!gpu_submit_chunk(&state, &count)) return 0;
      if (s_gpu.batch_array32_count && s_gpu.gpu_batches != prior_batches) s_gpu.native_array32_batches++;
      return 1;
-@@ -2988,6 +3613,7 @@ static int gpu_submit_chunk(Nv2aGpuDraw *state, uint32_t *count)
+@@ -2988,6 +3633,7 @@ static int gpu_submit_chunk(Nv2aGpuDraw *state, uint32_t *count)
  {
      uint32_t index;
      if (!*count) return 1;
@@ -36108,7 +36447,7 @@ index d7c0f20..ca93005 100644
      state->indices = gpu_indices; state->index_count = gpu_index_count;
      double started = gpu_clock_seconds();
      int drawn = nv2a_gpu_draw(state, gpu_vertices, *count);
-@@ -3008,12 +3634,17 @@ static int gpu_submit_chunk(Nv2aGpuDraw *state, uint32_t *count)
+@@ -3008,12 +3654,17 @@ static int gpu_submit_chunk(Nv2aGpuDraw *state, uint32_t *count)
      }
      s_gpu.gpu_batches++;
      if (state->topology == NV2A_GPU_TOPOLOGY_TRIANGLES) s_gpu.tris_drawn += gpu_index_count / 3;
@@ -36127,7 +36466,7 @@ index d7c0f20..ca93005 100644
  static void raster_batch(void)
  {
  #ifndef _WIN32
-@@ -3049,6 +3680,184 @@ static void raster_batch(void)
+@@ -3049,6 +3700,184 @@ static void raster_batch(void)
      }
  
  #ifdef _WIN32
@@ -36312,7 +36651,7 @@ index d7c0f20..ca93005 100644
      double started = gpu_clock_seconds();
      double prior_submit = s_gpu.gpu_submit_seconds;
      int rendered = gpu_raster_batch();
-@@ -3365,7 +4174,7 @@ static void imm_emit_vertex(void)
+@@ -3365,7 +4194,7 @@ static void imm_emit_vertex(void)
  {
      uint32_t at = s_gpu.imm_count * IMM_VERTEX_DWORDS;
  
@@ -36321,7 +36660,7 @@ index d7c0f20..ca93005 100644
          return;
      for (uint32_t attribute = 0; attribute < NV_VERTEX_ATTRS; attribute++) {
          float *value = s_gpu.imm_attributes[s_gpu.imm_count][attribute];
-@@ -3556,6 +4365,151 @@ void nv2a_pb_exec_indices(uint32_t method, const uint32_t *parameters, uint32_t
+@@ -3556,6 +4385,151 @@ void nv2a_pb_exec_indices(uint32_t method, const uint32_t *parameters, uint32_t
      }
  }
  
@@ -36473,7 +36812,7 @@ index d7c0f20..ca93005 100644
  void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
  {
      static int inited;
-@@ -3615,6 +4569,65 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -3615,6 +4589,65 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                      subch, method, param);
      }
  
@@ -36539,7 +36878,7 @@ index d7c0f20..ca93005 100644
      if (xbox_Nv2aNativeFencesEnabled() && subch < 8) {
          if (method == 0) {
              uint32_t instance;
-@@ -3702,8 +4715,34 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -3702,8 +4735,34 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          extern void xbox_Nv2aAcknowledgeHandshakes(void);
          if (!param)
              return;
@@ -36574,7 +36913,7 @@ index d7c0f20..ca93005 100644
              /* Deferred: the routine can wait on the GPU (this thread), so the
               * synchronous form deadlocks -- see kernel_bridge. Never dropping it
               * (re-issue until queued, stall on the 0xC-0xE pushbuffer fixups) is
-@@ -3817,9 +4856,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -3817,9 +4876,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          s_gpu.window_clip_valid = 1;
          return;
      }
@@ -36586,7 +36925,7 @@ index d7c0f20..ca93005 100644
      if (method == 0x0340) { s_gpu.alpha_ref = param & 255u; return; }
      if (method == 0x034C) { s_gpu.blend_constant = param; return; }
      if (method == 0x0350) { s_gpu.blend_equation = param; return; }
-@@ -3943,11 +4984,26 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -3943,11 +5004,26 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          memcpy(&s_gpu.fog_plane[(method - 0x09D0) >> 2], &param, sizeof param);
          return;
      }
@@ -36614,7 +36953,7 @@ index d7c0f20..ca93005 100644
          else if (offset == 0x38u) memcpy(&texture->bump_scale, &param, sizeof param);
          else if (offset == 0x3Cu) memcpy(&texture->bump_offset, &param, sizeof param);
          else { note_unhandled(subch, method, param); return; }
-@@ -4018,28 +5074,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4018,28 +5094,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      #endif
          return;
      }
@@ -36646,7 +36985,7 @@ index d7c0f20..ca93005 100644
      if (method >= 0x0A20 && method < 0x0A30) {
          uint32_t component = (method - 0x0A20) >> 2;
          memcpy(&s_gpu.viewport_offset[component], &param, 4);
-@@ -4093,16 +5132,12 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4093,16 +5152,12 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                      method, param);
          return;
      }
@@ -36665,7 +37004,7 @@ index d7c0f20..ca93005 100644
      case NV097_SET_SURFACE_CLIP_HORIZONTAL:
          s_gpu.clip_x = param & 0xFFFF;
          s_gpu.clip_w = (param >> 16) & 0xFFFF;
-@@ -4253,6 +5288,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4253,6 +5308,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          return;
  
      case NV097_FLIP_STALL:
@@ -36673,7 +37012,7 @@ index d7c0f20..ca93005 100644
          s_gpu.flush_flip++;
          cloak_marker_idle();
          /* The stall ends when the buffer being read is the one just finished.
-@@ -4276,25 +5312,88 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4276,25 +5332,88 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
           * per-frame re-decode of render-to-texture surfaces. */
          if (s_gpu.pitch) {
              extern void xbox_FramebufferWindowPresent(uint32_t, uint32_t);
@@ -36770,7 +37109,7 @@ index d7c0f20..ca93005 100644
              } else {
                  nv2a_pb_exec_flush();
              }
-@@ -4723,11 +5822,8 @@ void nv2a_pb_exec_report(void)
+@@ -4723,11 +5842,8 @@ void nv2a_pb_exec_report(void)
                  nv_class_name(s_engine_class[i].class_id),
                  s_engine_class[i].count);
  
@@ -36981,10 +37320,10 @@ index 341bcaa..ba0c9dd 100644
  }
 diff --git a/src/kernel/vulkan/nv2a_vulkan.h b/src/kernel/vulkan/nv2a_vulkan.h
 new file mode 100644
-index 0000000..288ac36
+index 0000000..29857c3
 --- /dev/null
 +++ b/src/kernel/vulkan/nv2a_vulkan.h
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,97 @@
 +/* The renderer's Direct3D 11 calls, run on Vulkan.
 + *
 + * Like d3d12/nv2a_d3d12.h: nv2a_vulkan_create_device gives the renderer an
@@ -37001,6 +37340,7 @@ index 0000000..288ac36
 +#include <d3d11_1.h>
 +#include <d3dcompiler.h>
 +#include <dxgi1_6.h>
++#include "../nv2a_direct.h"
 +#include <cstddef>
 +#include <cstdint>
 +#include <string>
@@ -37018,6 +37358,8 @@ index 0000000..288ac36
 +
 +/* As nv2a_d3d12_background_pipelines. */
 +void nv2a_vulkan_background_pipelines(ID3D11Device *device, int on);
++/* As nv2a_d3d12_direct. */
++const Nv2aDirect *nv2a_vulkan_direct(ID3D11Device *device);
 +
 +/* For NVIDIA DLSS (dlss_bridge.dll, which declares the same structs: keep the
 + * two alike), as nv2a_d3d12_access: its work recorded in the renderer's own
@@ -37222,10 +37564,10 @@ index 0000000..e772be5
 +}  // namespace vkl
 diff --git a/src/kernel/vulkan/nv2a_vulkan_context.cpp b/src/kernel/vulkan/nv2a_vulkan_context.cpp
 new file mode 100644
-index 0000000..6375cab
+index 0000000..7a9b600
 --- /dev/null
 +++ b/src/kernel/vulkan/nv2a_vulkan_context.cpp
-@@ -0,0 +1,1246 @@
+@@ -0,0 +1,1309 @@
 +/* The Vulkan layer's immediate context: the renderer's Direct3D 11 state and
 + * calls, recorded on the engine's command buffer. Draws go in dynamic
 + * rendering instances, begun when the targets change and ended before any
@@ -37359,6 +37701,7 @@ index 0000000..6375cab
 +                                 const UINT *offsets)
 +{
 +    if (start != 0 || !count) return;   /* the renderer uses slot 0 alone */
++    direct_vertices_ = false;
 +    change(vertex_buffer_, buffers[0]);
 +    vertex_stride_ = strides ? strides[0] : 0;
 +    vertex_offset_ = offsets ? offsets[0] : 0;
@@ -37366,6 +37709,7 @@ index 0000000..6375cab
 +
 +void Context::IASetIndexBuffer(ID3D11Buffer *buffer, DXGI_FORMAT format, UINT offset)
 +{
++    direct_indices_ = false;
 +    change(index_buffer_, buffer);
 +    index_format_ = format;
 +    index_offset_ = offset;
@@ -37378,6 +37722,53 @@ index 0000000..6375cab
 +        change(slots[start + i].buffer, buffers ? buffers[i] : nullptr);
 +        slots[start + i].first = first ? first[i] : 0;
 +        slots[start + i].count = number ? number[i] : 0;
++        slots[start + i].direct = VK_NULL_HANDLE;
++    }
++}
++
++Nv2aDirectMemory Context::Current(const Nv2aDirectMemory &memory)
++{
++    if (memory.serial == engine.pending()) return memory;
++    /* Allocated before the command buffer was submitted: its bytes into this
++     * one's memory (a slow read of write-combined memory, but rare). */
++    Upload upload = engine.Allocate(memory.size, 256);
++    if (!upload.cpu) return memory;
++    std::memcpy(upload.cpu, memory.cpu, memory.size);
++    direct_copies++;
++    return {upload.cpu, 0, (uint64_t)upload.buffer, upload.offset, engine.pending(), memory.size};
++}
++
++void Context::DirectConstants(uint32_t slot, uint32_t stages, Nv2aDirectMemory memory)
++{
++    memory = Current(memory);
++    ConstantSlot *bound[3] = {(stages & 1) && slot < 3 ? &vs_constants_[slot] : nullptr,
++                              (stages & 2) && slot < 3 ? &ps_constants_[slot] : nullptr,
++                              (stages & 4) && slot < 1 ? &gs_constants_[slot] : nullptr};
++    for (ConstantSlot *s : bound)
++        if (s) {
++            change(s->buffer, (ID3D11Buffer *)nullptr);
++            s->first = s->count = 0;
++            s->direct = (VkBuffer)memory.buffer;
++            s->direct_offset = memory.offset;
++            s->direct_size = memory.size;
++        }
++}
++
++void Context::DirectGeometry(Nv2aDirectMemory memory, uint32_t stride, uint32_t index_at)
++{
++    memory = Current(memory);
++    change(vertex_buffer_, (ID3D11Buffer *)nullptr);
++    direct_vertices_ = true;
++    direct_buffer_ = (VkBuffer)memory.buffer;
++    direct_vertex_offset_ = memory.offset;
++    direct_stride_ = stride;
++    if (index_at != UINT32_MAX && index_at < memory.size) {
++        change(index_buffer_, (ID3D11Buffer *)nullptr);
++        direct_indices_ = true;
++        direct_index_offset_ = memory.offset + index_at;
++    } else {
++        change(index_buffer_, (ID3D11Buffer *)nullptr);
++        direct_indices_ = false;
 +    }
 +}
 +
@@ -37499,6 +37890,7 @@ index 0000000..6375cab
 +{
 +    vs_ = nullptr; ps_ = nullptr; gs_ = nullptr; cs_ = nullptr; layout_ = nullptr;
 +    vertex_buffer_ = nullptr; index_buffer_ = nullptr;
++    direct_vertices_ = direct_indices_ = false;
 +    for (auto &s : vs_constants_) s = ConstantSlot();
 +    for (auto &s : ps_constants_) s = ConstantSlot();
 +    for (auto &s : gs_constants_) s = ConstantSlot();
@@ -37924,6 +38316,7 @@ index 0000000..6375cab
 +static VkDescriptorBufferInfo constants_info(const Context::ConstantSlot &slot, Engine &engine)
 +{
 +    VkDeviceSize limit = engine.properties.limits.maxUniformBufferRange;
++    if (slot.direct) return {slot.direct, slot.direct_offset, std::min(slot.direct_size, limit)};
 +    Buffer *buffer = static_cast<Buffer *>(slot.buffer.Get());
 +    if (!buffer) return {engine.zero_buffer, 0, 65536};
 +    VkDeviceSize base = 0;
@@ -38037,7 +38430,11 @@ index 0000000..6375cab
 +    const bool fresh = !sent_.valid;
 +    VkBuffer vertices = VK_NULL_HANDLE;
 +    VkDeviceSize vertex_offset = 0, vertex_stride = 0;
-+    if (vertex_buffer_) {
++    if (direct_vertices_) {
++        vertices = direct_buffer_;
++        vertex_offset = direct_vertex_offset_;
++        vertex_stride = direct_stride_;
++    } else if (vertex_buffer_) {
 +        vertices = static_cast<Buffer *>(vertex_buffer_.Get())->Handle(vertex_offset);
 +        vertex_offset += vertex_offset_;
 +        vertex_stride = vertex_stride_;
@@ -38049,11 +38446,19 @@ index 0000000..6375cab
 +        sent_.vertex_offset = vertex_offset;
 +        sent_.vertex_stride = vertex_stride;
 +    }
-+    if (index_buffer_) {
++    if (index_buffer_ || direct_indices_) {
 +        VkDeviceSize offset = 0;
-+        VkBuffer handle = static_cast<Buffer *>(index_buffer_.Get())->Handle(offset);
-+        offset += index_offset_;
-+        VkIndexType type = index_format_ == DXGI_FORMAT_R32_UINT ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
++        VkBuffer handle;
++        VkIndexType type;
++        if (direct_indices_) {
++            handle = direct_buffer_;
++            offset = direct_index_offset_;
++            type = VK_INDEX_TYPE_UINT32;
++        } else {
++            handle = static_cast<Buffer *>(index_buffer_.Get())->Handle(offset);
++            offset += index_offset_;
++            type = index_format_ == DXGI_FORMAT_R32_UINT ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
++        }
 +        if (handle && (fresh || handle != sent_.indices || offset != sent_.index_offset || type != sent_.index_type)) {
 +            vkCmdBindIndexBuffer(cmd, handle, offset, type);
 +            sent_.indices = handle;
@@ -38072,7 +38477,7 @@ index 0000000..6375cab
 +
 +void Context::DrawIndexed(UINT count, UINT start, INT base)
 +{
-+    if (index_buffer_ && PrepareDraw()) vkCmdDrawIndexed(engine.cmd(), count, 1, start, base, 0);
++    if ((index_buffer_ || direct_indices_) && PrepareDraw()) vkCmdDrawIndexed(engine.cmd(), count, 1, start, base, 0);
 +}
 +
 +void Context::Dispatch(UINT x, UINT y, UINT z)
@@ -38474,10 +38879,10 @@ index 0000000..6375cab
 +}  // namespace vkl
 diff --git a/src/kernel/vulkan/nv2a_vulkan_context.h b/src/kernel/vulkan/nv2a_vulkan_context.h
 new file mode 100644
-index 0000000..4eed13d
+index 0000000..56dfa7e
 --- /dev/null
 +++ b/src/kernel/vulkan/nv2a_vulkan_context.h
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,177 @@
 +/* The Vulkan layer's immediate context (see nv2a_vulkan.h). */
 +#pragma once
 +#include "nv2a_vulkan_internal.h"
@@ -38487,7 +38892,14 @@ index 0000000..4eed13d
 +
 +class Context : public StubID3D11DeviceContext1 {
 +public:
-+    struct ConstantSlot { ComPtr<ID3D11Buffer> buffer; UINT first = 0, count = 0; };
++    /* A buffer bound through Direct3D 11, or memory bound directly
++     * (`direct`, at `direct_offset`, `direct_size` bytes). */
++    struct ConstantSlot {
++        ComPtr<ID3D11Buffer> buffer;
++        UINT first = 0, count = 0;
++        VkBuffer direct = VK_NULL_HANDLE;
++        VkDeviceSize direct_offset = 0, direct_size = 0;
++    };
 +    explicit Context(Device *device);
 +    Device *device;
 +    Engine &engine;
@@ -38558,6 +38970,10 @@ index 0000000..4eed13d
 +     * again before the next draw. */
 +    void Restore() { OnBegin(this); }
 +    void BackgroundPipelines(bool on) { background_ = on; }
++    /* The renderer's direct path (nv2a_direct.h). */
++    void DirectConstants(uint32_t slot, uint32_t stages, Nv2aDirectMemory memory);
++    void DirectGeometry(Nv2aDirectMemory memory, uint32_t stride, uint32_t index_at);
++    uint64_t direct_copies = 0;   /* memory of an earlier list copied to this one */
 +    size_t pipeline_count() const { return pipelines_.size(); }
 +    /* Draws recorded, and skipped: no viewport or target, no pipeline (yet). */
 +    uint64_t draws = 0, skipped_state = 0, skipped_pipeline = 0;
@@ -38590,6 +39006,12 @@ index 0000000..4eed13d
 +    ComPtr<ID3D11Buffer> index_buffer_;
 +    DXGI_FORMAT index_format_ = DXGI_FORMAT_R16_UINT;
 +    UINT index_offset_ = 0;
++    /* Vertices and indices bound directly, in place of the buffers. */
++    bool direct_vertices_ = false, direct_indices_ = false;
++    VkBuffer direct_buffer_ = VK_NULL_HANDLE;
++    VkDeviceSize direct_vertex_offset_ = 0, direct_index_offset_ = 0;
++    UINT direct_stride_ = 0;
++    Nv2aDirectMemory Current(const Nv2aDirectMemory &memory);
 +    ConstantSlot vs_constants_[3], ps_constants_[3], gs_constants_[1], cs_constants_[2];
 +    ComPtr<ID3D11ShaderResourceView> views_[12];
 +    ComPtr<ID3D11SamplerState> samplers_[4];
@@ -38640,10 +39062,10 @@ index 0000000..4eed13d
 +}  // namespace vkl
 diff --git a/src/kernel/vulkan/nv2a_vulkan_device.cpp b/src/kernel/vulkan/nv2a_vulkan_device.cpp
 new file mode 100644
-index 0000000..c216c91
+index 0000000..4ff4cb8
 --- /dev/null
 +++ b/src/kernel/vulkan/nv2a_vulkan_device.cpp
-@@ -0,0 +1,2187 @@
+@@ -0,0 +1,2228 @@
 +/* The Vulkan layer: the loader, formats, memory, the engine, the device and
 + * the objects it makes. */
 +#include "nv2a_vulkan_internal.h"
@@ -39771,6 +40193,19 @@ index 0000000..c216c91
 +    }
 +}
 +
++void Engine::Reserve(VkDeviceSize size)
++{
++    for (;;) {
++        VkDeviceSize position = ring_head_ % ring_size_;
++        /* Its pieces' alignment, and a wrap to the start. */
++        VkDeviceSize need = size + 4 * 256;
++        if (position + need > ring_size_) need += ring_size_ - position;
++        if (ring_size_ - (ring_head_ - ring_tail_) >= need) return;
++        if (ring_marks_.empty()) { Submit(); continue; }
++        Wait(ring_marks_.front().first);
++    }
++}
++
 +bool Engine::AllocatePooled(VkDeviceSize bytes, PoolSlot &slot, Upload &where)
 +{
 +    if (!bytes || bytes > kPoolLargest) return false;
@@ -40202,6 +40637,28 @@ index 0000000..c216c91
 +    access.list = [](void *self) -> void * { return ((Device *)self)->engine.cmd(); };
 +    access.end = [](void *self) { ((Device *)self)->DlssEnd(); };
 +    access.idle = [](void *self) { ((Device *)self)->engine.WaitIdle(); };
++    direct.self = this;
++    direct.reserve = [](void *self, uint32_t bytes) -> int {
++        Engine &engine = ((Device *)self)->engine;
++        if (bytes > engine.ring_size() / 8) return 0;
++        engine.Reserve(bytes);
++        return 1;
++    };
++    direct.allocate = [](void *self, uint32_t bytes, uint32_t align, Nv2aDirectMemory *out) -> int {
++        Engine &engine = ((Device *)self)->engine;
++        if (!bytes || bytes > engine.ring_size() / 8) return 0;   /* the ring's own buffer, which binds as anything */
++        Upload upload = engine.Allocate(bytes, align < 16 ? 16 : align);
++        if (!upload.cpu) return 0;
++        *out = {upload.cpu, 0, (uint64_t)upload.buffer, upload.offset, engine.pending(), bytes};
++        return 1;
++    };
++    direct.serial = [](void *self) -> uint64_t { return ((Device *)self)->engine.pending(); };
++    direct.constants = [](void *self, uint32_t slot, uint32_t stages, const Nv2aDirectMemory *memory) {
++        ((Device *)self)->context->DirectConstants(slot, stages, *memory);
++    };
++    direct.geometry = [](void *self, const Nv2aDirectMemory *memory, uint32_t stride, uint32_t index_at) {
++        ((Device *)self)->context->DirectGeometry(*memory, stride, index_at);
++    };
 +    return true;
 +}
 +
@@ -40831,12 +41288,18 @@ index 0000000..c216c91
 +{
 +    if (vkl::Device *ours = nv2a_vulkan_device(device)) ours->context->BackgroundPipelines(on != 0);
 +}
++
++const Nv2aDirect *nv2a_vulkan_direct(ID3D11Device *device)
++{
++    vkl::Device *ours = nv2a_vulkan_device(device);
++    return ours ? &ours->direct : nullptr;
++}
 diff --git a/src/kernel/vulkan/nv2a_vulkan_internal.h b/src/kernel/vulkan/nv2a_vulkan_internal.h
 new file mode 100644
-index 0000000..6103060
+index 0000000..ceeabe2
 --- /dev/null
 +++ b/src/kernel/vulkan/nv2a_vulkan_internal.h
-@@ -0,0 +1,656 @@
+@@ -0,0 +1,662 @@
 +/* The Vulkan layer's own classes (see nv2a_vulkan.h). The shape follows the
 + * Direct3D 12 layer's (d3d12/nv2a_d3d12_internal.h): an engine that records
 + * on one command buffer at a time, and the Direct3D 11 objects the renderer
@@ -40987,6 +41450,10 @@ index 0000000..6103060
 +
 +    /* `size` bytes of upload memory for what is recorded now. */
 +    Upload Allocate(VkDeviceSize size, VkDeviceSize align = 256);
++    /* Room in the ring for `size` bytes of Allocate calls (256-byte aligned at
++     * most) that then do not wait: any waiting is done here. */
++    void Reserve(VkDeviceSize size);
++    VkDeviceSize ring_size() const { return ring_size_; }
 +    /* Run once the GPU is past what is recorded now (a destroy). */
 +    void Retire(std::function<void()> release);
 +
@@ -41364,6 +41831,8 @@ index 0000000..6103060
 +    VkPipelineLayout graphics_layout = VK_NULL_HANDLE, compute_layout = VK_NULL_HANDLE;
 +    /* The DLSS bridge's view of this device. */
 +    Nv2aVulkanAccess access = {};
++    /* The renderer's direct path (nv2a_direct.h). */
++    Nv2aDirect direct = {};
 +
 +    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override;
 +    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
@@ -41495,10 +41964,10 @@ index 0000000..6103060
 +int nv2a_spirv_location(const char *semantic, UINT index);
 diff --git a/src/kernel/vulkan/nv2a_vulkan_none.cpp b/src/kernel/vulkan/nv2a_vulkan_none.cpp
 new file mode 100644
-index 0000000..db5b7e1
+index 0000000..609bd46
 --- /dev/null
 +++ b/src/kernel/vulkan/nv2a_vulkan_none.cpp
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,25 @@
 +/* Built in place of the Vulkan layer when Vulkan-Headers and DXC are not under
 + * XBOXRECOMP_DEPS_DIR: there is no Vulkan device, and the renderer starts on
 + * Direct3D 11. */
@@ -41511,6 +41980,7 @@ index 0000000..db5b7e1
 +    return E_NOTIMPL;
 +}
 +void nv2a_vulkan_background_pipelines(ID3D11Device *, int) {}
++const Nv2aDirect *nv2a_vulkan_direct(ID3D11Device *) { return nullptr; }
 +const Nv2aVulkanAccess *nv2a_vulkan_access(ID3D11Device *) { return nullptr; }
 +HRESULT nv2a_vulkan_compile(const void *, size_t, const char *, const D3D_SHADER_MACRO *, const char *, const char *,
 +                            unsigned, ID3DBlob **, ID3DBlob **)
