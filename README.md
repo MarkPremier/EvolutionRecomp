@@ -635,7 +635,10 @@ past the game's square.
 
 - **Widescreen** widens the view rather than stretching it (Hor+): the game's
   3D programs project through c96 (rigid) or c187 (skinned), and that row is
-  narrowed for draws to the screen. 2D draws stay at 4:3 in the middle unless
+  narrowed for draws to the screen. Bullet sparks are the game's own
+  fixed-function draws, whose matrix already ends in pixels: theirs is
+  narrowed about the view's centre, or they burst left of the crosshair
+  (issue #52). 2D draws stay at 4:3 in the middle unless
   they reach the screen's edge (fades, the damage flash), so the HUD keeps its
   shape. The front end, movies, loading screens and in-engine cutscenes (framed
   for 4:3, with their own bars; StartCinema/EndCinema, `sub_00164230`/
