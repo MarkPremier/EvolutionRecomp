@@ -139,7 +139,8 @@ listed beside the shaders (`turok_evolution.d3d12.pipelines`,
 `turok_evolution.vulkan.pipelines`), and the next run makes them in the
 background as their shaders load, the 1024 used most recently, ahead of the
 draws (`RECOMP_PIPELINE_PRELOAD=0` turns that off). What a machine has never
-drawn before can still appear late once.
+drawn before can still appear late once. With `RECOMP_SHADER_ASYNC=0` a draw
+waits for its pipeline too, so nothing is left out.
 Vertex layouts are cached separately for each attribute mask. A shader
 that fails compilation or creation is remembered for the rest of the run,
 using the generic pixel shader where available, rather than retried on
