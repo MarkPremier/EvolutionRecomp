@@ -62,6 +62,8 @@ void sub_000AF2A0_gen(void)
     g_esp += 8;
 }
 void sub_000B98D0_gen(void) {}
+static uint32_t built_for;
+void sub_000B9D40_gen(void) { built_for = TUROK_MEM32(g_esp + 0x20); }
 #ifndef HAVE_GENERATED_EFFECT_PART
 void sub_000AF9A0_gen(void)
 {
@@ -271,9 +273,36 @@ static void test_particles(void)
     free(s_particle_trim.kept);
 }
 
+/* An effect's own pool grows by the level's factor; the level's own size is
+ * left alone, and the small pool's particles leave the level's record as it is. */
+static void test_small_pool(void)
+{
+    const uint32_t small = 0x18000;
+    g_esp = 0x80000;
+    TUROK_MEM32(g_esp + 0x20) = 64;
+    sub_000B9D40();
+    assert(built_for == 256 && g_esp == 0x80000);
+    TUROK_MEM32(g_esp + 0x20) = 4000;
+    sub_000B9D40();
+    assert(built_for == 4000);
+
+    particle_tracking_reset();
+    TUROK_MEM32(manager + 0x18) = 4000;
+    TUROK_MEM32(small + 0x18) = 256;
+    TUROK_MEM32(g_esp + 4) = 0x100000;
+    g_ecx = manager;
+    sub_000B98D0();
+    assert(s_particle_manager == manager && *particle_stamp(0x100000) == 1);
+    TUROK_MEM32(g_esp + 4) = 0x200000;
+    g_ecx = small;
+    sub_000B98D0();
+    assert(s_particle_manager == manager && *particle_stamp(0x100000) == 1);
+    puts("PASS: an effect's own particle pool is larger, and leaves the level's record alone");
+}
+
 int main(void)
 {
     g_xbox_mem_offset = (ptrdiff_t)memory;
-    test_idle_handler(); test_decals(); test_emitter_lifetimes(); test_wobble(); test_particles();
+    test_idle_handler(); test_decals(); test_emitter_lifetimes(); test_wobble(); test_particles(); test_small_pool();
     return 0;
 }

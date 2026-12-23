@@ -803,7 +803,10 @@ past the game's square.
   result. A new particle at a recycled address is left alone. Definition
   tracking is cleared when changing worlds, and a reparsed definition
   replaces its old record. The log reports removals and refusals at most
-  every ten seconds.
+  every ten seconds. An effect the game draws into its own small texture has
+  a pool of its own for 64 particles; it grows by the same factor (256 by
+  default, 64 with `RECOMP_PARTICLES=1000`), through the constructor
+  `sub_000B9D40`.
 - **Close-range shots (issue #11)**: the original
   emitter scheduler can suppress pellets and casings when their source fails
   the camera visibility check, even when the parent effect keeps updating.

@@ -1226,9 +1226,17 @@ void sub_000966F0(void)
  * to tell the oldest across the lists. The capacity is also at least
  * RECOMP_PARTICLES (default 4000; this build maps 128 MB, so the extra
  * 1.6 MB is room the console never had to give), so more stay before any
- * go. Removals and refusals are logged, at most once every ten seconds. */
+ * go. Removals and refusals are logged, at most once every ten seconds.
+ *
+ * An effect drawn into its own 256x256 texture (sub_0017D290) has a manager
+ * of its own, for 64 particles, and refused effects as it filled. The
+ * constructor allocates by the number it is given (its eighth argument), so
+ * such a pool grows by as much as the level's: RECOMP_PARTICLES / 1000, 256
+ * by default. The stamps are the level's manager's only: they are cleared
+ * when it changes, which a small pool adding in between did many times over. */
 #include <time.h>
 extern void sub_00096EE0_gen(void);
+extern void sub_000B9D40_gen(void);
 extern void sub_000B98D0_gen(void);
 extern void sub_000B9700_gen(void);
 extern __declspec(thread) uint32_t g_edx;
@@ -1238,7 +1246,7 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va);
 #define PARTICLE_STAMPS 65536u
 static struct { uint32_t particle, stamp; } s_particle_stamps[PARTICLE_STAMPS];
 static uint32_t s_particle_stamp, s_particle_manager;
-static unsigned s_particles_removed, s_particles_refused;
+static unsigned s_particles_removed, s_particles_refused, s_particles_refused_small;
 static uint64_t s_particle_frame;
 
 typedef struct { uint32_t stamp, particle; } KeptParticle;
@@ -1284,6 +1292,24 @@ void sub_00096EE0(void)
     TUROK_MEM32(level + 0x90u) = asked;
 }
 
+/* A level asks for at least 1000 (sub_00096EE0), an effect's own pool for 64. */
+void sub_000B9D40(void)
+{
+    static int logged;
+    int32_t asked = (int32_t)TUROK_MEM32(g_esp + 0x20u);
+    if (asked > 0 && asked < 1000) {
+        int32_t capacity = (int32_t)((int64_t)asked * particle_capacity() / 1000);
+        TUROK_MEM32(g_esp + 0x20u) = (uint32_t)capacity;
+        if (!logged++) fprintf(stderr, "[PARTICLES] an effect's own pool: capacity %d (it asks for %d)\n", capacity, asked);
+    }
+    sub_000B9D40_gen();
+}
+
+static int particle_pool_small(uint32_t manager)
+{
+    return (int32_t)TUROK_MEM32(manager + 0x18u) < particle_capacity();
+}
+
 /* The stamp a particle got when it was added, or a new slot for it. */
 static uint32_t *particle_stamp(uint32_t particle)
 {
@@ -1302,6 +1328,10 @@ static uint32_t *particle_stamp(uint32_t particle)
 void sub_000B98D0(void)
 {
     uint32_t *stamp;
+    if (particle_pool_small(g_ecx)) {
+        sub_000B98D0_gen();
+        return;
+    }
     if (g_ecx != s_particle_manager) {
         particle_tracking_reset();
         s_particle_manager = g_ecx;
@@ -1921,7 +1951,8 @@ void sub_000B9700(void)
     static clock_t reported;
     uint32_t self = g_ecx, priority = TUROK_MEM32(g_esp + 4u);
     int32_t count = (int32_t)TUROK_MEM32(g_esp + 8u);
-    if (priority < 5u && video_settings_keep_decals()) {
+    int small = particle_pool_small(self);
+    if (priority < 5u && !small && video_settings_keep_decals()) {
         int32_t capacity = (int32_t)TUROK_MEM32(self + 0x18u), out = (int32_t)TUROK_MEM32(self + 0x24u);
         int32_t share = (int32_t)TUROK_MEM32(self + 0x2F74u + priority * 4u), margin = capacity / 100;
         if (share < capacity && out + count > share - margin)
@@ -1929,13 +1960,13 @@ void sub_000B9700(void)
     }
     g_ecx = self;
     sub_000B9700_gen();
-    if (g_eax) s_particles_refused++;
-    if ((s_particles_removed || s_particles_refused) &&
+    if (g_eax) { if (small) s_particles_refused_small++; else s_particles_refused++; }
+    if ((s_particles_removed || s_particles_refused || s_particles_refused_small) &&
             (!reported || clock() - reported > 10 * CLOCKS_PER_SEC)) {
-        fprintf(stderr, "[PARTICLES] %d of %d out; %u oldest kept removed, %u effects refused\n",
+        fprintf(stderr, "[PARTICLES] %d of %d out; %u oldest kept removed, %u effects refused, %u by effects' own pools\n",
                 (int32_t)TUROK_MEM32(self + 0x24u), (int32_t)TUROK_MEM32(self + 0x18u),
-                s_particles_removed, s_particles_refused);
-        s_particles_removed = s_particles_refused = 0;
+                s_particles_removed, s_particles_refused, s_particles_refused_small);
+        s_particles_removed = s_particles_refused = s_particles_refused_small = 0;
         reported = clock();
     }
 }

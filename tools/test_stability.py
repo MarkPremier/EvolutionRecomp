@@ -121,7 +121,7 @@ def game_functions(root, output):
     parts = [
         '#define TUROK_MEM32(va) (*(uint32_t *)(memory + (va)))\n',
         'typedef void (*recomp_func_t)(void);\n',
-        'extern void sub_000AF2A0_gen(void), sub_000AF9A0_gen(void), sub_000B98D0_gen(void);\n',
+        'extern void sub_000AF2A0_gen(void), sub_000AF9A0_gen(void), sub_000B98D0_gen(void), sub_000B9D40_gen(void);\n',
         'extern int video_settings_keep_decals(void);\n',
         'recomp_func_t recomp_lookup(uint32_t va);\n',
         function(source, "recomp_func_t recomp_lookup_manual(uint32_t xbox_va)\n{"),
@@ -136,7 +136,8 @@ def game_functions(root, output):
         function(source, "static void keep_decals_frame(void)"),
         source[source.index("#define PARTICLE_STAMPS"):source.index("static int32_t particle_capacity")],
     ]
-    for signature in ("static uint32_t *particle_stamp(", "void sub_000B98D0(void)",
+    for signature in ("static int32_t particle_capacity(", "void sub_000B9D40(void)",
+                      "static int particle_pool_small(", "static uint32_t *particle_stamp(", "void sub_000B98D0(void)",
                       "static int particle_kept(", "static int particle_kill(",
                       "static int kept_older(", "static void particle_trim("):
         parts.append(function(source, signature))
@@ -187,8 +188,8 @@ def main():
         ("gpu_shader_cache.cpp", graphics),
         ("gpu_dlss.cpp", graphics),
         ("gpu_shadow.cpp", graphics),
-        ("dlss_bridge.cpp", []),
         ("gpu_widescreen.cpp", graphics),
+        ("dlss_bridge.cpp", []),
         ("gpu_heat_haze.cpp", graphics),
         ("apu_voices.c", [str(root / "build/xboxrecomp/src/apu/Release/xbox_apu.lib")]),
     ):
