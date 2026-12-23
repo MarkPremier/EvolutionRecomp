@@ -189,6 +189,7 @@ def main():
         ("gpu_dlss.cpp", graphics),
         ("gpu_shadow.cpp", graphics),
         ("gpu_widescreen.cpp", graphics),
+        ("gpu_pipelines.cpp", []),
         ("dlss_bridge.cpp", []),
         ("gpu_heat_haze.cpp", graphics),
         ("apu_voices.c", [str(root / "build/xboxrecomp/src/apu/Release/xbox_apu.lib")]),

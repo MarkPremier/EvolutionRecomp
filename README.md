@@ -131,6 +131,15 @@ most recently are loaded in the background when the game starts, so a
 level's first frame no longer makes them (11 ms of it at the jungle's
 start); after a shader change they are compiled then instead of in play.
 `RECOMP_SHADER_PRELOAD=0` turns that off.
+On Direct3D 12 and Vulkan a draw also needs a pipeline, the driver's own
+compile of its shaders and state. New ones are made in the background and the
+draw is left out until then, so objects appeared a few frames late, some 300
+draws at a level's start, in every run. The pipelines a run uses are now
+listed beside the shaders (`turok_evolution.d3d12.pipelines`,
+`turok_evolution.vulkan.pipelines`), and the next run makes them in the
+background as their shaders load, the 1024 used most recently, ahead of the
+draws (`RECOMP_PIPELINE_PRELOAD=0` turns that off). What a machine has never
+drawn before can still appear late once.
 Vertex layouts are cached separately for each attribute mask. A shader
 that fails compilation or creation is remembered for the rest of the run,
 using the generic pixel shader where available, rather than retried on
