@@ -47,6 +47,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "video_settings.h"
+#include "weapon_wheel.h"
 
 extern ptrdiff_t g_xbox_mem_offset;
 extern void nv2a_gpu_set_render_scale(float scale);
@@ -77,6 +78,7 @@ extern void nv2a_gpu_set_pixel_lighting(int mode);
 extern void nv2a_gpu_allow_dlaa(int allowed);
 extern void nv2a_gpu_set_scene_width(int screen);
 extern void mcpx_apu_set_resample_quality(int high);
+extern void nv2a_gpu_overlay_image(const uint32_t *bgra, uint32_t width, uint32_t height);
 
 /* ── Settings ─────────────────────────────────────────────────── */
 
@@ -88,7 +90,7 @@ enum { SET_RESOLUTION, SET_ASPECT, SET_CUTSCENES, SET_DISPLAY, SET_VSYNC, SET_FR
        SET_HEAT_HAZE, SET_SHADOWS, SET_LIGHTING, SET_ICONS,
        SET_MOUSE_LOOK, SET_MOUSE_SPEED, SET_FLIGHT_MOUSE, SET_FLIGHT_SPEED, SET_FLIGHT_INVERT,
        SET_CONTROLLER_AIM, SET_LADDER_FREELOOK, SET_LOOK_LIMIT, SET_CLUB_HOLD, SET_KEEP_WEAPONS,
-       SET_FALL_DAMAGE, SET_CROSSHAIR, SET_CROSSHAIR_SIZE, SET_AUDIO_OUTPUT, SET_RESAMPLING, SET_SKIP_INTRO,
+       SET_WEAPON_WHEEL, SET_FALL_DAMAGE, SET_CROSSHAIR, SET_CROSSHAIR_SIZE, SET_AUDIO_OUTPUT, SET_RESAMPLING, SET_SKIP_INTRO,
        SET_MENUS, SET_RENDERER, SET_EFFECT_ORDER, SETTING_COUNT };
 /* PC Settings' rows end here; Fall damage, the crosshair, Skip intro and Menus are
  * on Game Options (add_game_rows), Audio out and Resampling on Sound Options
@@ -237,6 +239,9 @@ static const VideoSetting k_settings[SETTING_COUNT] = {
     {"look_limit", "look limit", k_look_limits, COUNT(k_look_limits), 0},
     {"club_hold", "club hold", k_club_holds, COUNT(k_club_holds), 0},
     {"keep_weapons", "keep weapons", k_switches, COUNT(k_switches), 0},
+    /* Issue #45: left bumper (Black) or its key held shows the weapons in a
+     * ring, the right stick or the mouse picks (recomp_manual.c). */
+    {"weapon_wheel", "weapon wheel", k_switches, COUNT(k_switches), 0},
     {"fall_damage", "fall damage", k_fall_damages, COUNT(k_fall_damages), 0},
     /* On Game Options (add_game_rows). */
     {"crosshair_style", "style", k_crosshairs, COUNT(k_crosshairs), 0},
@@ -320,7 +325,7 @@ static const KeyName k_keys[] = {
  * mouse take it. */
 enum { BIND_FORWARD, BIND_BACK, BIND_LEFT, BIND_RIGHT, BIND_FIRE, BIND_MODE, BIND_JUMP, BIND_DUCK,
        BIND_NEXT, BIND_PREVIOUS, BIND_ZOOM, BIND_PAUSE, BIND_WEAPON_FIRST,
-       BIND_COUNT = BIND_WEAPON_FIRST + VIDEO_WEAPON_SLOTS };
+       BIND_WHEEL = BIND_WEAPON_FIRST + VIDEO_WEAPON_SLOTS, BIND_COUNT };
 static const struct {
     const char *key, *label, *target;
     int code;
@@ -336,6 +341,7 @@ static const struct {
     {"weapon_5", "rocket launcher", NULL, '5'}, {"weapon_6", "plasma cannon", NULL, '6'},
     {"weapon_7", "minigun", NULL, '7'}, {"weapon_8", "flamethrower", NULL, '8'},
     {"weapon_9", "gravity disruptor", NULL, '9'}, {"weapon_0", "explosives", NULL, '0'},
+    {"weapon_wheel", "weapon wheel", NULL, 'Q'},   /* held, with Weapon wheel on */
 };
 static int s_binds[BIND_COUNT];       /* each a k_keys index */
 static char s_ini_path[MAX_PATH];
@@ -406,6 +412,16 @@ unsigned video_settings_weapon_input(void)
     for (slot = 0; slot < VIDEO_WEAPON_SLOTS; slot++)
         if (xbox_KbmInputDown(k_keys[s_binds[BIND_WEAPON_FIRST + slot]].code)) down |= 1u << slot;
     return down;
+}
+
+unsigned video_settings_ticks(void)
+{
+    return (unsigned)GetTickCount();
+}
+
+int video_settings_wheel_key(void)
+{
+    return xbox_KbmInputDown(k_keys[s_binds[BIND_WHEEL]].code);
 }
 
 /* A value's index from its text; -1 if it is none of them. */
@@ -990,8 +1006,10 @@ static int values_of(int setting)
 #define GAME_TEXT_MENUS (GAME_TEXT_SKIP_INTRO + 1 + COUNT(k_switches))
 #define GAME_TEXT_RENDERER (GAME_TEXT_MENUS + 1 + COUNT(k_cutscenes))
 #define GAME_TEXT_EFFECT_ORDER (GAME_TEXT_RENDERER + 1 + COUNT(k_renderers))
-#define GAME_TEXT_RESTART (GAME_TEXT_EFFECT_ORDER + 1 + COUNT(k_effect_orders))   /* Video Options' note */
+#define GAME_TEXT_WEAPON_WHEEL (GAME_TEXT_EFFECT_ORDER + 1 + COUNT(k_effect_orders))
+#define GAME_TEXT_RESTART (GAME_TEXT_WEAPON_WHEEL + 1 + COUNT(k_switches))   /* Video Options' note */
 #define GAME_TEXT_BLANK (GAME_TEXT_RESTART + 1)                             /* (and the note when not shown) */
+#define GAME_TEXT_WHEEL_KEY (GAME_TEXT_BLANK + 1)                           /* PC Controls' last row's label */
 
 static int in_game_text(int setting)
 {
@@ -1002,7 +1020,7 @@ static int in_game_text(int setting)
            setting == SET_LOD_RANGE || setting == SET_LIGHTING || setting == SET_RESAMPLING ||
            setting == SET_FALL_DAMAGE || setting == SET_CROSSHAIR || setting == SET_CROSSHAIR_SIZE ||
            setting == SET_SKIP_INTRO || setting == SET_MENUS || setting == SET_RENDERER ||
-           setting == SET_EFFECT_ORDER;
+           setting == SET_EFFECT_ORDER || setting == SET_WEAPON_WHEEL;
 }
 
 static int text_label(int setting)
@@ -1030,6 +1048,7 @@ static int text_label(int setting)
     if (setting == SET_MENUS) return GAME_TEXT_MENUS;
     if (setting == SET_RENDERER) return GAME_TEXT_RENDERER;
     if (setting == SET_EFFECT_ORDER) return GAME_TEXT_EFFECT_ORDER;
+    if (setting == SET_WEAPON_WHEEL) return GAME_TEXT_WEAPON_WHEEL;
     for (s = 0; s < setting; s++)
         if (!in_game_text(s)) key += 1 + (values_of(s) == s ? k_settings[s].count : 0);
     return key;
@@ -2067,7 +2086,7 @@ static int edit_controls_screen(Node *screen, const char *unused)
         snprintf(page.rows[b].key, sizeof page.rows[b].key, "%s", k_binds[b].key);
         if (b < BIND_WEAPON_FIRST) page.rows[b].label = TEXT_BIND_LABEL(b);
         else {
-            page.rows[b].label = GAME_TEXT_WEAPONS + b - BIND_WEAPON_FIRST;
+            page.rows[b].label = b == BIND_WHEEL ? GAME_TEXT_WHEEL_KEY : GAME_TEXT_WEAPONS + b - BIND_WEAPON_FIRST;
             page.rows[b].text = GAME_TXM;
             page.rows[b].values_text = OPTIONS_TXM;
         }
@@ -2078,10 +2097,12 @@ static int edit_controls_screen(Node *screen, const char *unused)
 }
 
 /* PC Settings: the mouse's settings from Mouse look on, Video.hst's items
- * as Video Options' rows are, in its style. */
+ * as Video Options' rows are, in its style, a little closer together: all
+ * eleven fit without scrolling. */
+#define SETTINGS_STEP 2.52f
 static int edit_settings_screen(Node *screen, const char *unused)
 {
-    PageSpec page = {VIDEO_HST, GAME_TEXT_SETTINGS_TITLE, SETTINGS_ROWS_END - SET_MOUSE_LOOK, VIDEO_STEP, TEXT_SCALE, NULL,
+    PageSpec page = {VIDEO_HST, GAME_TEXT_SETTINGS_TITLE, SETTINGS_ROWS_END - SET_MOUSE_LOOK, SETTINGS_STEP, TEXT_SCALE, NULL,
                      GAME_TXM};
     int r, s;
     (void)unused;
@@ -2698,7 +2719,7 @@ static int write_patch(const char *game_dir)
                 if (in_game_text(s) && text_label(s) > key && text_label(s) < next) next = text_label(s), found = s;
             /* The weapon rows' labels in their place among them. */
             if (!weapons && (found < 0 || next > GAME_TEXT_WEAPONS)) {
-                for (s = BIND_WEAPON_FIRST; s < BIND_COUNT; s++)
+                for (s = BIND_WEAPON_FIRST; s < BIND_WHEEL; s++)
                     add_title_text(&files[GAME_TEXT].data, GAME_TEXT_WEAPONS + s - BIND_WEAPON_FIRST, k_binds[s].label);
                 weapons = 1;
             }
@@ -2710,6 +2731,7 @@ static int write_patch(const char *game_dir)
     }
     add_text(&files[GAME_TEXT].data, GAME_TEXT_RESTART, "Restart the game to apply");
     add_text(&files[GAME_TEXT].data, GAME_TEXT_BLANK, " ");
+    add_title_text(&files[GAME_TEXT].data, GAME_TEXT_WHEEL_KEY, k_binds[BIND_WHEEL].label);
     for (i = 0; i < KEY_COUNT; i++) add_title_text(&files[OPTIONS_TEXT].data, TEXT_KEYS + i, k_keys[i].name);
     /* Each language's Options.txm and GameOptions.txm (their keys are
      * American's): the same entries added, in English. */
@@ -3125,6 +3147,7 @@ static void apply_frames(void)
 #define CROSSHAIR_PIXELS (CROSSHAIR_CANVAS * CROSSHAIR_CANVAS * 4 / 3 + 1)
 static uint32_t s_crosshair_original[32 * 32], s_rocket_original[64 * 64];   /* BGRA, the top level */
 static int s_crosshair_loaded, s_rocket_loaded;
+static int s_wheel_font;               /* the weapon wheel can be drawn (load_wheel_font) */
 static uint32_t s_crosshair_colour = 0xFFE02020u;   /* the original's, once read */
 
 static uint32_t bgra(int r, int g, int b, int a)
@@ -3168,6 +3191,45 @@ static int load_crosshair_file(Trees *trees, const char *path, int side, uint32_
     return ok;
 }
 
+static int wheel_file(void *trees, const char *path, uint8_t **data, size_t *size)
+{
+    Buffer file = {0};
+    int ok = trees_read((Trees *)trees, path, &file);
+    *data = file.data;
+    *size = file.size;
+    return ok;
+}
+
+/* The weapon wheel's letters, the menus' own font, and its pictures, the
+ * weapons' own models: both from the archives. */
+static void load_wheel_font(Trees *trees)
+{
+    uint32_t *atlas = (uint32_t *)calloc(WHEEL_ATLAS_WIDTH * WHEEL_ATLAS_HEIGHT, 4);
+    uint32_t *letters = (uint32_t *)malloc(WHEEL_FONT_WIDTH * WHEEL_FONT_HEIGHT * 4);
+    Buffer texture = {0}, font = {0};
+    int y;
+    if (atlas && letters &&
+            trees_read(trees, "data\\textures\\onscreengraphics\\fonts\\turokfont_regular_nm.tgax", &texture) &&
+            texture.size >= 32 + (size_t)WHEEL_FONT_WIDTH * WHEEL_FONT_HEIGHT &&
+            trees_read(trees, "data\\fonts\\turokfont_regular.fnt", &font)) {
+        dxt3_decode(texture.data + 32, WHEEL_FONT_WIDTH, WHEEL_FONT_HEIGHT, letters);
+        for (y = 0; y < WHEEL_FONT_HEIGHT; y++)
+            memcpy(atlas + y * WHEEL_ATLAS_WIDTH, letters + y * WHEEL_FONT_WIDTH, WHEEL_FONT_WIDTH * 4);
+        s_wheel_font = weapon_wheel_font(atlas, font.data, font.size);
+    }
+    if (s_wheel_font) {
+        uint32_t drawn = weapon_wheel_pictures(atlas, wheel_file, trees);
+        weapon_wheel_use_pictures(atlas, drawn);
+        if (drawn != (2u << WHEEL_MAX) - 2)
+            fprintf(stderr, "[VIDEO] weapon wheel: some weapons have no picture (%x drawn); shown by name\n", drawn);
+        nv2a_gpu_overlay_image(atlas, WHEEL_ATLAS_WIDTH, WHEEL_ATLAS_HEIGHT);
+    } else fprintf(stderr, "[VIDEO] weapon wheel: the menu font is not as expected; no wheel\n");
+    free(atlas);
+    free(letters);
+    free(texture.data);
+    free(font.data);
+}
+
 static void load_crosshairs(const char *game_dir)
 {
     Trees trees;
@@ -3180,6 +3242,7 @@ static void load_crosshairs(const char *game_dir)
                                              32, s_crosshair_original);
     s_rocket_loaded = load_crosshair_file(&trees, "data\\textures\\onscreengraphics\\mainscreen\\osg_bg_rocketret.tgax",
                                           64, s_rocket_original);
+    load_wheel_font(&trees);
     trees_close(&trees);
     /* Drawn crosshairs take the original's colour: its solid pixels' mean. */
     for (i = 0; s_crosshair_loaded && i < 32 * 32; i++)
@@ -3413,6 +3476,7 @@ static void apply_setting(int setting)
     case SET_CROSSHAIR_SIZE: apply_crosshair(); break;
     case SET_FALL_DAMAGE:            /* read at each landing */
     case SET_KEEP_WEAPONS:           /* read at each level's start */
+    case SET_WEAPON_WHEEL:           /* read each frame */
     case SET_SKIP_INTRO:             /* read when building the startup screens */
     case SET_RENDERER:               /* read at start-up */
     case SET_EFFECT_ORDER:           /* read each frame */
@@ -3439,6 +3503,21 @@ static void menu_scroll(void);
 
 static float s_mouse_turn[2];          /* yaw, pitch: stick units x seconds, not yet used */
 static float s_mouse_steer[2];         /* flight: right, up, the same units */
+static float s_wheel_mouse[2];         /* the weapon wheel's pointer: right, up, at most 1 from rest */
+static DWORD s_wheel_until;            /* the wheel has the mouse until then */
+static int s_wheel_open;
+
+/* Each frame the wheel is open: where the mouse has its pointer (right, up).
+ * Called with 0 when it closes. */
+#define WHEEL_MOUSE_REACH 160.0f       /* mouse counts from the middle to the edge */
+void video_settings_wheel_mouse(int open, float *x, float *y)
+{
+    if (!open || !s_wheel_open) s_wheel_mouse[0] = s_wheel_mouse[1] = 0;
+    s_wheel_open = open;
+    s_wheel_until = GetTickCount() + 300;
+    *x = s_wheel_mouse[0];
+    *y = s_wheel_mouse[1];
+}
 
 void video_settings_mouse_look(void)
 {
@@ -3482,6 +3561,17 @@ void video_settings_mouse_look(void)
     }
     if (s_in_menu) {
         s_mouse_turn[0] = s_mouse_turn[1] = 0;
+        return;
+    }
+    /* The weapon wheel open: the mouse moves its pointer, not the view. */
+    if (s_wheel_open && (int32_t)(GetTickCount() - s_wheel_until) < 0) {
+        float length;
+        s_wheel_mouse[0] += (float)dx / WHEEL_MOUSE_REACH;
+        s_wheel_mouse[1] -= (float)dy / WHEEL_MOUSE_REACH;
+        length = sqrtf(s_wheel_mouse[0] * s_wheel_mouse[0] + s_wheel_mouse[1] * s_wheel_mouse[1]);
+        if (length > 1.0f) { s_wheel_mouse[0] /= length; s_wheel_mouse[1] /= length; }
+        s_mouse_turn[0] = s_mouse_turn[1] = 0;
+        s_mouse_steer[0] = s_mouse_steer[1] = 0;
         return;
     }
     /* Each step of Mouse speed (Flight speed flying) 1.4 times the last. */
@@ -3629,6 +3719,14 @@ int video_settings_keep_decals(void)
 int video_settings_keep_weapons(void)
 {
     return s_values[SET_KEEP_WEAPONS] != 0 && !s_flying_level;
+}
+
+/* The weapon wheel (recomp_manual.c). Offered: turned on, its letters read,
+ * and the game in play on foot -- no menu, cutscene, loading or flying level. */
+int video_settings_weapon_wheel(void)
+{
+    return s_values[SET_WEAPON_WHEEL] && s_wheel_font && !s_in_menu && !s_front_end && !s_pause_menu && !s_cinema &&
+           !s_loading && !s_flying_level;
 }
 
 /* Fall damage: 0 the game's, 1 half, 2 none. */

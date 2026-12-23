@@ -38,4 +38,7 @@ float video_settings_lod_factor(void) { return 1.0f; }
 int video_settings_language(void) { return 0; }
 int video_settings_keep_weapons(void) { return 0; }
 unsigned video_settings_weapon_input(void) { return 0; }
+int video_settings_weapon_wheel(void) { return 0; }
+int video_settings_wheel_key(void) { return 0; }
+void video_settings_wheel_mouse(int open, float *x, float *y) { (void)open; *x = *y = 0.0f; }
 int video_settings_enhanced_shadows(void) { return 0; }

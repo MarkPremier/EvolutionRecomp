@@ -1,9 +1,8 @@
 # Native Linux port
 
-This `linux-native` branch builds Turok: Evolution as a native Linux program,
-separate from the Windows release (whose instructions and figures are in
-README.md; Windows code paths are unchanged here). It uses the fork's
-renderer on its own Vulkan backend (with Microsoft's DirectX Shader Compiler),
+Turok: Evolution also builds as a native Linux program, from the same source
+as the Windows one (whose instructions and figures are in README.md). It uses
+the fork's renderer on its own Vulkan backend (with Microsoft's DirectX Shader Compiler),
 SDL2 for the window, sound and input, and the DSP56300 audio engine.
 
 Status: plays through menus, saves and levels, with the enhanced Options menu
@@ -14,8 +13,9 @@ enhancements (about 130 to 190 fps uncapped).
 
 ## Playing a release
 
-Linux releases are tagged `linux-v*` on GitHub, as pre-releases beside the
-Windows ones. Needs a 64-bit Linux with glibc 2.38 or newer (Ubuntu 24.04,
+From Beta v0.7.53, each release on GitHub has the Linux build beside the
+Windows one, with the same version number (`EvolutionRecomp-linux-x86_64-v*.tar.gz`;
+the older `linux-v*` releases were Linux alone). Needs a 64-bit Linux with glibc 2.38 or newer (Ubuntu 24.04,
 Fedora 39, Debian 13 or later), a Vulkan 1.3 driver (Mesa RADV/ANV, or NVIDIA),
 SDL2 and OpenSSL 3. On Ubuntu or Debian:
 
@@ -88,7 +88,7 @@ runs use the cache.
 
 ## Building from source
 
-Use the matching `linux-native` branch of the toolkit
+Use the `turok-evolution` branch of the toolkit
 ([MarkPremier/xboxrecomp](https://github.com/MarkPremier/xboxrecomp)) in a
 folder named `xboxrecomp_fork` beside this one. The generated guest C
 sources must already exist in `src/recomp/gen` (made from your own copy of
@@ -151,7 +151,8 @@ again to recapture. Keys are read only while the window has the focus.
 | Right mouse | Weapon mode (left trigger) |
 | Space / Enter | Jump, menu select (A) |
 | Backspace | Menu back (B) |
-| E / wheel down, Q / wheel up | Next / previous weapon (X / Y) |
+| Wheel down / up | Next / previous weapon (X / Y) |
+| Q (hold) | Weapon wheel, with PC Settings > Weapon wheel on (see README.md) |
 | Ctrl or C | Duck (white) |
 | Middle mouse or Z | Zoom (right stick click) |
 | Esc or Tab | Pause (Start); Esc is Back in menus |

@@ -66,5 +66,11 @@ int video_settings_fall_damage(void);
 #define VIDEO_WEAPON_SLOTS 10
 /* One bit per configured weapon slot, in default key order 1–0. */
 unsigned video_settings_weapon_input(void);
+/* The weapon wheel: whether it may open now, its key, and the mouse while it
+ * is open (right and up from its middle, at most 1). */
+int video_settings_weapon_wheel(void);
+int video_settings_wheel_key(void);
+unsigned video_settings_ticks(void);   /* milliseconds, wrapping */
+void video_settings_wheel_mouse(int open, float *x, float *y);
 
 #endif

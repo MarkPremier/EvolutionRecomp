@@ -1,0 +1,430 @@
+/* The weapon wheel's picture (weapon_wheel.h). */
+#include "weapon_wheel.h"
+
+#include <math.h>
+#include <string.h>
+
+#define PI 3.14159265f
+
+/* In the picture's heights: a disc in the middle with the chosen weapon's name,
+ * the weapons round it, and a thin line round them. */
+#define DISC       0.168f
+#define RING_IN    0.184f
+#define RING_OUT   0.420f
+#define LIFT       0.014f               /* the chosen one, out of the ring */
+#define OUTER      0.442f
+#define GAP        0.009f               /* between two weapons */
+#define LINE       0.0016f              /* a thin line */
+#define FEATHER    0.0012f              /* an edge's soft rim: about a pixel at 1080 lines */
+#define NAME_SIZE  0.034f               /* a line of a weapon's name */
+#define AMMO_SIZE  0.028f
+#define TITLE_SIZE 0.046f               /* the chosen one's, in the middle */
+#define COUNT_SIZE 0.036f
+
+typedef struct Colour { float r, g, b, a; } Colour;
+
+/* A piece's colours at its inside and its outside. */
+static const Colour k_slice[2]  = {{0.13f, 0.13f, 0.14f, 0.62f}, {0.06f, 0.06f, 0.07f, 0.80f}};
+static const Colour k_empty[2]  = {{0.13f, 0.13f, 0.14f, 0.36f}, {0.06f, 0.06f, 0.07f, 0.52f}};
+static const Colour k_chosen[2] = {{0.42f, 0.24f, 0.02f, 0.62f}, {0.93f, 0.56f, 0.05f, 0.94f}};
+static const Colour k_middle    = {0.03f, 0.03f, 0.04f, 0.84f};
+static const Colour k_line      = {0.85f, 0.85f, 0.85f, 0.30f};
+static const Colour k_accent    = {1.00f, 0.80f, 0.28f, 1.00f};
+static const Colour k_hand      = {1.00f, 1.00f, 1.00f, 0.92f};
+static const Colour k_text      = {1.00f, 1.00f, 1.00f, 1.00f};
+static const Colour k_text_off  = {1.00f, 0.32f, 0.22f, 0.85f};
+
+/* By weapon ID. The names players know (the manual's and issue #45's), not
+ * the ones the program has for them at 0x229AC8 ("TECH WEAPON PULSE"). */
+static const char *const k_names[WHEEL_MAX + 1] = {
+    "", "War Club", "Bow", "Tek Bow", "Grenades", "Pistol", "Shotgun", "Flechette Gun", "Rocket Launcher",
+    "Plasma Cannon", "Flamethrower", "Spider Mine", "Gravity Disruptor", "Dark Matter Cube", "Crossbow",
+};
+
+/* ── The font ─────────────────────────────────────────────────── */
+
+/* turokfont_regular.fnt: sections with a 24-byte header each; the second, at
+ * 100, the 176 characters' widths and heights in pixels and the third, after
+ * it, their corners in the texture (left, top, right, bottom, 0 to 1).
+ * Codes are ASCII up to 127. */
+#define FNT_SIZES   100
+#define FNT_GLYPHS  176
+#define FNT_CORNERS (FNT_SIZES + FNT_GLYPHS * 8)
+#define FNT_LINE    32.0f               /* a character's height in pixels */
+
+typedef struct Glyph { float width, left, top, right, bottom; } Glyph;
+static Glyph s_glyphs[128];
+static int s_font;
+static uint32_t s_pictures;             /* by ID: shown by its picture */
+/* The part of its place that is drawn on, and its outline: the furthest pixels
+ * in OUTLINE directions, from that part's middle (right, down). */
+#define OUTLINE 16
+static struct { int left, top, right, bottom; float outline[OUTLINE][2]; } s_drawn[WHEEL_MAX + 1];
+
+int weapon_wheel_font(uint32_t *atlas, const uint8_t *fnt, size_t size)
+{
+    int c, x, y;
+    s_font = 0;
+    if (size < FNT_CORNERS + FNT_GLYPHS * 16) return 0;
+    for (c = 32; c < 128; c++) {
+        float wide[2], corner[4];
+        memcpy(wide, fnt + FNT_SIZES + c * 8, sizeof wide);
+        memcpy(corner, fnt + FNT_CORNERS + c * 16, sizeof corner);
+        if (!(wide[0] > 0.0f && wide[0] <= 64.0f && corner[0] >= 0.0f && corner[1] >= 0.0f &&
+              corner[2] <= 1.0f && corner[3] <= 1.0f && corner[2] >= corner[0] && corner[3] >= corner[1])) return 0;
+        s_glyphs[c].width = wide[0];
+        s_glyphs[c].left = corner[0] * WHEEL_FONT_WIDTH / WHEEL_ATLAS_WIDTH;
+        s_glyphs[c].top = corner[1] * WHEEL_FONT_HEIGHT / WHEEL_ATLAS_HEIGHT;
+        s_glyphs[c].right = corner[2] * WHEEL_FONT_WIDTH / WHEEL_ATLAS_WIDTH;
+        s_glyphs[c].bottom = corner[3] * WHEEL_FONT_HEIGHT / WHEEL_ATLAS_HEIGHT;
+    }
+    /* The texture's last corner is clear of characters. */
+    for (y = WHEEL_FONT_HEIGHT - 8; y < WHEEL_FONT_HEIGHT; y++)
+        for (x = WHEEL_FONT_WIDTH - 8; x < WHEEL_FONT_WIDTH; x++) atlas[y * WHEEL_ATLAS_WIDTH + x] = 0xFFFFFFFFu;
+    s_font = 1;
+    return 1;
+}
+
+void weapon_wheel_use_pictures(const uint32_t *atlas, uint32_t ids)
+{
+    int id, x, y, k, left, top;
+    s_pictures = 0;
+    for (id = 1; id <= WHEEL_MAX; id++) {
+        int l = WHEEL_PICTURE_WIDTH, t = WHEEL_PICTURE_HEIGHT, r = 0, b = 0;
+        float furthest[OUTLINE];
+        for (k = 0; k < OUTLINE; k++) furthest[k] = -1e9f;
+        if (!(ids >> id & 1)) continue;
+        weapon_wheel_picture_place(id, 0, &left, &top);
+        for (y = 0; y < WHEEL_PICTURE_HEIGHT; y++)
+            for (x = 0; x < WHEEL_PICTURE_WIDTH; x++)
+                if (atlas[(top + y) * WHEEL_ATLAS_WIDTH + left + x] >> 24) {
+                    if (x < l) l = x;
+                    if (x >= r) r = x + 1;
+                    if (y < t) t = y;
+                    if (y >= b) b = y + 1;
+                    for (k = 0; k < OUTLINE; k++) {
+                        float a = 2 * PI * (float)k / OUTLINE, far = cosf(a) * (float)x + sinf(a) * (float)y;
+                        if (far <= furthest[k]) continue;
+                        furthest[k] = far;
+                        s_drawn[id].outline[k][0] = (float)x;
+                        s_drawn[id].outline[k][1] = (float)y;
+                    }
+                }
+        if (r <= l || b <= t) continue;
+        for (k = 0; k < OUTLINE; k++) {
+            s_drawn[id].outline[k][0] -= (float)(l + r) / 2;
+            s_drawn[id].outline[k][1] -= (float)(t + b) / 2;
+        }
+        s_drawn[id].left = l; s_drawn[id].top = t; s_drawn[id].right = r; s_drawn[id].bottom = b;
+        s_pictures |= 1u << id;
+    }
+}
+
+void weapon_wheel_picture_place(int id, int pale, int *left, int *top)
+{
+    int place = id - 1 + (pale ? WHEEL_MAX : 0);
+    *left = place % 4 * WHEEL_PICTURE_WIDTH;
+    *top = WHEEL_FONT_HEIGHT + place / 4 * WHEEL_PICTURE_HEIGHT;
+}
+
+/* ── Triangles ────────────────────────────────────────────────── */
+
+typedef struct Drawing {
+    float *out;
+    int count;
+    float shown, scale;
+} Drawing;
+
+static Colour between(Colour a, Colour b, float t)
+{
+    const Colour c = {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t};
+    return c;
+}
+
+static void vertex(Drawing *d, float x, float y, float u, float v, Colour c, float alpha)
+{
+    float *o = d->out + d->count++ * WHEEL_FLOATS;
+    o[0] = x * d->scale; o[1] = y * d->scale; o[2] = u; o[3] = v;
+    o[4] = c.r; o[5] = c.g; o[6] = c.b; o[7] = c.a * alpha * d->shown;
+}
+
+/* Four corners (x, y, alpha), in order round the quad, the first two of one
+ * plain colour and the others of another. */
+static void quad(Drawing *d, const float p[4][3], Colour near, Colour far)
+{
+    static const int order[6] = {0, 1, 2, 0, 2, 3};
+    const float u = (WHEEL_FONT_WIDTH - 4.0f) / WHEEL_ATLAS_WIDTH, v = (WHEEL_FONT_HEIGHT - 4.0f) / WHEEL_ATLAS_HEIGHT;
+    int i;
+    if (d->count + 6 > WHEEL_VERTICES) return;
+    for (i = 0; i < 6; i++) vertex(d, p[order[i]][0], p[order[i]][1], u, v, order[i] < 2 ? near : far, p[order[i]][2]);
+}
+
+/* A piece of a ring from angle `from` to `to` (clockwise from the top),
+ * `inset` in from both ends, its edges softened; of one colour inside and
+ * another outside. A whole ring has no ends. */
+static void band(Drawing *d, float in, float out, float from, float to, float inset, Colour inside, Colour outside)
+{
+    const float radius[4] = {in - FEATHER, in, out, out + FEATHER}, ring_alpha[4] = {0, 1, 1, 0};
+    const int whole = to - from > 2 * PI - 1e-4f && inset == 0;
+    int steps = (int)((to - from) / 0.05f) + 1, r, s;
+    for (r = 0; r < 3; r++)
+        for (s = whole ? 0 : -1; s < steps + !whole; s++) {
+            float p[4][3];
+            int k;
+            for (k = 0; k < 4; k++) {
+                int ring = r + (k >= 2), side = s + (k == 1 || k == 2);
+                float R = radius[ring], a, end = 1.0f;
+                float first = from + inset / (R > inset ? R : inset), last = to - inset / (R > inset ? R : inset);
+                if (last < first) first = last = (from + to) / 2;
+                if (side < 0) a = first - FEATHER / R, end = 0.0f;
+                else if (side > steps) a = last + FEATHER / R, end = 0.0f;
+                else a = first + (last - first) * side / steps;
+                p[k][0] = sinf(a) * R; p[k][1] = -cosf(a) * R; p[k][2] = ring_alpha[ring] * end;
+            }
+            quad(d, (const float (*)[3])p, r < 2 ? inside : outside, r < 1 ? inside : outside);
+        }
+}
+
+/* A round plate, its edge softened. */
+static void disc(Drawing *d, float radius, Colour c)
+{
+    int s, k;
+    for (s = 0; s < 96; s++) {
+        float a = 2 * PI * (float)s / 96, b = 2 * PI * (float)(s + 1) / 96;
+        for (k = 0; k < 2; k++) {
+            const float in = k ? radius : 0, out = k ? radius + FEATHER : radius;
+            const float p[4][3] = {{sinf(a) * in, -cosf(a) * in, 1}, {sinf(b) * in, -cosf(b) * in, 1},
+                                   {sinf(b) * out, -cosf(b) * out, k ? 0.0f : 1.0f}, {sinf(a) * out, -cosf(a) * out, k ? 0.0f : 1.0f}};
+            quad(d, p, c, c);
+        }
+    }
+}
+
+/* A level line centred on (0, y), gone at its ends. */
+static void rule(Drawing *d, float y, float half, Colour c)
+{
+    int side;
+    for (side = -1; side <= 1; side += 2) {
+        const float x = half * (float)side;
+        const float p[4][3] = {{0, y - LINE / 2, 1}, {0, y + LINE / 2, 1}, {x, y + LINE / 2, 0}, {x, y - LINE / 2, 0}};
+        quad(d, p, c, c);
+    }
+}
+
+static float text_width(const char *text, size_t length, float size)
+{
+    float width = 0;
+    size_t i;
+    for (i = 0; i < length; i++) width += s_glyphs[text[i] & 127].width;
+    return width * size / FNT_LINE;
+}
+
+/* `text` centred on (x, y), its lines `size` high. */
+static void draw_text(Drawing *d, const char *text, size_t length, float x, float y, float size, Colour c)
+{
+    static const int order[6] = {0, 1, 2, 0, 2, 3};
+    size_t i;
+    x -= text_width(text, length, size) / 2;
+    y -= size / 2;
+    for (i = 0; i < length; i++) {
+        const Glyph *g = &s_glyphs[text[i] & 127];
+        float wide = (g->right - g->left) * WHEEL_ATLAS_WIDTH * size / FNT_LINE;
+        float high = (g->bottom - g->top) * WHEEL_ATLAS_HEIGHT * size / FNT_LINE;
+        const float p[4][4] = {{x, y, g->left, g->top}, {x + wide, y, g->right, g->top},
+                               {x + wide, y + high, g->right, g->bottom}, {x, y + high, g->left, g->bottom}};
+        int k;
+        if (d->count + 6 > WHEEL_VERTICES) return;
+        for (k = 0; text[i] != ' ' && k < 6; k++)
+            vertex(d, p[order[k]][0], p[order[k]][1], p[order[k]][2], p[order[k]][3], c, 1.0f);
+        x += g->width * size / FNT_LINE;
+    }
+}
+
+/* A weapon's picture centred on (x, y). */
+static void draw_picture(Drawing *d, const WheelWeapon *weapon, int pale, float x, float y, float wide, float high)
+{
+    static const int order[6] = {0, 1, 2, 0, 2, 3};
+    const Colour c = {1, 1, 1, weapon->usable ? 1.0f : 0.30f};
+    const float edge = 0.5f;            /* not the pixels past it */
+    int left, top, i, id = weapon->id;
+    float p[4][4];
+    if (d->count + 6 > WHEEL_VERTICES) return;
+    weapon_wheel_picture_place(weapon->id, pale, &left, &top);
+    for (i = 0; i < 4; i++) {
+        int right = i == 1 || i == 2, bottom = i >= 2;
+        p[i][0] = x + (right ? wide : -wide) / 2;
+        p[i][1] = y + (bottom ? high : -high) / 2;
+        p[i][2] = (left + (right ? s_drawn[id].right - edge : s_drawn[id].left + edge)) / WHEEL_ATLAS_WIDTH;
+        p[i][3] = (top + (bottom ? s_drawn[id].bottom - edge : s_drawn[id].top + edge)) / WHEEL_ATLAS_HEIGHT;
+    }
+    for (i = 0; i < 6; i++) vertex(d, p[order[i]][0], p[order[i]][1], p[order[i]][2], p[order[i]][3], c, 1.0f);
+}
+
+/* A weapon's name on one line, or two at the space that evens them, with its
+ * ammunition under it, all centred on (x, y) and shrunk to `room` across.
+ * `ruled` puts a line above the name and one between it and the ammunition. */
+static void draw_weapon(Drawing *d, const WheelWeapon *weapon, float x, float y, float room, float name_size,
+                        float ammo_size, int ruled, Colour name_colour, Colour ammo_colour)
+{
+    const char *name = weapon->id > 0 && weapon->id <= WHEEL_MAX ? k_names[weapon->id] : "", *space, *cut = NULL;
+    size_t length = strlen(name), ammo = strlen(weapon->ammo);
+    const float apart = ruled ? 0.016f : 0;    /* the name and what is above and under it */
+    float widest = text_width(name, length, name_size), height, scale = 1.0f, shrink;
+    for (space = strchr(name, ' '); space; space = strchr(space + 1, ' ')) {
+        float a = text_width(name, (size_t)(space - name), name_size);
+        float b = text_width(space + 1, strlen(space + 1), name_size);
+        if (a < b) a = b;
+        if (a < widest) widest = a, cut = space;
+    }
+    if (widest > room) scale = room / widest;
+    shrink = text_width(weapon->ammo, ammo, ammo_size);
+    if (shrink > room) ammo_size *= room / shrink;
+    name_size *= scale;
+    height = name_size * (cut ? 2 : 1) + (ammo ? ammo_size + apart : 0);
+    y += name_size / 2 - height / 2;
+    if (ruled) rule(d, y - name_size / 2 - apart / 2, room / 2, k_line);
+    if (cut) {
+        draw_text(d, name, (size_t)(cut - name), x, y, name_size, name_colour);
+        y += name_size;
+        name = cut + 1;
+        length = strlen(name);
+    }
+    draw_text(d, name, length, x, y, name_size, name_colour);
+    y += name_size / 2;
+    if (ruled) rule(d, y + apart / 2, room / 2, k_line);
+    if (ammo) draw_text(d, weapon->ammo, ammo, x, y + apart + ammo_size / 2, ammo_size, ammo_colour);
+}
+
+/* ── The wheel ────────────────────────────────────────────────── */
+
+/* Whether a point is well on the piece of the ring at angle `at` (`half` to
+ * each side). */
+static int point_on_piece(float x, float y, float at, float half, int count)
+{
+    const float margin = 0.008f;
+    float radius = sqrtf(x * x + y * y), off = atan2f(x, -y) - at;
+    off -= 2 * PI * floorf(off / (2 * PI) + 0.5f);
+    return radius > RING_IN + margin && radius < RING_OUT - margin &&
+           (count < 2 || (half - fabsf(off)) * radius > GAP / 2 + 0.002f);
+}
+
+/* The same for a box round (x, y), `wide` and `high` to each side. */
+static int on_piece(float x, float y, float wide, float high, float at, float half, int count)
+{
+    int k;
+    for (k = 0; k < 4; k++)
+        if (!point_on_piece(x + (k & 1 ? wide : -wide), y + (k & 2 ? high : -high), at, half, count)) return 0;
+    return 1;
+}
+
+/* And for a weapon's picture, `scale` a pixel: its outline, not its corners. */
+static int picture_on_piece(int id, float x, float y, float scale, float at, float half, int count)
+{
+    int k;
+    for (k = 0; k < OUTLINE; k++)
+        if (!point_on_piece(x + s_drawn[id].outline[k][0] * scale, y + s_drawn[id].outline[k][1] * scale, at, half,
+                            count)) return 0;
+    return 1;
+}
+
+/* How wide text about three lines high can be in the middle of a piece. */
+static float text_room(float at, float half, int count)
+{
+    const float middle = (RING_IN + RING_OUT) / 2;
+    float wide = 0.115f;
+    while (wide > 0.04f && !on_piece(sinf(at) * middle, -cosf(at) * middle, wide, 0.044f, at, half, count)) wide -= 0.0025f;
+    return 2 * wide;
+}
+
+/* A weapon's picture with its ammunition under it, as large as the piece has
+ * room for; moved out with the piece by `lift`. */
+static void draw_pictured(Drawing *d, const WheelWeapon *weapon, int pale, float at, float half, int count, float lift,
+                          Colour c)
+{
+    const float across = (float)(s_drawn[weapon->id].right - s_drawn[weapon->id].left);
+    const float down = (float)(s_drawn[weapon->id].bottom - s_drawn[weapon->id].top);
+    /* Sizes are of the longer side: a narrow picture is not a tall one. */
+    const float w = across > down ? 1.0f : across / down, h = across > down ? down / across : 1.0f;
+    size_t ammo = strlen(weapon->ammo);
+    float line = ammo ? AMMO_SIZE : 0, text = text_width(weapon->ammo, ammo, AMMO_SIZE) / 2, size = AMMO_SIZE;
+    const float middle = (RING_IN + RING_OUT) / 2, small = 0.06f;
+    float best = small, best_at = middle, side, words = text < 0.055f ? text : 0.055f, x, y;
+    int step;
+    /* In the middle, or as far from it as makes the picture larger. */
+    for (step = 0; step < 17; step++) {
+        float radius = middle + 0.005f * (float)(step & 1 ? (step + 1) / 2 : -step / 2);
+        x = sinf(at) * radius; y = -cosf(at) * radius;
+        for (side = 0.19f; side > best * 1.03f; side -= 0.004f)
+            if (picture_on_piece(weapon->id, x, y - line / 2, side * w / across, at, half, count) &&
+                    (!ammo || on_piece(x, y + side * h / 2, words, line / 2, at, half, count))) {
+                best = side; best_at = radius;
+                break;
+            }
+    }
+    x = sinf(at) * (best_at + lift); y = -cosf(at) * (best_at + lift);
+    draw_picture(d, weapon, pale, x, y - line / 2, best * w, best * h);
+    if (!ammo) return;
+    if (text > words) size *= words / text;
+    draw_text(d, weapon->ammo, ammo, x, y + best * h / 2, size, c);
+}
+
+int weapon_wheel_pick(int count, int previous, float x, float y)
+{
+    float angle, place;
+    int chosen;
+    if (count <= 0) return -1;
+    if (previous >= count) previous = -1;
+    if (x * x + y * y < 0.5f * 0.5f) return previous;
+    angle = atan2f(x, y);                                  /* clockwise from the top */
+    place = angle / (2 * PI) * (float)count;
+    if (previous >= 0) {
+        float away = place - (float)previous;
+        away -= (float)count * floorf(away / (float)count + 0.5f);
+        if (fabsf(away) < 0.58f) return previous;          /* over the edge by a little */
+    }
+    chosen = (int)floorf(place + 0.5f) % count;
+    return chosen < 0 ? chosen + count : chosen;
+}
+
+int weapon_wheel_build(const WheelWeapon *weapons, int count, int chosen, int in_hand, float shown, float lifted,
+                       float *out)
+{
+    const float away = shown < 0 ? 1 : shown > 1 ? 0 : 1 - shown;
+    Drawing d = {out, 0, 1 - away, 1 - 0.07f * away * away};      /* it comes up as it fades in */
+    const float middle = (RING_IN + RING_OUT) / 2;
+    const Colour faint = {k_line.r, k_line.g, k_line.b, k_line.a * 0.6f};
+    float step, half;
+    int i, k, named = chosen >= 0 && chosen < count ? chosen : in_hand;
+    if (!s_font || count <= 0 || count > WHEEL_MAX) return 0;
+    lifted = lifted < 0 ? 0 : lifted > 1 ? 1 : lifted;
+    lifted = lifted * (2 - lifted);
+    step = 2 * PI / (float)count;
+    half = step / 2;
+    disc(&d, DISC, k_middle);
+    band(&d, DISC - LINE, DISC, 0, 2 * PI, 0, k_line, k_line);
+    band(&d, OUTER - LINE, OUTER, 0, 2 * PI, 0, faint, faint);
+    for (i = 0; i < count; i++) {
+        const WheelWeapon *weapon = &weapons[i];
+        const int on = i == chosen;
+        const float at = step * (float)i, from = at - half, to = at + half, lift = on ? LIFT * lifted : 0;
+        const Colour *plain = weapon->usable ? k_slice : k_empty;
+        const Colour text = weapon->usable ? k_text : k_text_off;
+        Colour c[2];
+        for (k = 0; k < 2; k++) c[k] = on && weapon->usable ? between(plain[k], k_chosen[k], 0.4f + 0.6f * lifted) : plain[k];
+        band(&d, RING_IN + lift, RING_OUT + lift, from, to, GAP / 2, c[0], c[1]);
+        if (on) {
+            const Colour edge = weapon->usable ? k_accent : k_text_off;
+            band(&d, RING_OUT + lift - 0.005f, RING_OUT + lift, from, to, GAP / 2, edge, edge);
+            band(&d, DISC - 0.004f, DISC + 0.002f, from, to, GAP / 2, edge, edge);    /* what the stick points to */
+        }
+        if (i == in_hand) band(&d, RING_IN + lift, RING_IN + lift + 0.005f, from, to, GAP / 2, k_hand, k_hand);
+        if (weapon->id > 0 && weapon->id <= WHEEL_MAX && s_pictures >> weapon->id & 1)
+            draw_pictured(&d, weapon, !on || !weapon->usable, at, half, count, lift, text);
+        else draw_weapon(&d, weapon, sinf(at) * (middle + lift), -cosf(at) * (middle + lift), text_room(at, half, count),
+                         NAME_SIZE, AMMO_SIZE, 0, text, text);
+    }
+    if (named >= 0 && named < count)
+        draw_weapon(&d, &weapons[named], 0, 0, 0.27f, TITLE_SIZE, COUNT_SIZE, 1, k_text,
+                    weapons[named].usable ? k_text : k_text_off);
+    return d.count;
+}

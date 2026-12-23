@@ -40,7 +40,8 @@ int main(void)
     assert(value_index(SET_EFFECT_ORDER, "original") == 0 && value_index(SET_EFFECT_ORDER, "Fixed") == 1);
     assert(strlen(k_settings[SET_EFFECT_ORDER].label) <= 15 && in_game_text(SET_EFFECT_ORDER));
     assert(text_label(SET_EFFECT_ORDER) == text_label(SET_RENDERER) + 1 + k_settings[SET_RENDERER].count);
-    assert(GAME_TEXT_RESTART == text_label(SET_EFFECT_ORDER) + 1 + k_settings[SET_EFFECT_ORDER].count && GAME_TEXT_BLANK < 256);
+    assert(GAME_TEXT_RESTART == text_label(SET_WEAPON_WHEEL) + 1 + k_settings[SET_WEAPON_WHEEL].count &&
+           GAME_TEXT_WHEEL_KEY == GAME_TEXT_BLANK + 1 && GAME_TEXT_WHEEL_KEY < 256);
     /* Video Options' rows: Renderer, then every setting before Mouse look once, Effect order after Heat haze. */
     {
         int row, seen[SETTING_COUNT] = {0};

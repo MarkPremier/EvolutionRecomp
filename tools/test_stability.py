@@ -67,10 +67,15 @@ def game_functions(root, output):
         settings[settings.index("enum { SET_RESOLUTION"):settings.index("/* Mouse look's state")] +
         settings[settings.index("#define TEXT_ENTRY"):settings.index("/* Then the controls page's:")] +
         function(settings, "static int value_index(") +
-        settings[settings.index("#define VIDEO_ROWS"):settings.index("#define CONTROLS_STEP")] +
+        settings[settings.index("#ifdef _WIN32\n#define VIDEO_ROWS"):settings.index("#define CONTROLS_STEP")] +
         settings[settings.index("static int s_flying_level;"):settings.index("/* Keep weapons: the weapons you own")] +
         settings[settings.index("static void apply_dlaa_scene("):settings.index("/* ── Menu pointer")],
         encoding="utf-8")
+    (output / "weapon_wheel.h").write_text((root / "src/weapon_wheel.h").read_text(encoding="utf-8"), encoding="utf-8")
+    (output / "weapon_wheel_under_test.inc").write_text(
+        (root / "src/weapon_wheel.c").read_text(encoding="utf-8"), encoding="utf-8")
+    (output / "weapon_pictures_under_test.inc").write_text(
+        (root / "src/weapon_pictures.c").read_text(encoding="utf-8"), encoding="utf-8")
     source = (root / "src/recomp_manual.c").read_text(encoding="utf-8")
     (output / "controller_aim_under_test.inc").write_text(
         function(source, "static float guest_float(") +
@@ -185,6 +190,8 @@ def main():
         ("particle_simulation.c", []),
         ("weapon_emission.c", []),
         ("shotgun_origin.c", []),
+        ("weapon_wheel.c", []),
+        ("weapon_pictures.c", []),
         ("gpu_shader_cache.cpp", graphics),
         ("gpu_dlss.cpp", graphics),
         ("gpu_shadow.cpp", graphics),

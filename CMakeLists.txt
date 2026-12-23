@@ -80,7 +80,7 @@ set(GAME_SOURCES
 # The enhanced Options menu drives the fork's D3D11 renderer: Windows, and the
 # Linux GPU build (Vulkan). The CPU renderer keeps the console's menus.
 if(WIN32 OR XBOXRECOMP_GPU_NATIVE)
-    list(APPEND GAME_SOURCES src/video_settings.c)
+    list(APPEND GAME_SOURCES src/video_settings.c src/weapon_wheel.c src/weapon_pictures.c)
 else()
     list(APPEND GAME_SOURCES src/video_settings_cpu.c)
 endif()
@@ -143,6 +143,10 @@ add_executable(${PROJECT_NAME} WIN32
 # Link against the xboxrecomp umbrella target (all 6 runtime libraries)
 target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp)
 target_compile_definitions(${PROJECT_NAME} PRIVATE ${RECOMP_LIFTED_DEFINITIONS})
+if(WIN32 OR XBOXRECOMP_GPU_NATIVE)
+    # The weapon wheel is drawn by the GPU renderer. One file's, so that the rest is not built again for it.
+    set_property(SOURCE src/recomp_manual.c APPEND PROPERTY COMPILE_DEFINITIONS RECOMP_WEAPON_WHEEL)
+endif()
 
 # Include paths for generated recomp headers
 target_include_directories(${PROJECT_NAME} PRIVATE
