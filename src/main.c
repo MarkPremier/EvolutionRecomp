@@ -586,7 +586,7 @@ static void on_graphics_lost(const char *why)
     snprintf(text, sizeof text,
              "The game has to close: the graphics driver stopped working.\n\n(%s)\n\n"
              "Your saved games are not affected. You can start the game again.\n\n"
-             "If it keeps happening, try updating the graphics driver, or another Renderer in Game Options. "
+             "If it keeps happening, try updating the graphics driver, or another Renderer in Video Options. "
              "To report it, send the game's log (turok_log.txt, beside the program).", why);
     MessageBoxA(NULL, text, "Turok: Evolution", MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
     fprintf(stderr, "[FATAL] closed\n");
