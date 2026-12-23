@@ -970,22 +970,24 @@ index 1d1cbf9..6ebb52e 100644
  /* Little-endian physical memory reads */
  static inline uint32_t ldl_le_phys(void *as, hwaddr addr) {
 diff --git a/src/apu/apu_state.h b/src/apu/apu_state.h
-index 342f1f8..5f5d6d9 100644
+index 342f1f8..2cc3e90 100644
 --- a/src/apu/apu_state.h
 +++ b/src/apu/apu_state.h
-@@ -100,6 +100,11 @@ static inline float run_svf(sv_filter *sv, float in) {
+@@ -100,6 +100,13 @@ static inline float run_svf(sv_filter *sv, float in) {
  #define HRTF_MAX_DELAY_SAMPLES  42
  #define HRTF_BUFLEN             (HRTF_NUM_TAPS + HRTF_MAX_DELAY_SAMPLES)
  #define HRTF_PARAM_SMOOTH_ALPHA 0.01f
 +/* One scale for both ears and every direction: the title's filters hold the
 + * difference in level between the ears (3 to 5 dB for a sound at the side),
-+ * which bringing each to unity gain threw away. This one leaves a sound ahead
-+ * of the listener as loud as that did. The hardware's own is not known. */
-+#define HRTF_COEFF_SCALE        (1.0f / 6.0f)
++ * which bringing each to unity gain threw away. The hardware's own is not
++ * known; an eighth, a plain shift, keeps 3D sounds on average as loud beside
++ * the music as they were with that (measured on Turok Evolution's own sounds
++ * in two levels, as heard). A sixth had them 2.5 to 3 dB louder, over it. */
++#define HRTF_COEFF_SCALE        (1.0f / 8.0f)
  
  typedef struct {
      int buf_pos;
-@@ -128,15 +133,8 @@ hrtf_filter_set_target_params(HrtfFilter *f, float hrir_coeff[2][HRTF_NUM_TAPS],
+@@ -128,15 +135,8 @@ hrtf_filter_set_target_params(HrtfFilter *f, float hrir_coeff[2][HRTF_NUM_TAPS],
      f->itd_tar = fmaxf(-(float)HRTF_MAX_DELAY_SAMPLES,
                          fminf(itd, (float)HRTF_MAX_DELAY_SAMPLES));
      for (int ch = 0; ch < 2; ch++) {
@@ -1002,15 +1004,38 @@ index 342f1f8..5f5d6d9 100644
          }
      }
  }
-@@ -284,6 +282,7 @@ typedef struct MCPXAPUVoiceFilter {
+@@ -284,10 +284,21 @@ typedef struct MCPXAPUVoiceFilter {
      int resample_count, resample_offset;
      bool resample_current_valid, resample_source_ended;
      SRC_STATE *resampler;
 +    int resampler_type;            /* its SRC_SINC_* converter */
      sv_filter svf[2];
      HrtfFilter hrtf;
++    float gain[8];                 /* what each of the voice's volumes has reached */
++    bool gain_set;                 /* false until its first block */
  } MCPXAPUVoiceFilter;
-@@ -326,6 +325,9 @@ typedef struct MCPXAPUVPState {
+ 
++/* Where a voice's sound stood at the end of the last block it was played in. */
++typedef struct MCPXAPUVoiceEnd {
++    float level[8];
++    uint8_t bin[8];
++    uint8_t list;
++    bool heard, now;               /* heard and not yet let go of; played in this block */
++} MCPXAPUVoiceEnd;
++
+ typedef struct VoiceWorkItem {
+     int voice;
+     int list;
+@@ -318,6 +329,8 @@ typedef struct MCPXAPUVPState {
+     MemoryRegion mmio;
+     VoiceWorkDispatch voice_work_dispatch;
+     MCPXAPUVoiceFilter filters[MCPX_HW_MAX_VOICES];
++    MCPXAPUVoiceEnd ends[MCPX_HW_MAX_VOICES];
++    float tails[NUM_MIXBINS];      /* what is left of the sounds that stopped */
+ 
+     int ssl_base_page;
+     MCPXAPUVPSSLData ssl[MCPX_HW_MAX_VOICES];
+@@ -326,6 +339,9 @@ typedef struct MCPXAPUVPState {
      uint8_t submix_headroom[NUM_MIXBINS];
      float sample_buf[NUM_SAMPLES_PER_FRAME][2];
      uint64_t voice_locked[4];
@@ -1021,10 +1046,10 @@ index 342f1f8..5f5d6d9 100644
      struct {
          int current_entry;
 diff --git a/src/apu/apu_vp.c b/src/apu/apu_vp.c
-index 7c36737..d93774a 100644
+index 7c36737..c5df05f 100644
 --- a/src/apu/apu_vp.c
 +++ b/src/apu/apu_vp.c
-@@ -54,26 +54,71 @@ static void set_notify_status(MCPXAPUState *d, uint32_t v, int notifier,
+@@ -54,26 +54,72 @@ static void set_notify_status(MCPXAPUState *d, uint32_t v, int notifier,
                             v * MCPX_HW_NOTIFIER_COUNT + notifier);
      notify_offset += 15;
  
@@ -1086,6 +1111,7 @@ index 7c36737..d93774a 100644
 +    if (out_of_range("voice", v, MCPX_HW_MAX_VOICES)) return;
      memset(&d->vp.filters[v].svf, 0, sizeof(d->vp.filters[v].svf));
      hrtf_filter_clear_history(&d->vp.filters[v].hrtf);
++    d->vp.filters[v].gain_set = false;     /* it starts at its volume */
 +    if (d->vp.filters[v].resampler &&
 +        d->vp.filters[v].resampler_type != voice_resampler_type()) {
 +        /* The quality changed: the voice starts on the new converter. */
@@ -1099,7 +1125,7 @@ index 7c36737..d93774a 100644
  }
  
  static bool voice_should_mute(uint16_t v)
-@@ -93,6 +138,20 @@ static float clampf(float v, float mn, float mx)
+@@ -93,6 +139,20 @@ static float clampf(float v, float mn, float mx)
      return v;
  }
  
@@ -1120,7 +1146,7 @@ index 7c36737..d93774a 100644
  static float attenuate(uint16_t vol)
  {
      vol &= 0xFFF;
-@@ -107,7 +166,7 @@ static uint32_t voice_get_mask(MCPXAPUState *d, uint16_t voice_handle,
+@@ -107,7 +167,7 @@ static uint32_t voice_get_mask(MCPXAPUState *d, uint16_t voice_handle,
                                 hwaddr offset, uint32_t mask)
  {
      hwaddr voice = d->regs[NV_PAPU_VPVADDR] + voice_handle * NV_PAVS_SIZE;
@@ -1129,7 +1155,7 @@ index 7c36737..d93774a 100644
             ctz32(mask);
  }
  
-@@ -115,17 +174,43 @@ static void voice_set_mask(MCPXAPUState *d, uint16_t voice_handle,
+@@ -115,17 +175,43 @@ static void voice_set_mask(MCPXAPUState *d, uint16_t voice_handle,
                             hwaddr offset, uint32_t mask, uint32_t val)
  {
      hwaddr voice = d->regs[NV_PAPU_VPVADDR] + voice_handle * NV_PAVS_SIZE;
@@ -1176,7 +1202,7 @@ index 7c36737..d93774a 100644
      voice_set_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
                     NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE, 0);
  
-@@ -133,45 +218,75 @@ static void voice_off(MCPXAPUState *d, uint16_t v)
+@@ -133,45 +219,75 @@ static void voice_off(MCPXAPUState *d, uint16_t v)
                                   NV_PAVS_VOICE_CFG_FMT_DATA_TYPE) != 0;
      int notifier = MCPX_HW_NOTIFIER_SSLA_DONE;
      if (stream) {
@@ -1266,7 +1292,7 @@ index 7c36737..d93774a 100644
  }
  
  /* ============================================================
-@@ -181,9 +296,32 @@ static void set_hrir_coeff_tar(MCPXAPUState *d, int channel, int coeff_idx,
+@@ -181,9 +297,32 @@ static void set_hrir_coeff_tar(MCPXAPUState *d, int channel, int coeff_idx,
  static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
  {
      unsigned int slot;
@@ -1302,7 +1328,7 @@ index 7c36737..d93774a 100644
      unsigned int selected_handle, list;
  
      switch (method) {
-@@ -197,10 +335,15 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -197,10 +336,15 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
  
      case NV1BA0_PIO_VOICE_ON: {
          selected_handle = argument & NV1BA0_PIO_VOICE_ON_HANDLE;
@@ -1318,7 +1344,7 @@ index 7c36737..d93774a 100644
          list = GET_MASK(d->regs[NV_PAPU_FEAV], NV_PAPU_FEAV_LST);
          if (list != NV1BA0_PIO_SET_ANTECEDENT_VOICE_LIST_INHERIT) {
              unsigned int top_reg = voice_list_regs[list - 1].top;
-@@ -282,6 +425,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -282,6 +426,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
  
      case NV1BA0_PIO_VOICE_RELEASE: {
          selected_handle = argument & NV1BA0_PIO_VOICE_ON_HANDLE;
@@ -1326,7 +1352,7 @@ index 7c36737..d93774a 100644
  
          bool locked = is_voice_locked(d, (uint16_t)selected_handle);
          if (!locked) voice_lock(d, (uint16_t)selected_handle, true);
-@@ -308,13 +452,22 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -308,13 +453,22 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
      }
  
      case NV1BA0_PIO_VOICE_OFF:
@@ -1351,7 +1377,7 @@ index 7c36737..d93774a 100644
          break;
  
      case NV1BA0_PIO_SET_CURRENT_HRTF_ENTRY:
-@@ -362,8 +515,8 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -362,8 +516,8 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
                         NV_PAVS_VOICE_CFG_HRTF_TARGET,
                         NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE, handle);
          if (current_voice < MCPX_HW_MAX_3D_VOICES &&
@@ -1362,7 +1388,7 @@ index 7c36737..d93774a 100644
              hrtf_filter_set_target_params(&d->vp.filters[current_voice].hrtf,
                                            d->vp.hrtf.entries[handle].hrir,
                                            d->vp.hrtf.entries[handle].itd);
-@@ -374,6 +527,26 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -374,6 +528,26 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
      case NV1BA0_PIO_SET_VOICE_TAR_VOLA:
          voice_set_mask(d, (uint16_t)d->regs[NV_PAPU_FECV],
                         NV_PAVS_VOICE_TAR_VOLA, 0xFFFFFFFF, argument);
@@ -1389,7 +1415,7 @@ index 7c36737..d93774a 100644
          break;
      case NV1BA0_PIO_SET_VOICE_TAR_VOLB:
          voice_set_mask(d, (uint16_t)d->regs[NV_PAPU_FECV],
-@@ -429,7 +602,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -429,7 +603,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
      case NV1BA0_PIO_SET_CURRENT_INBUF_SGE_OFFSET: {
          hwaddr sge_address =
              d->regs[NV_PAPU_VPSGEADDR] + d->vp.inbuf_sge_handle * 8;
@@ -1398,7 +1424,7 @@ index 7c36737..d93774a 100644
                      argument & NV1BA0_PIO_SET_CURRENT_INBUF_SGE_OFFSET_PARAMETER);
          break;
      }
-@@ -442,7 +615,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -442,7 +616,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
      case NV1BA0_PIO_SET_CURRENT_OUTBUF_SGE_OFFSET: {
          hwaddr sge_address =
              d->regs[NV_PAPU_VPSGEADDR] + d->vp.outbuf_sge_handle * 8;
@@ -1407,7 +1433,7 @@ index 7c36737..d93774a 100644
                      argument & NV1BA0_PIO_SET_CURRENT_OUTBUF_SGE_OFFSET_PARAMETER);
          break;
      }
-@@ -450,7 +623,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -450,7 +624,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
      case NV1BA0_PIO_SET_VOICE_SSL_A: {
          int ssl = 0;
          int current_voice = d->regs[NV_PAPU_FECV];
@@ -1416,7 +1442,7 @@ index 7c36737..d93774a 100644
          d->vp.ssl[current_voice].base[ssl] =
              GET_MASK(argument, NV1BA0_PIO_SET_VOICE_SSL_A_BASE);
          d->vp.ssl[current_voice].count[ssl] =
-@@ -460,7 +633,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -460,7 +634,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
      case NV1BA0_PIO_SET_VOICE_SSL_B: {
          int ssl = 1;
          int current_voice = d->regs[NV_PAPU_FECV];
@@ -1425,7 +1451,7 @@ index 7c36737..d93774a 100644
          d->vp.ssl[current_voice].base[ssl] =
              GET_MASK(argument, NV1BA0_PIO_SET_VOICE_SSL_A_BASE);
          d->vp.ssl[current_voice].count[ssl] =
-@@ -488,10 +661,15 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -488,10 +662,15 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
  
      case SE2FE_IDLE_VOICE:
          if (d->regs[NV_PAPU_FETFORCE1] & NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE) {
@@ -1445,7 +1471,7 @@ index 7c36737..d93774a 100644
              d->set_irq = true;
          }
          break;
-@@ -499,21 +677,20 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -499,21 +678,20 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
      default:
          /* Handle range-based cases that can't use case ranges in MSVC */
          if (method >= NV1BA0_PIO_SET_HRIR && method < NV1BA0_PIO_SET_HRIR_X) {
@@ -1475,7 +1501,7 @@ index 7c36737..d93774a 100644
              int16_t itd = (int16_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_ITD);
              set_hrir_coeff_tar(d, 0, 30, left30);
              set_hrir_coeff_tar(d, 1, 30, right30);
-@@ -524,7 +701,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -524,7 +702,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
              hwaddr addr = d->regs[NV_PAPU_VPSSLADDR]
                            + (d->vp.ssl_base_page * 8)
                            + (method - NV1BA0_PIO_SET_SSL_SEGMENT_OFFSET);
@@ -1484,7 +1510,7 @@ index 7c36737..d93774a 100644
          } else if (method >= NV1BA0_PIO_SET_SUBMIX_HEADROOM &&
                     method <= NV1BA0_PIO_SET_SUBMIX_HEADROOM + 4 * (NUM_MIXBINS - 1)) {
              assert((method & 3) == 0);
-@@ -580,7 +757,7 @@ static hwaddr get_data_ptr(hwaddr sge_base, unsigned int max_sge, uint32_t addr)
+@@ -580,7 +758,7 @@ static hwaddr get_data_ptr(hwaddr sge_base, unsigned int max_sge, uint32_t addr)
      unsigned int entry = addr / TARGET_PAGE_SIZE;
      assert(entry <= max_sge);
      uint32_t prd_address =
@@ -1493,7 +1519,7 @@ index 7c36737..d93774a 100644
      return prd_address + addr % TARGET_PAGE_SIZE;
  }
  
-@@ -730,7 +907,7 @@ static float voice_step_envelope(MCPXAPUState *d, uint16_t v, uint32_t reg_0,
+@@ -730,7 +908,7 @@ static float voice_step_envelope(MCPXAPUState *d, uint16_t v, uint32_t reg_0,
  static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                         int num_samples_requested)
  {
@@ -1502,7 +1528,7 @@ index 7c36737..d93774a 100644
      bool stereo = voice_get_mask(d, (uint16_t)v, NV_PAVS_VOICE_CFG_FMT,
                                   NV_PAVS_VOICE_CFG_FMT_STEREO) != 0;
      unsigned int channels = stereo ? 2 : 1;
-@@ -807,8 +984,29 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+@@ -807,8 +985,29 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
          }
  
          hwaddr addr = d->regs[NV_PAPU_VPSSLADDR] + page * 8;
@@ -1534,7 +1560,7 @@ index 7c36737..d93774a 100644
          assert(segment_offset != 0);
          assert(segment_length != 0);
          seg_len = (segment_length >> 0) & 0xffff;
-@@ -831,6 +1029,10 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+@@ -831,6 +1030,10 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
      } else {
          block_size = container_size;
      }
@@ -1545,7 +1571,7 @@ index 7c36737..d93774a 100644
      block_size *= samples_per_block;
  
      int sample_count = 0;
-@@ -843,8 +1045,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+@@ -843,8 +1046,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                  uint32_t linear_addr = block_index * (uint32_t)block_size;
                  if (stream) {
                      hwaddr addr = segment_offset + linear_addr;
@@ -1555,7 +1581,7 @@ index 7c36737..d93774a 100644
                  } else {
                      linear_addr += ba;
                      for (unsigned int word_index = 0;
-@@ -911,7 +1112,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+@@ -911,7 +1113,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
          }
      }
  
@@ -1564,7 +1590,7 @@ index 7c36737..d93774a 100644
          if (stream) {
              d->vp.ssl[v].ssl_seg += 1;
              cbo = 0;
-@@ -929,7 +1130,9 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+@@ -929,7 +1131,9 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                  cbo = lbo;
              } else {
                  cbo = ebo;
@@ -1575,7 +1601,7 @@ index 7c36737..d93774a 100644
              }
          }
      }
-@@ -951,11 +1154,10 @@ static long voice_resample_callback(void *cb_data, float **data)
+@@ -951,11 +1155,10 @@ static long voice_resample_callback(void *cb_data, float **data)
  {
      MCPXAPUVoiceFilter *filter = cb_data;
      uint16_t v = filter->voice;
@@ -1588,7 +1614,7 @@ index 7c36737..d93774a 100644
          int active = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
                                      NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
          if (!active) {
-@@ -964,13 +1166,13 @@ static long voice_resample_callback(void *cb_data, float **data)
+@@ -964,13 +1167,13 @@ static long voice_resample_callback(void *cb_data, float **data)
          int count = voice_get_samples(
              d, v, &filter->resample_buf[sample_count],
              NUM_SAMPLES_PER_FRAME - sample_count);
@@ -1604,7 +1630,7 @@ index 7c36737..d93774a 100644
          /* Starvation causes SRC to hang on repeated calls. Provide silence. */
          memset(&filter->resample_buf[sample_count], 0,
                 2 * (NUM_SAMPLES_PER_FRAME - sample_count) * sizeof(float));
-@@ -984,14 +1186,15 @@ static long voice_resample_callback(void *cb_data, float **data)
+@@ -984,14 +1187,15 @@ static long voice_resample_callback(void *cb_data, float **data)
  static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
                            int requested_num, float rate)
  {
@@ -1622,7 +1648,7 @@ index 7c36737..d93774a 100644
          if (filter->resampler == NULL) {
              fprintf(stderr, "src error: %s\n", src_strerror(err));
              assert(0);
-@@ -1005,7 +1208,7 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
+@@ -1005,7 +1209,7 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
      }
      if (count != requested_num) {
          DPRINTF("resample returned fewer than expected: %d\n", count);
@@ -1631,7 +1657,74 @@ index 7c36737..d93774a 100644
              return -1;
          }
      }
-@@ -1022,7 +1225,7 @@ static void voice_process(MCPXAPUState *d,
+@@ -1017,12 +1221,74 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
+  * Voice processing (main per-voice function)
+  * ============================================================ */
+ 
++/* Two things a title does to a sound that is playing used to cut its wave off
++ * mid-swing, a tick each time:
++ *
++ * - A new volume. The registers hold a target (TAR_VOL), and the voice now
++ *   gets there over the block.
++ * - A stop (or a restart, a pause). Turok Evolution stops a swing or a step to
++ *   play the next one, a few times a second in a fight, some at a quarter of
++ *   full scale. The level the voice had reached now dies away in a
++ *   millisecond or so; its data is not read again, as the title may free it.
++ *
++ * Whether the hardware's own output softens a stop is not known.
++ * RECOMP_APU_VOLUME_RAMP=0 has both at once. */
++static bool volume_ramp_enabled(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char *e = getenv("RECOMP_APU_VOLUME_RAMP");
++        on = !e || !*e || atoi(e) != 0;
++    }
++    return on != 0;
++}
++
++#define TAIL_KEEP (1.0f - 1.0f / 64.0f)   /* a sample */
++
++/* The sounds that stopped in earlier blocks, into this one. */
++static void voice_tails_play(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
++{
++    for (int b = 0; b < NUM_MIXBINS; b++) {
++        float level = d->vp.tails[b];
++        if (level == 0.0f) continue;
++        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) mixbins[b][i] += level *= TAIL_KEEP;
++        d->vp.tails[b] = fabsf(level) < 1e-6f ? 0.0f : level;
++    }
++}
++
++/* A voice that played in the last block and is not carrying on from there. */
++static void voice_tail_begin(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME], uint16_t v)
++{
++    MCPXAPUVoiceEnd *end = &d->vp.ends[v];
++    if (!end->heard) return;
++    end->heard = false;
++    if (!volume_ramp_enabled()) return;
++    for (int b = 0; b < 8; b++) {
++        float level = end->level[b];
++        if (level == 0.0f) continue;
++        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) mixbins[end->bin[b]][i] += level *= TAIL_KEEP;
++        d->vp.tails[end->bin[b]] += level;
++    }
++}
++
++/* Once the lists `first` to `last` have been played: the voices last heard in
++ * them that were not played this time. Once a block for each list. */
++static void voice_tails_begin(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME], int first, int last)
++{
++    for (int v = 0; v < MCPX_HW_MAX_VOICES; v++) {
++        MCPXAPUVoiceEnd *end = &d->vp.ends[v];
++        if (end->list < first || end->list > last) continue;
++        if (!end->now) voice_tail_begin(d, mixbins, (uint16_t)v);
++        end->now = false;
++    }
++}
++
+ static void voice_process(MCPXAPUState *d,
+                           float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME],
                            float sample_buf[NUM_SAMPLES_PER_FRAME][2],
                            uint16_t v, int voice_list)
  {
@@ -1640,7 +1733,7 @@ index 7c36737..d93774a 100644
      bool stereo = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
                                   NV_PAVS_VOICE_CFG_FMT_STEREO) != 0;
      unsigned int channels = stereo ? 2 : 1;
-@@ -1067,6 +1270,7 @@ static void voice_process(MCPXAPUState *d,
+@@ -1067,6 +1333,7 @@ static void voice_process(MCPXAPUState *d,
      bool multipass = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
                                      NV_PAVS_VOICE_CFG_FMT_MULTIPASS) != 0;
      dbg->multipass = multipass;
@@ -1648,7 +1741,7 @@ index 7c36737..d93774a 100644
  
      if (multipass) {
          /* Read from multipass bin */
-@@ -1097,6 +1301,10 @@ static void voice_process(MCPXAPUState *d,
+@@ -1097,6 +1364,10 @@ static void voice_process(MCPXAPUState *d,
               * sat here indefinitely while the title waited in voice_lock. */
              if (count == 0 && ++empty > 4) break;
              sample_count += count;
@@ -1659,7 +1752,7 @@ index 7c36737..d93774a 100644
          }
      }
  
-@@ -1141,7 +1349,10 @@ static void voice_process(MCPXAPUState *d,
+@@ -1141,7 +1412,10 @@ static void voice_process(MCPXAPUState *d,
          dbg->vol[i] = vol[i];
      }
  
@@ -1671,7 +1764,7 @@ index 7c36737..d93774a 100644
  
      /* Low-pass filter */
      int fmode = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_MISC,
-@@ -1171,17 +1382,21 @@ static void voice_process(MCPXAPUState *d,
+@@ -1171,17 +1445,24 @@ static void voice_process(MCPXAPUState *d,
          }
      }
  
@@ -1692,10 +1785,13 @@ index 7c36737..d93774a 100644
      /* Mix into bins */
 +    float trace_peak = 0.0f;
 +    bool tracing = voice_trace_pending[v];
++    MCPXAPUVoiceFilter *state = &d->vp.filters[v];
++    MCPXAPUVoiceEnd *end = &d->vp.ends[v];
++    if (!state->gain_set) voice_tail_begin(d, mixbins, v);   /* restarted while it played */
      for (int b = 0; b < 8; b++) {
          float g = ea_value;
          float hr;
-@@ -1191,10 +1406,26 @@ static void voice_process(MCPXAPUState *d,
+@@ -1191,9 +1472,33 @@ static void voice_process(MCPXAPUState *d,
              hr = (float)(1 << d->vp.submix_headroom[bin[b]]);
          }
          g *= attenuate(vol[b]) / hr;
@@ -1704,26 +1800,33 @@ index 7c36737..d93774a 100644
 +         * two for the left ear, two for the right. All four used to get the
 +         * left one, as the voice is mono, and every 3D sound came from the
 +         * middle. The rest (the reverb's send) take both ears'. */
-+        float left = b % channels ? 0.0f : g, right = b % channels ? g : 0.0f;
++        float left = b % channels ? 0.0f : 1.0f;
 +        if (placed && channels == 1) {
-+            left = b < 2 ? g : b < 4 ? 0.0f : g * 0.5f;
-+            right = g - left;
++            left = b < 2 ? 1.0f : b < 4 ? 0.0f : 0.5f;
 +        }
++        float right = 1.0f - left;
++        float from = state->gain_set && volume_ramp_enabled() ? state->gain[b] : g;
++        state->gain[b] = g;
          for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
 -            mixbins[bin[b]][i] += g * samples[i][b % channels];
-+            float out = left * samples[i][0] + right * samples[i][1];
++            float gain = from + (g - from) * (float)(i + 1) / NUM_SAMPLES_PER_FRAME;
++            float out = gain * (left * samples[i][0] + right * samples[i][1]);
 +            mixbins[bin[b]][i] += out;
++            end->level[b] = out;
 +            if (tracing) trace_peak = fmaxf(trace_peak, fabsf(out));
          }
-     }
++        end->bin[b] = (uint8_t)bin[b];
++    }
++    state->gain_set = true;
++    end->heard = end->now = true;
++    end->list = (uint8_t)voice_list;
 +    if (voice_trace_pending[v] && trace_peak > 0.0f) {
 +        trace_voice_event(d, v, "mixed");
 +        voice_trace_pending[v] = false;
-+    }
+     }
  
      /* VP monitor mix */
-     if (d->monitor.point == MCPX_APU_DEBUG_MON_VP) {
-@@ -1211,9 +1442,94 @@ static void voice_process(MCPXAPUState *d,
+@@ -1211,9 +1516,94 @@ static void voice_process(MCPXAPUState *d,
          }
      }
  
@@ -1818,7 +1921,7 @@ index 7c36737..d93774a 100644
  /* ============================================================
   * VP Frame - Process all voice lists
   *
-@@ -1223,6 +1539,13 @@ static void voice_process(MCPXAPUState *d,
+@@ -1223,7 +1613,15 @@ static void voice_process(MCPXAPUState *d,
  void mcpx_apu_vp_frame(MCPXAPUState *d,
                          float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
  {
@@ -1830,9 +1933,11 @@ index 7c36737..d93774a 100644
 +    VoiceLockWait wait = {0};
 +
      memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
++    voice_tails_play(d, mixbins);
  
      for (int list = 0; list < 3; list++) {
-@@ -1231,6 +1554,13 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+         hwaddr top, current, next;
+@@ -1231,6 +1629,14 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
          current = voice_list_regs[list].current;
          next = voice_list_regs[list].next;
  
@@ -1841,12 +1946,13 @@ index 7c36737..d93774a 100644
 +        if (list == 2) {
 +            voice_process_waiting(d, mixbins, waiting, waiting_list, waiting_count, &wait);
 +            waiting_count = 0;
++            voice_tails_begin(d, mixbins, 0, 1);
 +        }
 +
          d->regs[current] = d->regs[top];
  
          for (int i = 0; d->regs[current] != 0xFFFF; i++) {
-@@ -1240,20 +1570,185 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+@@ -1240,20 +1646,186 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
              }
  
              uint16_t v = (uint16_t)d->regs[current];
@@ -2010,6 +2116,7 @@ index 7c36737..d93774a 100644
      }
  
 +    voice_process_waiting(d, mixbins, waiting, waiting_list, waiting_count, &wait);
++    voice_tails_begin(d, mixbins, 2, 2);
 +    voice_lock_wait_report(&wait);
 +
 +    /* One idle voice is reported a frame, through the front end's trap: the
@@ -2034,7 +2141,7 @@ index 7c36737..d93774a 100644
      /* VP monitor output */
      if (d->monitor.point == MCPX_APU_DEBUG_MON_VP) {
          int16_t isamp[NUM_SAMPLES_PER_FRAME * 2];
-@@ -1275,13 +1770,12 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+@@ -1275,13 +1847,12 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
  
  void mcpx_apu_vp_init(MCPXAPUState *d)
  {
@@ -2050,6 +2157,15 @@ index 7c36737..d93774a 100644
  }
  
  void mcpx_apu_vp_reset(MCPXAPUState *d)
+@@ -1292,6 +1863,8 @@ void mcpx_apu_vp_reset(MCPXAPUState *d)
+     memset(d->vp.hrtf_submix, 0, sizeof(d->vp.hrtf_submix));
+     memset(d->vp.submix_headroom, 0, sizeof(d->vp.submix_headroom));
+     memset(d->vp.voice_locked, 0, sizeof(d->vp.voice_locked));
++    memset(d->vp.ends, 0, sizeof(d->vp.ends));
++    memset(d->vp.tails, 0, sizeof(d->vp.tails));
+     for (int v = 0; v < MCPX_HW_MAX_VOICES; v++) {
+         hrtf_filter_init(&d->vp.filters[v].hrtf);
+     }
 diff --git a/src/apu/apu_xaudio2.c b/src/apu/apu_xaudio2.c
 index bc29ee9..0b4d393 100644
 --- a/src/apu/apu_xaudio2.c
@@ -20962,10 +21078,10 @@ index a1d3ccb..a4b1e61 100644
      target_compile_options(xbox_kernel PRIVATE -Wall -Wextra -Wno-unused-parameter -O2)
 diff --git a/src/kernel/d3d12/nv2a_d3d12_engine.cpp b/src/kernel/d3d12/nv2a_d3d12_engine.cpp
 new file mode 100644
-index 0000000..66ca987
+index 0000000..25ebcd5
 --- /dev/null
 +++ b/src/kernel/d3d12/nv2a_d3d12_engine.cpp
-@@ -0,0 +1,405 @@
+@@ -0,0 +1,407 @@
 +/* The Direct3D 12 engine (nv2a_d3d12_engine.h). */
 +#include "nv2a_d3d12_engine.h"
 +#include <intrin.h>
@@ -21023,7 +21139,9 @@ index 0000000..66ca987
 +{
 +    if (std::getenv("RECOMP_D3D12_DEBUG")) {
 +        ComPtr<ID3D12Debug> debug;
-+        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
++        bool found = SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)));
++        if (found) debug->EnableDebugLayer();
++        std::fprintf(stderr, "[D3D12] debug layer: %s\n", found ? "on" : "not installed (Windows' Graphics Tools has it)");
 +    }
 +    if (FAILED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device_)))) return false;
 +    D3D12_COMMAND_QUEUE_DESC queue = {};
@@ -22180,10 +22298,10 @@ index 6f8b112..3add01b 100644
          }
 diff --git a/src/kernel/nv2a_gfx.h b/src/kernel/nv2a_gfx.h
 new file mode 100644
-index 0000000..1130c71
+index 0000000..99d5ad0
 --- /dev/null
 +++ b/src/kernel/nv2a_gfx.h
-@@ -0,0 +1,399 @@
+@@ -0,0 +1,408 @@
 +/* nv2a_gfx.h -- the renderer's GPU interface.
 + *
 + * The NV2A renderer (nv2a_gpu.cpp) draws through this, not through a
@@ -22448,6 +22566,13 @@ index 0000000..1130c71
 +
 +    virtual void set_input(VertexInput *input) = 0;   /* the vertex shader and its layout */
 +    virtual void set_shader(Stage stage, Shader *shader) = 0;   /* Geometry/Pixel/Compute; null unbinds */
++    /* The pixel shader that draws as any of the title's do, only slower (null:
++     * none for this draw). With pipelines made in the background, a draw whose
++     * own is not ready keeps the one made with this shader, if there is one,
++     * rather than being left out. */
++    virtual void set_stand_in(Shader *) {}
++    /* Whether the last draw was left out, its pipeline not made yet. */
++    virtual bool left_out() const { return false; }
 +    virtual void set_topology(Topology topology) = 0;
 +    virtual void set_blend(const BlendDesc &blend, const float factor[4] = nullptr) = 0;   /* null: 1,1,1,1 */
 +    virtual void set_raster(const RasterDesc &raster) = 0;
@@ -22574,6 +22699,8 @@ index 0000000..1130c71
 +    /* A string for the log: memory, objects, pipelines... */
 +    virtual void stats(char *text, size_t size) = 0;
 +    virtual bool lost() = 0;   /* the device was removed */
++    virtual uint32_t lost_code() { return 0; }   /* why, in the API's own number */
++    virtual void lose() = 0;   /* DIAG: as if the driver had been reset */
 +};
 +
 +/* The backends. adapter: an IDXGIAdapter1 (null: the default). Null when the
@@ -22585,10 +22712,10 @@ index 0000000..1130c71
 +}  /* namespace gfx */
 diff --git a/src/kernel/nv2a_gfx_d3d11.cpp b/src/kernel/nv2a_gfx_d3d11.cpp
 new file mode 100644
-index 0000000..62fc2db
+index 0000000..749b386
 --- /dev/null
 +++ b/src/kernel/nv2a_gfx_d3d11.cpp
-@@ -0,0 +1,1058 @@
+@@ -0,0 +1,1061 @@
 +/* nv2a_gfx_d3d11.cpp -- nv2a_gfx.h on Direct3D 11.
 + *
 + * A thin backend: each call is the Direct3D 11 call it names. State objects
@@ -23590,7 +23717,10 @@ index 0000000..62fc2db
 +
 +    void stats(char *text, size_t size) override { if (size) *text = 0; }
 +
-+    bool lost() override { return FAILED(device_->GetDeviceRemovedReason()); }
++    bool lost() override { return lost_for_test_ || FAILED(device_->GetDeviceRemovedReason()); }
++    uint32_t lost_code() override { return (uint32_t)device_->GetDeviceRemovedReason(); }
++    void lose() override { lost_for_test_ = true; }   /* Direct3D 11 cannot be made to */
++    bool lost_for_test_ = false;
 +
 +    ID3D11Device *native() const { return device_.Get(); }
 +    ID3D11DeviceContext *native_context() { return context_.native(); }
@@ -23694,10 +23824,10 @@ index 0000000..a8c7791
 +}  /* namespace gfx */
 diff --git a/src/kernel/nv2a_gfx_d3d12.cpp b/src/kernel/nv2a_gfx_d3d12.cpp
 new file mode 100644
-index 0000000..7cd5401
+index 0000000..5174348
 --- /dev/null
 +++ b/src/kernel/nv2a_gfx_d3d12.cpp
-@@ -0,0 +1,2052 @@
+@@ -0,0 +1,2107 @@
 +/* nv2a_gfx_d3d12.cpp -- nv2a_gfx.h on Direct3D 12.
 + *
 + * The renderer's calls recorded straight onto a Direct3D 12 command list,
@@ -24669,12 +24799,17 @@ index 0000000..7cd5401
 +    }
 +
 +    void background(bool on) { background_ = on; }
++    bool left_out() const override { return left_out_; }
++    void set_stand_in(gfx::Shader *shader) override
++    {
++        if (stand_in_.get() != shader) stand_in_ = static_cast<D12Shader *>(shader);
++    }
 +    /* Those earlier runs used, made ahead: before any shader is created. */
 +    void open_notes()
 +    {
 +        notes_.open(nv2a_shader_cache_directory(), L"d3d12", "D3D12",
 +                    [this](const PipelineRecord &r, const Ref<D12VertexInput> &input, const Ref<D12Shader> &pixel,
-+                           const Ref<D12Shader> &geometry) { pipeline_threads().add(pipeline_job(r, input, pixel, geometry), true); });
++                           const Ref<D12Shader> &geometry) { pipeline_threads().add(pipeline_job(r, input, pixel, geometry), gfx::PipelineTurn::Ahead); });
 +    }
 +    template <class Object> void arrived(const Ref<Object> &object) { notes_.arrived(object->content, object); }
 +    size_t pipeline_count() const { return pipelines_.size(); }
@@ -24895,6 +25030,9 @@ index 0000000..7cd5401
 +            }
 +        if (depth_) { key.depth_format = depth_->dsv_format; key.samples = depth_->desc().samples; }
 +        const uint64_t content = d12::HashBytes(&key, sizeof key), hash = own_hash(content);
++        const uint64_t stand_in = stand_in_ ? stand_in_->content : 0;
++        const bool stands_in = stand_in && key.pixel == stand_in;
++        standing_in_ = false;
 +        auto record = [&] {
 +            PipelineRecord r;
 +            std::memset((void *)&r, 0, sizeof r);
@@ -24903,24 +25041,60 @@ index 0000000..7cd5401
 +            return r;
 +        };
 +        auto use = [&](MadePipeline &one) {
-+            if (!one.noted && one.state) { one.noted = true; notes_.note(record()); }
++            /* A stand-in's is not made ahead: by the next run the draw's
++             * own shader is on disk, and it takes far longer. */
++            if (!one.noted && one.state) { one.noted = true; if (!stands_in) notes_.note(record()); }
 +            return one.state.Get();
 +        };
-+        auto found = pipelines_.find(hash);
-+        if (found != pipelines_.end()) return use(found->second);
 +        /* Any the threads have made, into the cache. */
-+        std::vector<std::unique_ptr<PipelineJob>> made;
-+        pipeline_threads().take(made);
-+        for (auto &job : made) {
-+            if (FAILED(job->result)) report_pipeline_failure(job->result, job->desc.NumRenderTargets, (int)job->desc.DSVFormat);
-+            pipelines_.emplace(job->hash, MadePipeline{job->made});   /* kept, one made here meanwhile: the GPU may be at it */
-+            count_made(job->seconds);
-+        }
++        auto collect = [&] {
++            std::vector<std::unique_ptr<PipelineJob>> made;
++            pipeline_threads().take(made);
++            for (auto &job : made) {
++                if (FAILED(job->result)) report_pipeline_failure(job->result, job->desc.NumRenderTargets, (int)job->desc.DSVFormat);
++                pipelines_.emplace(job->hash, MadePipeline{job->made});   /* kept, one made here meanwhile: the GPU may be at it */
++                count_made(job->seconds);
++            }
++        };
++        /* One the driver would not make: the stand-in's for good, not a draw
++         * left out for good. */
++        auto settled = [&](MadePipeline &one) -> ID3D12PipelineState * {
++            const bool replaceable = background_ && stand_in && !stands_in && gfx::stand_ins_made();
++            if (!replaceable || (one.state && !gfx::pipelines_refused_for_test())) return use(one);
++            if (!one.noted) { one.noted = true; gfx::report_replaced("D3D12"); }
++            PipelineRecord other = record();
++            other.key.pixel = stand_in;
++            other.hash = d12::HashBytes(&other.key, sizeof other.key);
++            auto drawn = pipelines_.find(own_hash(other.hash));
++            if (drawn == pipelines_.end()) { collect(); drawn = pipelines_.find(own_hash(other.hash)); }
++            if (drawn == pipelines_.end()) {
++                if (!pipeline_threads().want(own_hash(other.hash)))
++                    pipeline_threads().add(pipeline_job(other, input_, stand_in_, geometry_), gfx::PipelineTurn::Wanted);
++                counts.draws_waited++;
++            }
++            standing_in_ = true;   /* looked for again at the next draw */
++            return drawn == pipelines_.end() ? nullptr : drawn->second.state.Get();
++        };
++        auto found = pipelines_.find(hash);
++        if (found != pipelines_.end()) return settled(found->second);
++        collect();
 +        found = pipelines_.find(hash);
-+        if (found != pipelines_.end()) return use(found->second);
++        if (found != pipelines_.end()) return settled(found->second);
 +        if (background_ && gfx::pipelines_in_background()) {
++            if (stands_in && !gfx::stand_ins_made()) { counts.draws_waited++; return nullptr; }
++            if (!pipeline_threads().want(hash)) pipeline_threads().add(pipeline_job(record(), input_, pixel_, geometry_),
++                                                                        stands_in ? gfx::PipelineTurn::StandIn : gfx::PipelineTurn::Wanted);
++            /* Meanwhile the stand-in's, which has drawn it until now. */
++            if (stand_in && !stands_in) {
++                PipelineKey other = key;
++                other.pixel = stand_in;
++                auto drawn = pipelines_.find(own_hash(d12::HashBytes(&other, sizeof other)));
++                if (drawn != pipelines_.end() && drawn->second.state) {
++                    standing_in_ = true;
++                    return drawn->second.state.Get();
++                }
++            }
 +            counts.draws_waited++;
-+            if (!pipeline_threads().want(hash)) pipeline_threads().add(pipeline_job(record(), input_, pixel_, geometry_), false);
 +            return nullptr;
 +        }
 +        /* Here and now (a pass of the renderer's own, which must not be
@@ -24954,14 +25128,16 @@ index 0000000..7cd5401
 +        flush_barriers();
 +
 +        counts.draws++;
++        left_out_ = false;
 +        if (pipeline_dirty_ || !current_pipeline_) {
 +            counts.pipeline_lookups++;
 +            current_pipeline_ = pipeline();
-+            pipeline_dirty_ = false;
++            pipeline_dirty_ = standing_in_;   /* looked for again at the next draw */
 +        }
 +        ID3D12PipelineState *state = current_pipeline_;
 +        if (!state) {
 +            pipeline_dirty_ = true;   /* a background one may be ready by the next draw */
++            left_out_ = true;
 +            return false;
 +        }
 +        ID3D12GraphicsCommandList *list = engine_.list();
@@ -25141,6 +25317,9 @@ index 0000000..7cd5401
 +    const uint64_t serial_ = next_id++;
 +    PipelineNotes<PipelineRecord, D12VertexInput, D12Shader> notes_;
 +    bool background_ = false;
++    gfx::Ref<D12Shader> stand_in_;
++    bool left_out_ = false;
++    bool standing_in_ = false;   /* the current pipeline is the stand-in's */
 +    std::unordered_map<uint64_t, uint32_t> sampler_tables_;
 +    /* View tables made on the list being recorded, by their textures' ids. */
 +    std::unordered_map<uint64_t, D3D12_GPU_DESCRIPTOR_HANDLE> view_tables_;
@@ -25515,6 +25694,12 @@ index 0000000..7cd5401
 +    }
 +
 +    bool lost() override { return FAILED(engine_.device()->GetDeviceRemovedReason()); }
++    uint32_t lost_code() override { return (uint32_t)engine_.device()->GetDeviceRemovedReason(); }
++    void lose() override
++    {
++        ComPtr<ID3D12Device5> device;
++        if (SUCCEEDED(engine_.device()->QueryInterface(IID_PPV_ARGS(&device)))) device->RemoveDevice();
++    }
 +
 +    const Nv2aD3D12Access *access() const { return &access_; }
 +    IDXGIAdapter1 *adapter() const { return adapter_.Get(); }
@@ -25804,10 +25989,10 @@ index 0000000..c072800
 +}  /* namespace gfx */
 diff --git a/src/kernel/nv2a_gfx_pipelines.h b/src/kernel/nv2a_gfx_pipelines.h
 new file mode 100644
-index 0000000..afad65a
+index 0000000..a8d2e54
 --- /dev/null
 +++ b/src/kernel/nv2a_gfx_pipelines.h
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,304 @@
 +/* nv2a_gfx_pipelines.h -- pipelines made before a draw needs them.
 + *
 + * Shared by the Direct3D 12 and Vulkan backends. A new pipeline costs the
@@ -25862,22 +26047,62 @@ index 0000000..afad65a
 +    return enabled;
 +}
 +
++/* Threads for compiling shaders, and as many again for pipelines: most of a
++ * large processor (6 of 16 threads), one of a small one. Three at most, as it
++ * was, left a level's new shaders queueing behind one another for seconds. */
++inline unsigned compile_threads()
++{
++    return std::clamp(std::thread::hardware_concurrency() * 3 / 8, 1u, 6u);
++}
++
++/* RECOMP_STAND_IN=0: a draw whose own pixel shader is not compiled yet is left
++ * out until it is, rather than drawn with the generic one. */
++inline bool stand_ins_made()
++{
++    static const bool made = [] {
++        const char *setting = std::getenv("RECOMP_STAND_IN");
++        return !(setting && *setting == '0');
++    }();
++    return made;
++}
++
++/* DIAG RECOMP_PIPELINE_REFUSE=1: as if the driver would make none of the game
++ * draws' own pipelines, so each is drawn with the generic shader's. */
++inline bool pipelines_refused_for_test()
++{
++    static const bool refused = [] {
++        const char *setting = std::getenv("RECOMP_PIPELINE_REFUSE");
++        return setting && *setting && *setting != '0';
++    }();
++    return refused;
++}
++
++inline void report_replaced(const char *log)
++{
++    static std::atomic<int> shown{0};
++    if (shown++ < 20) std::fprintf(stderr, "[%s] a pipeline was refused: drawn with the generic shader instead\n", log);
++}
++
++/* When a pipeline is made. Wanted: a draw waits for it. StandIn: likewise,
++ * but it is the slow one for a draw whose own shader is still compiling
++ * (Context::set_stand_in), so any other goes first. Ahead: no draw waits; made last,
++ * at a lower priority. */
++enum class PipelineTurn { Wanted, StandIn, Ahead };
++
 +/* Job: `hash`, and make(). */
 +template <class Job> class PipelineThreads {
 +public:
-+    /* False when that pipeline is in hand already. `ahead`: no draw waits for
-+     * it; made after those one does, and at a lower priority. */
-+    bool add(std::unique_ptr<Job> job, bool ahead)
++    /* False when that pipeline is in hand already. */
++    bool add(std::unique_ptr<Job> job, PipelineTurn turn)
 +    {
 +        {
 +            std::lock_guard<std::mutex> hold(lock_);
 +            if (!in_hand_.insert(job->hash).second) return false;
 +            if (!started_) {
 +                started_ = true;
-+                unsigned count = std::clamp(std::thread::hardware_concurrency() / 4, 1u, 3u);
-+                for (unsigned i = 0; i < count; i++) std::thread([this] { run(); }).detach();
++                for (unsigned i = 0, count = compile_threads(); i < count; i++) std::thread([this] { run(); }).detach();
 +            }
-+            (ahead ? ahead_ : wanted_).push_back(std::move(job));
++            (turn == PipelineTurn::Ahead ? ahead_ : turn == PipelineTurn::StandIn ? stand_ins_ : wanted_).push_back(std::move(job));
 +        }
 +        wake_.notify_one();
 +        return true;
@@ -25914,9 +26139,9 @@ index 0000000..afad65a
 +            bool ahead;
 +            {
 +                std::unique_lock<std::mutex> hold(lock_);
-+                wake_.wait(hold, [this] { return !wanted_.empty() || !ahead_.empty(); });
-+                ahead = wanted_.empty();
-+                auto &queue = ahead ? ahead_ : wanted_;
++                wake_.wait(hold, [this] { return !wanted_.empty() || !stand_ins_.empty() || !ahead_.empty(); });
++                ahead = wanted_.empty() && stand_ins_.empty();
++                auto &queue = ahead ? ahead_ : wanted_.empty() ? stand_ins_ : wanted_;
 +                job = std::move(queue.front());
 +                queue.pop_front();
 +            }
@@ -25931,7 +26156,7 @@ index 0000000..afad65a
 +    std::mutex lock_;
 +    std::condition_variable wake_;
 +    bool started_ = false;
-+    std::deque<std::unique_ptr<Job>> wanted_, ahead_;
++    std::deque<std::unique_ptr<Job>> wanted_, stand_ins_, ahead_;
 +    std::unordered_set<uint64_t> in_hand_;
 +    std::vector<std::unique_ptr<Job>> done_;
 +    std::atomic<size_t> done_count_{0};
@@ -26074,10 +26299,10 @@ index 0000000..afad65a
 +#endif
 diff --git a/src/kernel/nv2a_gfx_vulkan.cpp b/src/kernel/nv2a_gfx_vulkan.cpp
 new file mode 100644
-index 0000000..d2abb17
+index 0000000..df7b4f1
 --- /dev/null
 +++ b/src/kernel/nv2a_gfx_vulkan.cpp
-@@ -0,0 +1,2348 @@
+@@ -0,0 +1,2521 @@
 +/* nv2a_gfx_vulkan.cpp -- nv2a_gfx.h on Vulkan.
 + *
 + * The renderer's calls recorded straight onto a Vulkan command buffer, on the
@@ -26321,6 +26546,22 @@ index 0000000..d2abb17
 +    gfx::DepthDesc depth;
 +};
 +
++/* The stand-in's pixel shader (Context::set_stand_in) as a pipeline library:
++ * compiled by the driver once -- most of a second, as it is every combiner
++ * setup at once -- and linked into each draw's own state in milliseconds,
++ * where every stand-in pipeline had it compiled again. Its depth and stencil
++ * state is dynamic, so the one serves them all (set_dynamic_depth). */
++struct StandInLibrary {
++    std::mutex lock;   /* held while it is made: the others wait for it */
++    VkPipeline pipeline = VK_NULL_HANDLE;
++    bool failed = false;
++};
++constexpr VkDynamicState kDynamicDepth[] = {
++    VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
++    VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
++    VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
++};
++
 +/* Everything a pipeline's creation points to, in one place that does not
 + * move (made on the heap, never copied). */
 +struct PipelineBuild {
@@ -26351,11 +26592,73 @@ index 0000000..d2abb17
 +    VkPipeline made = VK_NULL_HANDLE;
 +    VkResult result = VK_SUCCESS;
 +    double seconds = 0;
++    /* A stand-in's, made from the library; `library_only`: the library alone. */
++    std::shared_ptr<StandInLibrary> library;
++    bool library_only = false, dynamic_depth = false;
++
++    /* The fragment shader part, for any state. */
++    bool have_library()
++    {
++        std::lock_guard<std::mutex> hold(library->lock);
++        if (library->pipeline || library->failed) return library->pipeline != VK_NULL_HANDLE;
++        VkPipelineShaderStageCreateInfo fragment = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
++        fragment.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
++        fragment.module = pixel->code.module;
++        fragment.pName = pixel->code.entry.c_str();
++        VkPipelineRenderingCreateInfo views = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
++        VkGraphicsPipelineLibraryCreateInfoEXT part = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT, &views};
++        part.flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT;
++        VkPipelineDepthStencilStateCreateInfo any = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
++        VkPipelineDynamicStateCreateInfo states = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
++        states.dynamicStateCount = (uint32_t)std::size(kDynamicDepth);
++        states.pDynamicStates = kDynamicDepth;
++        VkGraphicsPipelineCreateInfo create = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &part};
++        create.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
++        create.stageCount = 1;
++        create.pStages = &fragment;
++        create.pDepthStencilState = &any;
++        create.pDynamicState = &states;
++        create.layout = info.layout;
++        auto started = std::chrono::steady_clock::now();
++        VkResult r = vkCreateGraphicsPipelines(device, cache, 1, &create, nullptr, &library->pipeline);
++        if (r != VK_SUCCESS) { library->pipeline = VK_NULL_HANDLE; library->failed = true; }
++        std::fprintf(stderr, "[VULKAN] pipeline library for stand-ins: %s, %.0f ms\n", ResultName(r),
++                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
++        return r == VK_SUCCESS;
++    }
++
++    /* This one's other parts, and the library. */
++    VkResult link()
++    {
++        VkPipelineLibraryCreateInfoKHR libraries = {VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR, &rendering};
++        libraries.libraryCount = 1;
++        libraries.pLibraries = &library->pipeline;
++        VkGraphicsPipelineLibraryCreateInfoEXT parts = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT, &libraries};
++        parts.flags = VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT |
++                      VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT |
++                      VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT;
++        VkDynamicState all[std::size(dynamics) + std::size(kDynamicDepth)];
++        uint32_t count = 0;
++        for (VkDynamicState state : dynamics) if (state != VK_DYNAMIC_STATE_STENCIL_REFERENCE) all[count++] = state;
++        for (VkDynamicState state : kDynamicDepth) all[count++] = state;
++        VkPipelineDynamicStateCreateInfo states = dynamic;
++        states.dynamicStateCount = count;
++        states.pDynamicStates = all;
++        VkGraphicsPipelineCreateInfo create = info;
++        create.pNext = &parts;
++        create.pDynamicState = &states;
++        create.stageCount = 0;   /* the fragment stage is last (pipeline_build), and the library's */
++        while (create.stageCount < stage_count && stages[create.stageCount].stage != VK_SHADER_STAGE_FRAGMENT_BIT) create.stageCount++;
++        return vkCreateGraphicsPipelines(device, cache, 1, &create, nullptr, &made);
++    }
 +
 +    VkResult make()
 +    {
++        if (library_only) { have_library(); return result; }
++        bool parts = library && have_library();   /* made at the first use, unless its own job is */
 +        auto started = std::chrono::steady_clock::now();
-+        result = vkCreateGraphicsPipelines(device, cache, 1, &info, nullptr, &made);
++        if (parts && link() == VK_SUCCESS) dynamic_depth = true;
++        else result = vkCreateGraphicsPipelines(device, cache, 1, &info, nullptr, &made);
 +        if (result != VK_SUCCESS) made = VK_NULL_HANDLE;
 +        seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
 +        return result;
@@ -27089,12 +27392,30 @@ index 0000000..d2abb17
 +    }
 +
 +    void background(bool on) { background_ = on; }
++    bool left_out() const override { return left_out_; }
++    void set_stand_in(gfx::Shader *shader) override
++    {
++        if (stand_in_.get() == shader) return;
++        stand_in_ = static_cast<VShader *>(shader);
++        if (!shader || library_ || !engine_.pipeline_library || !stand_in_->code.module || !gfx::stand_ins_made()) return;
++        /* The generic shader is made once and for good, so is its library: now, before a draw needs it. */
++        library_ = std::make_shared<StandInLibrary>();
++        std::unique_ptr<PipelineBuild> b(new PipelineBuild());
++        b->hash = own_hash(HashBytes("stand-in library", 16));
++        b->device = engine_.device;
++        b->cache = engine_.pipeline_cache;
++        b->pixel = stand_in_;
++        b->info.layout = graphics_layout_;
++        b->library = library_;
++        b->library_only = true;
++        pipeline_threads().add(std::move(b), gfx::PipelineTurn::StandIn);
++    }
 +    /* Those earlier runs used, made ahead: before any shader is created. */
 +    void open_notes()
 +    {
 +        notes_.open(nv2a_shader_cache_directory(), L"vulkan", "VULKAN",
 +                    [this](const PipelineRecord &r, const gfx::Ref<VInput> &input, const gfx::Ref<VShader> &pixel,
-+                           const gfx::Ref<VShader> &geometry) { pipeline_threads().add(pipeline_build(r, input, pixel, geometry), true); });
++                           const gfx::Ref<VShader> &geometry) { pipeline_threads().add(pipeline_build(r, input, pixel, geometry), gfx::PipelineTurn::Ahead); });
 +    }
 +    template <class Object> void arrived(const gfx::Ref<Object> &object) { notes_.arrived(object->code.content, object); }
 +    size_t pipeline_count() const { return pipelines_.size(); }
@@ -27401,6 +27722,7 @@ index 0000000..d2abb17
 +        info.pColorBlendState = &b->blend;
 +        info.pDynamicState = &b->dynamic;
 +        info.layout = graphics_layout_;
++        if (library_ && pixel && stand_in_ == pixel) b->library = library_;
 +        return b;
 +    }
 +
@@ -27431,6 +27753,9 @@ index 0000000..d2abb17
 +            key.stencil = depth_->stencil;
 +        }
 +        const uint64_t content = HashBytes(&key, sizeof key), hash = own_hash(content);
++        const uint64_t stand_in = stand_in_ ? stand_in_->code.content : 0;
++        const bool stands_in = stand_in && key.pixel == stand_in;
++        standing_in_ = false;
 +        auto record = [&] {
 +            PipelineRecord r;
 +            std::memset((void *)&r, 0, sizeof r);
@@ -27439,25 +27764,67 @@ index 0000000..d2abb17
 +            return r;
 +        };
 +        auto use = [&](MadePipeline &one) {
-+            if (!one.noted && one.pipeline) { one.noted = true; notes_.note(record()); }
++            /* A stand-in's is not made ahead: by the next run the draw's
++             * own shader is on disk, and it takes far longer. */
++            if (!one.noted && one.pipeline) { one.noted = true; if (!stands_in) notes_.note(record()); }
++            dynamic_depth_ = one.dynamic_depth;
 +            return one.pipeline;
 +        };
++        /* Any the threads have made, into the cache. */
++        auto collect = [&] {
++            std::vector<std::unique_ptr<PipelineBuild>> made;
++            pipeline_threads().take(made);
++            for (auto &job : made) {
++                if (job->result != VK_SUCCESS) report_pipeline_failure(job->result, job->input ? job->input->code.content : 0,
++                                                                       job->pixel ? job->pixel->code.content : 0);
++                count_made(job->seconds);
++                if (job->library_only) continue;
++                if (!pipelines_.emplace(job->hash, MadePipeline{job->made, job->dynamic_depth}).second && job->made)   /* made here meanwhile */
++                    vkDestroyPipeline(engine_.device, job->made, nullptr);
++            }
++        };
++        /* One the driver would not make: the stand-in's for good, not a draw
++         * left out for good. */
++        auto settled = [&](MadePipeline &one) -> VkPipeline {
++            const bool replaceable = background_ && stand_in && !stands_in && gfx::stand_ins_made();
++            if (!replaceable || (one.pipeline && !gfx::pipelines_refused_for_test())) return use(one);
++            if (!one.noted) { one.noted = true; gfx::report_replaced("VULKAN"); }
++            PipelineRecord other = record();
++            other.key.pixel = stand_in;
++            other.hash = HashBytes(&other.key, sizeof other.key);
++            auto drawn = pipelines_.find(own_hash(other.hash));
++            if (drawn == pipelines_.end()) { collect(); drawn = pipelines_.find(own_hash(other.hash)); }
++            if (drawn == pipelines_.end()) {
++                if (!pipeline_threads().want(own_hash(other.hash)))
++                    pipeline_threads().add(pipeline_build(other, input_, stand_in_, geometry_), gfx::PipelineTurn::Wanted);
++                counts.draws_waited++;
++            }
++            standing_in_ = true;   /* looked for again at the next draw */
++            if (drawn == pipelines_.end()) return VK_NULL_HANDLE;
++            dynamic_depth_ = drawn->second.dynamic_depth;
++            return drawn->second.pipeline;
++        };
 +        auto found = pipelines_.find(hash);
-+        if (found != pipelines_.end()) return use(found->second);
-+        std::vector<std::unique_ptr<PipelineBuild>> made;
-+        pipeline_threads().take(made);
-+        for (auto &job : made) {
-+            if (job->result != VK_SUCCESS) report_pipeline_failure(job->result, job->input ? job->input->code.content : 0,
-+                                                                   job->pixel ? job->pixel->code.content : 0);
-+            count_made(job->seconds);
-+            if (!pipelines_.emplace(job->hash, MadePipeline{job->made}).second && job->made)   /* made here meanwhile */
-+                vkDestroyPipeline(engine_.device, job->made, nullptr);
-+        }
++        if (found != pipelines_.end()) return settled(found->second);
++        collect();
 +        found = pipelines_.find(hash);
-+        if (found != pipelines_.end()) return use(found->second);
++        if (found != pipelines_.end()) return settled(found->second);
 +        if (background_ && gfx::pipelines_in_background()) {
++            if (stands_in && !gfx::stand_ins_made()) { counts.draws_waited++; return VK_NULL_HANDLE; }
++            if (!pipeline_threads().want(hash)) pipeline_threads().add(pipeline_build(record(), input_, pixel_, geometry_),
++                                                                        stands_in ? gfx::PipelineTurn::StandIn : gfx::PipelineTurn::Wanted);
++            /* Meanwhile the stand-in's, which has drawn it until now. */
++            if (stand_in && !stands_in) {
++                PipelineKey other = key;
++                other.pixel = stand_in;
++                auto drawn = pipelines_.find(own_hash(HashBytes(&other, sizeof other)));
++                if (drawn != pipelines_.end() && drawn->second.pipeline) {
++                    standing_in_ = true;
++                    dynamic_depth_ = drawn->second.dynamic_depth;
++                    return drawn->second.pipeline;
++                }
++            }
 +            counts.draws_waited++;
-+            if (!pipeline_threads().want(hash)) pipeline_threads().add(pipeline_build(record(), input_, pixel_, geometry_), false);
 +            return VK_NULL_HANDLE;
 +        }
 +        /* Here and now (a pass of the renderer's own, which must not be
@@ -27465,7 +27832,27 @@ index 0000000..d2abb17
 +        auto b = pipeline_build(record(), input_, pixel_, geometry_);
 +        if (b->make() != VK_SUCCESS) report_pipeline_failure(b->result, key.input, key.pixel);
 +        count_made(b->seconds);
-+        return use(pipelines_[hash] = MadePipeline{b->made});
++        return use(pipelines_[hash] = MadePipeline{b->made, b->dynamic_depth});
++    }
++
++    /* What a stand-in's pipeline leaves to be set, as pipeline_build sets it
++     * in the others: at each of its draws, as binding one of those (or a new
++     * command buffer) forgets it, and there are few. */
++    void set_dynamic_depth(VkCommandBuffer cmd)
++    {
++        const bool have = depth_ != nullptr, stencil = have && depth_->stencil && depth_state_.stencil_enable;
++        vkCmdSetDepthTestEnable(cmd, have && depth_state_.depth_enable);
++        vkCmdSetDepthWriteEnable(cmd, have && depth_state_.depth_enable && depth_state_.depth_write);
++        vkCmdSetDepthCompareOp(cmd, compare_of(depth_state_.depth_compare));
++        vkCmdSetStencilTestEnable(cmd, stencil);
++        const gfx::StencilFace *faces[2] = {&depth_state_.front, &depth_state_.back};
++        const VkStencilFaceFlagBits sides[2] = {VK_STENCIL_FACE_FRONT_BIT, VK_STENCIL_FACE_BACK_BIT};
++        for (int i = 0; i < 2; i++)
++            vkCmdSetStencilOp(cmd, sides[i], stencil_of(faces[i]->fail), stencil_of(faces[i]->pass),
++                              stencil_of(faces[i]->depth_fail), compare_of(faces[i]->compare));
++        vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, depth_state_.stencil_read_mask);
++        vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, depth_state_.stencil_write_mask);
++        vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, stencil_ref_);
 +    }
 +
 +    void count_made(double seconds)
@@ -27580,14 +27967,16 @@ index 0000000..d2abb17
 +            for (int i = 0; i < 3; i++) if (slots[i].buffer) transition(&slots[i].buffer->data, kRead);
 +        if (geometry_constants_[0].buffer) transition(&geometry_constants_[0].buffer->data, kRead);
 +
++        left_out_ = false;
 +        if (pipeline_dirty_ || !current_pipeline_) {
 +            counts.pipeline_lookups++;
 +            current_pipeline_ = pipeline();
-+            pipeline_dirty_ = false;
++            pipeline_dirty_ = standing_in_;   /* looked for again at the next draw */
 +        }
 +        VkPipeline state = current_pipeline_;
 +        if (!state) {
 +            pipeline_dirty_ = true;   /* a background one may be ready by the next draw */
++            left_out_ = true;
 +            return false;
 +        }
 +        counts.draws++;
@@ -27618,6 +28007,7 @@ index 0000000..d2abb17
 +            dynamic_dirty_ = false;
 +        }
 +        push_descriptors();
++        if (dynamic_depth_) set_dynamic_depth(cmd);
 +        const bool fresh = !sent_.valid;
 +        VkBuffer vertices = VK_NULL_HANDLE;
 +        VkDeviceSize vertex_offset = 0, vertex_stride = 0;
@@ -27707,12 +28097,18 @@ index 0000000..d2abb17
 +    } sent_;
 +    struct MadePipeline {
 +        VkPipeline pipeline = VK_NULL_HANDLE;
++        bool dynamic_depth = false;   /* made with StandInLibrary */
 +        bool noted = false;   /* used in this run, and in its notes */
 +    };
 +    std::unordered_map<uint64_t, MadePipeline> pipelines_;
 +    const uint64_t serial_ = NextId();
 +    gfx::PipelineNotes<PipelineRecord, VInput, VShader> notes_;
 +    bool background_ = false;
++    gfx::Ref<VShader> stand_in_;
++    std::shared_ptr<StandInLibrary> library_;
++    bool dynamic_depth_ = false;   /* the current pipeline leaves the depth state to be set */
++    bool left_out_ = false;
++    bool standing_in_ = false;   /* the current pipeline is the stand-in's */
 +};
 +
 +/* ---- the swap chain ------------------------------------------------------ */
@@ -28170,6 +28566,8 @@ index 0000000..d2abb17
 +    }
 +
 +    bool lost() override { return engine_.lost; }
++    uint32_t lost_code() override { return (uint32_t)VK_ERROR_DEVICE_LOST; }
++    void lose() override { engine_.lost = true; }   /* Vulkan cannot be made to */
 +
 +    const Nv2aVulkanAccess *access() const { return &access_; }
 +    Engine &engine() { return engine_; }
@@ -28485,10 +28883,10 @@ index 0000000..bfb7176
 +}  /* namespace gfx */
 diff --git a/src/kernel/nv2a_gpu.cpp b/src/kernel/nv2a_gpu.cpp
 new file mode 100644
-index 0000000..a08f055
+index 0000000..1153e81
 --- /dev/null
 +++ b/src/kernel/nv2a_gpu.cpp
-@@ -0,0 +1,7814 @@
+@@ -0,0 +1,7917 @@
 +#include "nv2a_gpu.h"
 +#include <d3d11.h>
 +#include <d3d11_1.h>
@@ -28502,6 +28900,7 @@ index 0000000..a08f055
 +#include "nv2a_gfx_d3d11.h"
 +#include "nv2a_gfx_d3d12.h"
 +#include "nv2a_gfx_vulkan.h"
++#include "nv2a_gfx_pipelines.h"   /* compile_threads */
 +#include "vulkan/nv2a_vulkan_shader.h"
 +#include "../d3d/d3d8_swizzle.h"
 +#include <vector>
@@ -30221,12 +30620,16 @@ index 0000000..a08f055
 +    gfx::Ref<gfx::VertexInput> vertex_input;
 +    uint32_t vertex_mask = 0;
 +    bool preload = false;   /* from the preload list, not a draw's (see preload_shader_variants) */
++    std::chrono::steady_clock::time_point queued, started;   /* a draw's: see report_late_shader */
 +    /* key[44] set: per-pixel lighting, this the program's pixel half (pixel_lighting_function). */
 +    std::string light_source;
 +};
 +static std::mutex pixel_jobs_lock;
 +static std::condition_variable pixel_jobs_signal;
 +static std::deque<std::shared_ptr<PixelCompileJob>> pixel_jobs_queued;
++/* Vertex programs go first: until one is ready its draws are left out, while
++ * a pixel shader's are drawn with the generic one. */
++static std::deque<std::shared_ptr<PixelCompileJob>> vertex_jobs_queued;
 +/* Preloads: taken only when no draw's compile is queued. */
 +static std::deque<std::shared_ptr<PixelCompileJob>> pixel_jobs_preload;
 +static std::vector<std::shared_ptr<PixelCompileJob>> pixel_jobs_done;
@@ -30364,11 +30767,15 @@ index 0000000..a08f055
 +        std::shared_ptr<PixelCompileJob> job;
 +        {
 +            std::unique_lock<std::mutex> hold(pixel_jobs_lock);
-+            pixel_jobs_signal.wait(hold, [] { return !pixel_jobs_queued.empty() || !pixel_jobs_preload.empty(); });
-+            auto &queue = !pixel_jobs_queued.empty() ? pixel_jobs_queued : pixel_jobs_preload;
++            pixel_jobs_signal.wait(hold, [] {
++                return !vertex_jobs_queued.empty() || !pixel_jobs_queued.empty() || !pixel_jobs_preload.empty();
++            });
++            auto &queue = !vertex_jobs_queued.empty() ? vertex_jobs_queued :
++                          !pixel_jobs_queued.empty() ? pixel_jobs_queued : pixel_jobs_preload;
 +            job = queue.front();
 +            queue.pop_front();
 +        }
++        job->started = std::chrono::steady_clock::now();
 +        if (job->preload) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 +        /* The device is free-threaded: the driver's own compile of the
 +         * bytecode (long for the generic shader) happens here too. */
@@ -30388,8 +30795,7 @@ index 0000000..a08f055
 +{
 +    static std::once_flag started;
 +    std::call_once(started, [] {
-+        unsigned threads = std::max(1u, std::min(3u, std::thread::hardware_concurrency() / 4));
-+        for (unsigned index = 0; index < threads; index++) std::thread(pixel_compile_worker).detach();
++        for (unsigned index = 0, threads = gfx::compile_threads(); index < threads; index++) std::thread(pixel_compile_worker).detach();
 +    });
 +}
 +
@@ -30399,8 +30805,58 @@ index 0000000..a08f055
 +    std::lock_guard<std::mutex> hold(pixel_jobs_lock);
 +    if (job->vertex) vertex_jobs_pending.emplace_back(job->vertex_key, job->vertex_mask);
 +    else if (!job->generic) pixel_jobs_pending.push_back(job->key);
-+    if (job->generic) pixel_jobs_queued.push_front(job); else pixel_jobs_queued.push_back(job);
++    job->queued = std::chrono::steady_clock::now();
++    if (job->vertex) vertex_jobs_queued.push_back(job);
++    else if (job->generic) pixel_jobs_queued.push_front(job);
++    else pixel_jobs_queued.push_back(job);
 +    pixel_jobs_signal.notify_one();
++}
++
++/* Something new to the screen came late by this much: a vertex program's
++ * draws were left out, a pixel shader's drawn with the generic one. Those
++ * over a quarter of a second, for reading a player's log. */
++static void report_late_shader(const PixelCompileJob &job)
++{
++    using ms = std::chrono::duration<double, std::milli>;
++    static int shown;
++    double all = ms(std::chrono::steady_clock::now() - job.queued).count(), waited = ms(job.started - job.queued).count();
++    if (all < 250 || shown++ >= 40) return;
++    std::fprintf(stderr, "[GPU] late %s shader: ready after %.0f ms, %.0f of them in the queue\n",
++                 job.vertex ? "vertex" : job.generic ? "generic" : "pixel", all, waited);
++}
++
++/* How late something new came on screen: from the first draw left out for want
++ * of its vertex shader or its pipeline to the first one made, by its programs
++ * and first texture. Those over a quarter of a second are reported, and all of
++ * them with RECOMP_LATE_LOG=1. Costs nothing while no draw is being left out. */
++static void track_late_draw(const Nv2aGpuDraw &state, bool left_out)
++{
++    struct Late { std::chrono::steady_clock::time_point first, last; };
++    static std::map<uint64_t, Late> outstanding;
++    static const bool all = std::getenv("RECOMP_LATE_LOG") != nullptr;
++    static int shown;
++    if (!left_out && outstanding.empty()) return;
++    using ms = std::chrono::duration<double, std::milli>;
++    uint64_t hash = 0xCBF29CE484222325ull;
++    auto add = [&hash](uint64_t value) { hash = (hash ^ value) * 0x100000001B3ull; hash ^= hash >> 29; };
++    if (state.vertex_program)
++        for (uint32_t i = 0, words = vertex_program_word_count(state); i < words; i++) add(state.vertex_program[state.vertex_start][i]);
++    add(state.combiners.control); add(state.stage_program); add(state.combiners.rgb_input[0]);
++    add((uint64_t)(uintptr_t)state.textures[0].source);
++    auto now = std::chrono::steady_clock::now();
++    auto found = outstanding.find(hash);
++    if (left_out) {
++        if (found == outstanding.end()) outstanding.emplace(hash, Late{now, now});
++        else found->second.last = now;
++    } else if (found != outstanding.end()) {
++        double late = ms(now - found->second.first).count();
++        if (all || (late >= 250 && shown++ < 40))
++            std::fprintf(stderr, "[GPU] late draw: on screen %.0f ms after it was first wanted\n", late);
++        outstanding.erase(found);
++    }
++    /* Gone from view before it was ready. */
++    for (auto one = outstanding.begin(); one != outstanding.end();)
++        if (ms(now - one->second.last).count() > 3000) one = outstanding.erase(one); else ++one;
 +}
 +
 +/* Shader preloading. Each variant this machine creates is noted in
@@ -30616,6 +31072,7 @@ index 0000000..a08f055
 +        }
 +    }
 +    for (const auto &job : done) {
++        if (!job->preload) report_late_shader(*job);
 +        if (job->vertex) {
 +            bool present = std::any_of(vertex_variants.begin(), vertex_variants.end(), [&](const VertexVariant &variant) {
 +                return variant.input_mask == job->vertex_mask && variant.key == job->vertex_key;
@@ -32660,6 +33117,46 @@ index 0000000..a08f055
 +    gctx->unmap(staging.get());
 +}
 +
++static void dlss_recent_report();
++static std::atomic<void (*)(const char *)> lost_handler{nullptr};
++
++extern "C" void nv2a_gpu_set_lost_handler(void (*handler)(const char *why))
++{
++    lost_handler = handler;
++}
++
++extern "C" int nv2a_gpu_check_lost(void)
++{
++    static bool told;
++    if (!gpu) return 0;
++    /* DIAG RECOMP_GPU_LOSE=<seconds>: lose the device that long after the first check,
++     * with a whole frame to be drawn on it before the next. */
++    static const int lose_after = [] {
++        const char *setting = std::getenv("RECOMP_GPU_LOSE");
++        return setting ? std::atoi(setting) : 0;
++    }();
++    if (lose_after > 0) {
++        static const ULONGLONG started = GetTickCount64();
++        static bool done;
++        if (!done && GetTickCount64() - started >= (ULONGLONG)lose_after * 1000) { done = true; gpu->lose(); return 0; }
++    }
++    if (!gpu->lost()) return 0;
++    if (told) return 1;
++    told = true;
++    uint32_t code = gpu->lost_code();
++    const char *what = code == 0x887A0006u ? "the graphics card stopped answering (hung)"
++                     : code == 0x887A0007u ? "the graphics driver was reset"
++                     : code == 0x887A0005u ? "the graphics device was removed"
++                     : code == 0x887A0020u ? "an error inside the graphics driver" : "the graphics device was lost";
++    char why[128];
++    std::snprintf(why, sizeof why, "%s, code 0x%08X", what, code);
++    std::fprintf(stderr, "[GPU] device lost at frame %llu: %s\n", (unsigned long long)surface_frame_serial, why);
++    dlss_recent_report();
++    std::fflush(stderr);
++    if (auto handler = lost_handler.load()) handler(why);
++    return 1;
++}
++
 +struct Presenter {
 +    HWND window = nullptr;
 +    gfx::Ref<gfx::SwapChain> chain;
@@ -32673,8 +33170,6 @@ index 0000000..a08f055
 +    bool failed = false;
 +};
 +static Presenter presenter;
-+
-+static void dlss_recent_report();
 +
 +static bool presenter_failed(const char *what)
 +{
@@ -35978,7 +36473,10 @@ index 0000000..a08f055
 +    }
 +    bool vertex_pending = false;
 +    VertexVariant *guest_vertex = state->vertex_program ? get_vertex_shader(*state, &vertex_pending, light_slot != 0) : nullptr;
-+    if (vertex_pending) return 1;   /* its shader is compiling: drawn once it exists */
++    if (vertex_pending) {   /* its shader is compiling: drawn once it exists */
++        track_late_draw(*state, true);
++        return 1;
++    }
 +    if (state->vertex_program && !guest_vertex) return reject("unsupported vertex program");
 +    if (guest_vertex && (guest_vertex->input_mask & ~kLitVertexMask) != state->attribute_mask) {
 +        static unsigned shown;
@@ -36044,8 +36542,10 @@ index 0000000..a08f055
 +    /* On Direct3D 12 and Vulkan a game draw's new pipeline state is made in
 +     * the background, the draw skipped until then (as for its shaders above). */
 +    gpu->background_pipelines(true);
++    gctx->set_stand_in(uncombined || see_fade ? nullptr : generic_pixel_shader.get());
 +    if (state->indices) gctx->draw_indexed(state->index_count, 0, 0);
 +    else gctx->draw(count, 0);
++    track_late_draw(*state, gctx->left_out());
 +    if (see_record) {
 +        /* The same draw again, its pixels' distance into the see-through
 +         * target, the nearest kept. */
@@ -36076,6 +36576,7 @@ index 0000000..a08f055
 +            nearest.write_mask = 15;
 +            gctx->set_blend(nearest);
 +            gctx->set_shader(gfx::Stage::Pixel, recorder);
++            gctx->set_stand_in(nullptr);
 +            gctx->set_viewport(viewport);
 +            gctx->set_scissor({(int32_t)clip.left, (int32_t)clip.top, (int32_t)clip.right, (int32_t)clip.bottom});
 +            if (state->indices) gctx->draw_indexed(state->index_count, 0, 0);
@@ -36304,10 +36805,22 @@ index 0000000..a08f055
 +    return gpu != nullptr;
 +}
 diff --git a/src/kernel/nv2a_gpu.h b/src/kernel/nv2a_gpu.h
-index b8d804a..3f372ed 100644
+index b8d804a..65ecb88 100644
 --- a/src/kernel/nv2a_gpu.h
 +++ b/src/kernel/nv2a_gpu.h
-@@ -14,6 +14,73 @@ void nv2a_gpu_sync(void);
+@@ -9,11 +9,85 @@ extern "C" {
+ #endif
+ 
+ int nv2a_gpu_available(void);
++/* The graphics device was lost (the driver stopped answering and was reset, or
++ * was updated): nothing more can be drawn. `handler` is told once, with why,
++ * on the thread that draws, and is expected to tell the player and end the
++ * program. nv2a_gpu_check_lost: whether it is, telling the handler; called at
++ * each flip and where a failed draw would end the program. */
++void nv2a_gpu_set_lost_handler(void (*handler)(const char *why));
++int nv2a_gpu_check_lost(void);
+ int nv2a_gpu_compile(void);
+ void nv2a_gpu_sync(void);
  void nv2a_gpu_wait(void);
  void nv2a_gpu_flush(void);
  uint32_t nv2a_gpu_flip(const void *presented, size_t bytes, uint32_t va, uint32_t pitch);
@@ -36381,7 +36894,7 @@ index b8d804a..3f372ed 100644
  void nv2a_gpu_surface_modified(const void *addr, size_t bytes);
  void nv2a_gpu_surface_publish(const void *addr, size_t bytes);
  void nv2a_gpu_invalidate(void);
-@@ -42,6 +109,8 @@ typedef struct Nv2aGpuTexture {
+@@ -42,6 +116,8 @@ typedef struct Nv2aGpuTexture {
  	uint32_t color_key;
  	uint32_t mip_levels;
  	uint32_t disabled; /* sampled by the stage program but the texture unit is off */
@@ -36390,7 +36903,7 @@ index b8d804a..3f372ed 100644
  	float bump_matrix[4], bump_scale, bump_offset;
  	void *decode_context;
  	int (*decode)(void *, uint32_t, uint32_t, uint32_t *);
-@@ -96,6 +165,9 @@ typedef struct Nv2aGpuDraw {
+@@ -96,6 +172,9 @@ typedef struct Nv2aGpuDraw {
  	const uint32_t *vertex_valid;
  	const float (*vertex_constants)[4];
  	uint32_t vertex_start, fixed_transform, flat_shading;
@@ -36400,7 +36913,7 @@ index b8d804a..3f372ed 100644
  	const uint32_t *indices;
  	uint32_t index_count;
  	uint32_t topology, point_size;
-@@ -111,11 +183,33 @@ typedef struct Nv2aGpuDraw {
+@@ -111,11 +190,33 @@ typedef struct Nv2aGpuDraw {
  	float light_infinite_direction[8][4];
  	float light_infinite_half_vector[8][4];
  	float light_spot_direction[8][4];    /* xyz = direction, w = spot cone parameter */
@@ -40422,7 +40935,7 @@ index e27083f..b026a65 100644
 \ No newline at end of file
 +#endif
 diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
-index d7c0f20..3b0d421 100644
+index d7c0f20..9c0cc59 100644
 --- a/src/kernel/nv2a_pb_exec.c
 +++ b/src/kernel/nv2a_pb_exec.c
 @@ -31,6 +31,8 @@
@@ -40792,7 +41305,7 @@ index d7c0f20..3b0d421 100644
  static int gpu_clear_surface(uint32_t param)
  {
      static int enabled = -1;
-@@ -1264,13 +1436,36 @@ static int gpu_clear_surface(uint32_t param)
+@@ -1264,13 +1436,37 @@ static int gpu_clear_surface(uint32_t param)
      }
      if (!enabled || s_gpu.clip_x || s_gpu.clip_y || !s_gpu.clip_w || !s_gpu.clip_h)
          return 0;
@@ -40824,6 +41337,7 @@ index d7c0f20..3b0d421 100644
 +            fprintf(stderr, "  [GPU] native depth clear failed: flags 0x%08X, depth 0x%08X\n",
 +                    param, s_gpu.depth_offset);
 +            fflush(stderr);
++            nv2a_gpu_check_lost();   /* the usual cause: it tells the player */
 +            exit(EXIT_FAILURE);
 +        }
 +        return result > 0 ? 2 : 0;
@@ -40831,7 +41345,15 @@ index d7c0f20..3b0d421 100644
      if (param & NV097_CLEAR_COLOR_MASK) {
          uint32_t base = dma_resolve(s_gpu.color_offset);
          if (!s_gpu.color_offset || !state.pitch || !state.bytes_per_pixel ||
-@@ -1307,7 +1502,12 @@ static void clear_surface(uint32_t param)
+@@ -1291,6 +1487,7 @@ static int gpu_clear_surface(uint32_t param)
+         fprintf(stderr, "  [GPU] native clear failed: flags 0x%08X, color 0x%08X, depth 0x%08X\n",
+                 param, s_gpu.color_offset, s_gpu.depth_offset);
+         fflush(stderr);
++        nv2a_gpu_check_lost();
+         exit(EXIT_FAILURE);
+     }
+     return result;
+@@ -1307,7 +1504,12 @@ static void clear_surface(uint32_t param)
  #ifdef _WIN32
      native_clear = gpu_clear_surface(param);
  #endif
@@ -40845,7 +41367,7 @@ index d7c0f20..3b0d421 100644
  
      if (!native_clear && (param & 3u) && s_gpu.depth_offset && s_gpu.depth_pitch) {
          uint32_t format = (s_gpu.format >> 4) & 15u;
-@@ -1320,7 +1520,7 @@ static void clear_surface(uint32_t param)
+@@ -1320,7 +1522,7 @@ static void clear_surface(uint32_t param)
                  uint8_t *row = mem + base + (size_t)y * s_gpu.depth_pitch;
                  for (x = s_gpu.clip_x; x < s_gpu.clip_x + s_gpu.clip_w; x++) {
                      if (depth_bpp == 2) {
@@ -40854,7 +41376,7 @@ index d7c0f20..3b0d421 100644
                      } else {
                          uint32_t previous = ((uint32_t *)row)[x];
                          uint32_t mask = ((param & 1u) ? 0xFFFFFF00u : 0u) | ((param & 2u) ? 255u : 0u);
-@@ -1867,6 +2067,18 @@ static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
+@@ -1867,6 +2069,18 @@ static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
      }
  }
  
@@ -40873,7 +41395,7 @@ index d7c0f20..3b0d421 100644
  static void present_pvideo_overlay(uint32_t destination)
  {
      const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
-@@ -2211,7 +2423,7 @@ static void raster_triangle(const float a[2], const float b[2],
+@@ -2211,7 +2425,7 @@ static void raster_triangle(const float a[2], const float b[2],
          }
      }
      s_gpu.tris_drawn++;
@@ -40882,7 +41404,7 @@ index d7c0f20..3b0d421 100644
  }
  
  /* Attribute 3 is diffuse colour in every NV2A layout that sets one. Absent it,
-@@ -2598,33 +2810,335 @@ static int gpu_decode_volume_texture(void *context, uint32_t level, uint32_t hor
+@@ -2598,33 +2812,335 @@ static int gpu_decode_volume_texture(void *context, uint32_t level, uint32_t hor
      return sample_texture_bound(&texture, horizontal, vertical, color);
  }
  
@@ -41221,7 +41743,7 @@ index d7c0f20..3b0d421 100644
  static int gpu_append_primitive(Nv2aGpuDraw *state, uint32_t *count, const uint32_t *indices, uint32_t vertex_count)
  {
      Nv2aCpuVertex vertices[3];
-@@ -2645,16 +3159,27 @@ static int gpu_append_primitive(Nv2aGpuDraw *state, uint32_t *count, const uint3
+@@ -2645,16 +3161,27 @@ static int gpu_append_primitive(Nv2aGpuDraw *state, uint32_t *count, const uint3
          const VertexAttr *tattr0 = texcoord_attr();
          uint32_t fetch_mask = program ? (gpu_attribute_mask & 0xFFFFu) : 0u;
  
@@ -41254,7 +41776,7 @@ index d7c0f20..3b0d421 100644
              gpu_indices[gpu_index_count++] = *count;
              destination = &gpu_vertices[(*count)++];
              s_gpu.gpu_unique_vertices++;
-@@ -2663,16 +3188,20 @@ static int gpu_append_primitive(Nv2aGpuDraw *state, uint32_t *count, const uint3
+@@ -2663,16 +3190,20 @@ static int gpu_append_primitive(Nv2aGpuDraw *state, uint32_t *count, const uint3
                   * it does are overwritten by the fetch below. The named fields
                   * (diffuse/specular/texture/...) are unused on this path, so a
                   * whole-struct memset is pure waste. */
@@ -41284,7 +41806,7 @@ index d7c0f20..3b0d421 100644
                  memcpy(destination->position, destination->attributes[0], sizeof destination->position);
              } else {
                  memset(destination, 0, offsetof(Nv2aGpuVertex, attributes));
-@@ -2739,12 +3268,37 @@ static int gpu_append_triangle(Nv2aGpuDraw *state, uint32_t *count, uint32_t fir
+@@ -2739,12 +3270,37 @@ static int gpu_append_triangle(Nv2aGpuDraw *state, uint32_t *count, uint32_t fir
  
  static int gpu_batch_rejected(const char *reason)
  {
@@ -41323,7 +41845,7 @@ index d7c0f20..3b0d421 100644
  static int gpu_raster_batch(void)
  {
      uint8_t *memory = (uint8_t *)xbox_GetMemoryOffset();
-@@ -2769,16 +3323,30 @@ static int gpu_raster_batch(void)
+@@ -2769,16 +3325,30 @@ static int gpu_raster_batch(void)
          gpu_indices = grown; gpu_index_capacity = index_capacity;
      }
      gpu_begin_chunk();
@@ -41361,7 +41883,7 @@ index d7c0f20..3b0d421 100644
      state.stage_program = s_gpu.shader_stage_program; state.combiners = s_gpu.combiners;
      state.shader_clip_mode = s_gpu.shader_clip_mode;
      state.shader_other_stage_input = s_gpu.shader_other_stage_input;
-@@ -2788,14 +3356,29 @@ static int gpu_raster_batch(void)
+@@ -2788,14 +3358,29 @@ static int gpu_raster_batch(void)
      if ((s_gpu.transform_execution_mode & 3u) == 2u) {
          state.vertex_program = s_gpu.vp_program; state.vertex_valid = s_gpu.vp_valid;
          state.vertex_constants = s_gpu.vp_constants; state.vertex_start = s_gpu.vp_start;
@@ -41394,7 +41916,7 @@ index d7c0f20..3b0d421 100644
      } else if ((s_gpu.transform_execution_mode & 3u) == 0u && s_gpu.composite_valid == 0xFFFFu) {
          state.fixed_transform = 1; state.vertex_constants = s_gpu.vp_constants;
          state.lighting_enable = s_gpu.lighting_enable; state.specular_enable = s_gpu.specular_enable;
-@@ -2869,6 +3452,45 @@ static int gpu_raster_batch(void)
+@@ -2869,6 +3454,45 @@ static int gpu_raster_batch(void)
          if (!texture->valid) return gpu_batch_rejected("invalid texture binding");
          if (((texture->raw_format >> 4) & 15u) == 3u)
              binding->depth = 1u << (texture->raw_format >> 28);
@@ -41440,7 +41962,7 @@ index d7c0f20..3b0d421 100644
          if ((mode == 2) != (binding->depth != 0) || (binding->depth && (texture->raw_format & 4u)))
              return gpu_batch_rejected("projective volume texture dimensionality");
          binding->source = memory + texture->offset; binding->width = texture->width; binding->height = texture->height;
-@@ -2916,7 +3538,7 @@ static int gpu_raster_batch(void)
+@@ -2916,7 +3540,7 @@ static int gpu_raster_batch(void)
          bytes = face_bytes;
          if (texture->raw_format & 4u) {
              if (texture->width != texture->height || binding->linear) {
@@ -41449,7 +41971,7 @@ index d7c0f20..3b0d421 100644
                          stage, texture->raw_format, texture->color, texture->width, texture->height, texture->pitch, texture->offset);
                  return gpu_batch_rejected("cube texture format or dimensions");
              }
-@@ -2937,6 +3559,27 @@ static int gpu_raster_batch(void)
+@@ -2937,6 +3561,27 @@ static int gpu_raster_batch(void)
          if (!bytes || (uint64_t)physical_alias(texture->offset) + bytes > XBOX_CONTIG_SIZE) return gpu_batch_rejected("texture memory extent");
          binding->source_bytes = (uint32_t)bytes;
      }
@@ -41477,7 +41999,7 @@ index d7c0f20..3b0d421 100644
      switch (s_gpu.prim) {
      case NV_PRIM_POINTS:
          for (index = 0; index < s_gpu.idx_count; index++)
-@@ -2979,6 +3622,8 @@ static int gpu_raster_batch(void)
+@@ -2979,6 +3624,8 @@ static int gpu_raster_batch(void)
          break;
      default: return 0;
      }
@@ -41486,7 +42008,7 @@ index d7c0f20..3b0d421 100644
      if (!gpu_submit_chunk(&state, &count)) return 0;
      if (s_gpu.batch_array32_count && s_gpu.gpu_batches != prior_batches) s_gpu.native_array32_batches++;
      return 1;
-@@ -2988,6 +3633,7 @@ static int gpu_submit_chunk(Nv2aGpuDraw *state, uint32_t *count)
+@@ -2988,6 +3635,7 @@ static int gpu_submit_chunk(Nv2aGpuDraw *state, uint32_t *count)
  {
      uint32_t index;
      if (!*count) return 1;
@@ -41494,7 +42016,7 @@ index d7c0f20..3b0d421 100644
      state->indices = gpu_indices; state->index_count = gpu_index_count;
      double started = gpu_clock_seconds();
      int drawn = nv2a_gpu_draw(state, gpu_vertices, *count);
-@@ -2998,7 +3644,7 @@ static int gpu_submit_chunk(Nv2aGpuDraw *state, uint32_t *count)
+@@ -2998,7 +3646,7 @@ static int gpu_submit_chunk(Nv2aGpuDraw *state, uint32_t *count)
          for (index = 0; index < shown; index++) if (seen[index] == key) return 0;
          if (shown < 16) {
              seen[shown++] = key;
@@ -41503,7 +42025,7 @@ index d7c0f20..3b0d421 100644
                  state->stage_program, state->combiners.control, state->depth_enable, state->depth_function, state->control0,
                  state->blend_enable, state->blend_source, state->blend_destination, state->blend_equation,
                  state->textures[0].format, state->textures[1].format,
-@@ -3008,12 +3654,17 @@ static int gpu_submit_chunk(Nv2aGpuDraw *state, uint32_t *count)
+@@ -3008,12 +3656,17 @@ static int gpu_submit_chunk(Nv2aGpuDraw *state, uint32_t *count)
      }
      s_gpu.gpu_batches++;
      if (state->topology == NV2A_GPU_TOPOLOGY_TRIANGLES) s_gpu.tris_drawn += gpu_index_count / 3;
@@ -41522,7 +42044,7 @@ index d7c0f20..3b0d421 100644
  static void raster_batch(void)
  {
  #ifndef _WIN32
-@@ -3049,6 +3700,184 @@ static void raster_batch(void)
+@@ -3049,6 +3702,184 @@ static void raster_batch(void)
      }
  
  #ifdef _WIN32
@@ -41707,7 +42229,7 @@ index d7c0f20..3b0d421 100644
      double started = gpu_clock_seconds();
      double prior_submit = s_gpu.gpu_submit_seconds;
      int rendered = gpu_raster_batch();
-@@ -3057,10 +3886,10 @@ static void raster_batch(void)
+@@ -3057,10 +3888,10 @@ static void raster_batch(void)
      {
          static uint32_t unsupported_shown;
          if (unsupported_shown++ < 32) {
@@ -41720,7 +42242,7 @@ index d7c0f20..3b0d421 100644
                      i, (s_gpu.shader_stage_program >> (i * 5)) & 31u, texture->raw_format,
                      texture->control0, texture->offset, texture->width, texture->height, texture->pitch, texture->valid);
              }
-@@ -3365,7 +4194,7 @@ static void imm_emit_vertex(void)
+@@ -3365,7 +4196,7 @@ static void imm_emit_vertex(void)
  {
      uint32_t at = s_gpu.imm_count * IMM_VERTEX_DWORDS;
  
@@ -41729,7 +42251,7 @@ index d7c0f20..3b0d421 100644
          return;
      for (uint32_t attribute = 0; attribute < NV_VERTEX_ATTRS; attribute++) {
          float *value = s_gpu.imm_attributes[s_gpu.imm_count][attribute];
-@@ -3556,6 +4385,151 @@ void nv2a_pb_exec_indices(uint32_t method, const uint32_t *parameters, uint32_t
+@@ -3556,6 +4387,151 @@ void nv2a_pb_exec_indices(uint32_t method, const uint32_t *parameters, uint32_t
      }
  }
  
@@ -41881,7 +42403,7 @@ index d7c0f20..3b0d421 100644
  void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
  {
      static int inited;
-@@ -3563,6 +4537,12 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -3563,6 +4539,12 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      g_pb_ring[g_pb_ring_pos & 7u].method = method;
      g_pb_ring[g_pb_ring_pos & 7u].param = param;
      g_pb_ring_pos++;
@@ -41894,7 +42416,7 @@ index d7c0f20..3b0d421 100644
      static int verbose;
      if (!inited) {
          inited = 1;
-@@ -3615,6 +4595,65 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -3615,6 +4597,65 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                      subch, method, param);
      }
  
@@ -41960,7 +42482,7 @@ index d7c0f20..3b0d421 100644
      if (xbox_Nv2aNativeFencesEnabled() && subch < 8) {
          if (method == 0) {
              uint32_t instance;
-@@ -3702,8 +4741,34 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -3702,8 +4743,34 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          extern void xbox_Nv2aAcknowledgeHandshakes(void);
          if (!param)
              return;
@@ -41995,7 +42517,7 @@ index d7c0f20..3b0d421 100644
              /* Deferred: the routine can wait on the GPU (this thread), so the
               * synchronous form deadlocks -- see kernel_bridge. Never dropping it
               * (re-issue until queued, stall on the 0xC-0xE pushbuffer fixups) is
-@@ -3817,9 +4882,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -3817,9 +4884,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          s_gpu.window_clip_valid = 1;
          return;
      }
@@ -42007,7 +42529,7 @@ index d7c0f20..3b0d421 100644
      if (method == 0x0340) { s_gpu.alpha_ref = param & 255u; return; }
      if (method == 0x034C) { s_gpu.blend_constant = param; return; }
      if (method == 0x0350) { s_gpu.blend_equation = param; return; }
-@@ -3892,7 +4959,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -3892,7 +4961,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                  static unsigned warned;
                  s_gpu.specular_power = 1.0f;
                  if (!warned++)
@@ -42016,7 +42538,7 @@ index d7c0f20..3b0d421 100644
              }
          }
          return;
-@@ -3943,11 +5010,26 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -3943,11 +5012,26 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          memcpy(&s_gpu.fog_plane[(method - 0x09D0) >> 2], &param, sizeof param);
          return;
      }
@@ -42044,7 +42566,7 @@ index d7c0f20..3b0d421 100644
          else if (offset == 0x38u) memcpy(&texture->bump_scale, &param, sizeof param);
          else if (offset == 0x3Cu) memcpy(&texture->bump_offset, &param, sizeof param);
          else { note_unhandled(subch, method, param); return; }
-@@ -4003,7 +5085,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4003,7 +5087,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
  #ifdef _WIN32
          if (!nv2a_gpu_execute_state(s_gpu.vp_program, s_gpu.vp_valid, param, attributes, s_gpu.vp_constants)) {
              s_gpu.state_shader_failures++;
@@ -42053,7 +42575,7 @@ index d7c0f20..3b0d421 100644
              fflush(stderr);
              _Exit(EXIT_FAILURE);
          }
-@@ -4018,28 +5100,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4018,28 +5102,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      #endif
          return;
      }
@@ -42085,7 +42607,7 @@ index d7c0f20..3b0d421 100644
      if (method >= 0x0A20 && method < 0x0A30) {
          uint32_t component = (method - 0x0A20) >> 2;
          memcpy(&s_gpu.viewport_offset[component], &param, 4);
-@@ -4093,16 +5158,12 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4093,16 +5160,12 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                      method, param);
          return;
      }
@@ -42104,7 +42626,7 @@ index d7c0f20..3b0d421 100644
      case NV097_SET_SURFACE_CLIP_HORIZONTAL:
          s_gpu.clip_x = param & 0xFFFF;
          s_gpu.clip_w = (param >> 16) & 0xFFFF;
-@@ -4253,6 +5314,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4253,6 +5316,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          return;
  
      case NV097_FLIP_STALL:
@@ -42112,7 +42634,17 @@ index d7c0f20..3b0d421 100644
          s_gpu.flush_flip++;
          cloak_marker_idle();
          /* The stall ends when the buffer being read is the one just finished.
-@@ -4276,25 +5338,88 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4261,6 +5325,9 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+         /* And this is a completed swap, which is what a title's own swap
+          * counter counts -- see xbox_Nv2aFrameCounterFlip. */
+         xbox_Nv2aFrameCounterFlip();
++#ifdef _WIN32
++        nv2a_gpu_check_lost();
++#endif
+         /* Hand the window a copy of the frame just finished.
+          *
+          * The buffer the title has finished is the one the last batch drew
+@@ -4276,25 +5343,88 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
           * per-frame re-decode of render-to-texture surfaces. */
          if (s_gpu.pitch) {
              extern void xbox_FramebufferWindowPresent(uint32_t, uint32_t);
@@ -42209,7 +42741,7 @@ index d7c0f20..3b0d421 100644
              } else {
                  nv2a_pb_exec_flush();
              }
-@@ -4580,22 +5705,22 @@ void nv2a_pb_exec_report(void)
+@@ -4580,22 +5710,22 @@ void nv2a_pb_exec_report(void)
  {
      s_gpu.flush_report++;
      nv2a_pb_exec_flush();
@@ -42238,7 +42770,7 @@ index d7c0f20..3b0d421 100644
              s_gpu.gpu_prepare_seconds, s_gpu.gpu_submit_seconds);
      {
          extern int xbox_ContigBlockCount(void);
-@@ -4723,11 +5848,8 @@ void nv2a_pb_exec_report(void)
+@@ -4723,11 +5853,8 @@ void nv2a_pb_exec_report(void)
                  nv_class_name(s_engine_class[i].class_id),
                  s_engine_class[i].count);
  
@@ -42468,10 +43000,10 @@ index 341bcaa..f1989b1 100644
  }
 diff --git a/src/kernel/vulkan/nv2a_vulkan_api.h b/src/kernel/vulkan/nv2a_vulkan_api.h
 new file mode 100644
-index 0000000..bcf9447
+index 0000000..4517ec1
 --- /dev/null
 +++ b/src/kernel/vulkan/nv2a_vulkan_api.h
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,149 @@
 +/* Vulkan through vulkan-1.dll, loaded at run time (no import library): the
 + * functions the backend calls, as pointers in namespace vkl. */
 +#pragma once
@@ -42573,6 +43105,13 @@ index 0000000..bcf9447
 +    X(vkCmdSetScissor)                       \
 +    X(vkCmdSetBlendConstants)                \
 +    X(vkCmdSetStencilReference)              \
++    X(vkCmdSetDepthTestEnable)               \
++    X(vkCmdSetDepthWriteEnable)              \
++    X(vkCmdSetDepthCompareOp)                \
++    X(vkCmdSetStencilTestEnable)             \
++    X(vkCmdSetStencilOp)                     \
++    X(vkCmdSetStencilCompareMask)            \
++    X(vkCmdSetStencilWriteMask)              \
 +    X(vkCmdDraw)                             \
 +    X(vkCmdDrawIndexed)                      \
 +    X(vkCreateQueryPool)                     \
@@ -42616,10 +43155,10 @@ index 0000000..bcf9447
 +}  // namespace vkl
 diff --git a/src/kernel/vulkan/nv2a_vulkan_engine.cpp b/src/kernel/vulkan/nv2a_vulkan_engine.cpp
 new file mode 100644
-index 0000000..a40ce06
+index 0000000..991e1b4
 --- /dev/null
 +++ b/src/kernel/vulkan/nv2a_vulkan_engine.cpp
-@@ -0,0 +1,1434 @@
+@@ -0,0 +1,1452 @@
 +/* The Vulkan engine (nv2a_vulkan_engine.h): the loader, formats, memory,
 + * the command buffers, the upload ring and the buffer pool. */
 +#include "nv2a_vulkan_engine.h"
@@ -43022,6 +43561,9 @@ index 0000000..a40ce06
 +            for (int index = 0; index < (int)blocks_.size(); index++) {
 +                Block &b = blocks_[index];
 +                if (b.type != type || b.image != image || !b.memory) continue;
++                /* A GPU with one kind of memory for everything (integrated ones,
++                 * software) has blocks of this type made for the GPU alone. */
++                if (host && !b.cpu) continue;
 +                VkDeviceSize offset;
 +                if (Carve(b, needs.size, align, offset)) {
 +                    out = Allocation();
@@ -43349,9 +43891,14 @@ index 0000000..a40ce06
 +        }
 +    custom_border = has_extension(available, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
 +    maintenance5 = has_extension(available, VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
++    const char *library_setting = std::getenv("RECOMP_VULKAN_PIPELINE_LIBRARY");
++    pipeline_library = !(library_setting && *library_setting == '0') &&
++                       has_extension(available, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
++                       has_extension(available, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
 +
 +    VkPhysicalDeviceCustomBorderColorFeaturesEXT border = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
 +    VkPhysicalDeviceMaintenance5FeaturesKHR m5 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
++    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT library = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
 +    VkPhysicalDeviceVulkan13Features v13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
 +    VkPhysicalDeviceVulkan12Features v12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &v13};
 +    VkPhysicalDeviceVulkan11Features v11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &v12};
@@ -43359,6 +43906,7 @@ index 0000000..a40ce06
 +    void **tail = &v13.pNext;
 +    if (custom_border) { *tail = &border; tail = &border.pNext; }
 +    if (maintenance5) { *tail = &m5; tail = &m5.pNext; }
++    if (pipeline_library) { *tail = &library; tail = &library.pNext; }
 +    vkGetPhysicalDeviceFeatures2(physical, &features);
 +    if (!v13.dynamicRendering || !v13.synchronization2 || !v12.timelineSemaphore || !features.features.geometryShader) {
 +        std::fprintf(stderr, "[VULKAN] the GPU lacks dynamic rendering, synchronization2, timeline semaphores or geometry shaders\n");
@@ -43368,6 +43916,11 @@ index 0000000..a40ce06
 +    maintenance5 = maintenance5 && m5.maintenance5;
 +    if (custom_border) extensions.push_back(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
 +    if (maintenance5) extensions.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
++    pipeline_library = pipeline_library && library.graphicsPipelineLibrary;
++    if (pipeline_library) {
++        extensions.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
++        extensions.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
++    }
 +    bool nvidia = properties.vendorID == kNvidia;
 +    if (nvidia)
 +        for (const char *name : k_dlss_device_extensions)
@@ -43430,6 +43983,9 @@ index 0000000..a40ce06
 +    tail = &e13.pNext;
 +    if (custom_border) { *tail = &e_border; tail = &e_border.pNext; }
 +    if (maintenance5) { *tail = &e_m5; tail = &e_m5.pNext; }
++    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT e_library = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
++    e_library.graphicsPipelineLibrary = VK_TRUE;
++    if (pipeline_library) { *tail = &e_library; tail = &e_library.pNext; }
 +    max_anisotropy = on.samplerAnisotropy ? properties.limits.maxSamplerAnisotropy : 1.0f;
 +
 +    float priority = 1.0f;
@@ -43454,8 +44010,9 @@ index 0000000..a40ce06
 +    d24s8 = (format.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
 +    vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_A4R4G4B4_UNORM_PACK16, &format);
 +    a4r4g4b4 = (format.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
-+    std::fprintf(stderr, "[VULKAN] device ready: D24S8 %s, custom border colours %s, maintenance5 %s\n",
-+                 d24s8 ? "yes" : "no (D32S8 instead)", custom_border ? "yes" : "no", maintenance5 ? "yes" : "no");
++    std::fprintf(stderr, "[VULKAN] device ready: D24S8 %s, custom border colours %s, maintenance5 %s, pipeline libraries %s\n",
++                 d24s8 ? "yes" : "no (D32S8 instead)", custom_border ? "yes" : "no", maintenance5 ? "yes" : "no",
++                 pipeline_library ? "yes" : "no");
 +    return true;
 +}
 +
@@ -44056,10 +44613,10 @@ index 0000000..a40ce06
 +}  // namespace vkl
 diff --git a/src/kernel/vulkan/nv2a_vulkan_engine.h b/src/kernel/vulkan/nv2a_vulkan_engine.h
 new file mode 100644
-index 0000000..e188dc9
+index 0000000..c0beca8
 --- /dev/null
 +++ b/src/kernel/vulkan/nv2a_vulkan_engine.h
-@@ -0,0 +1,316 @@
+@@ -0,0 +1,319 @@
 +/* The Vulkan engine under the renderer's Vulkan backend
 + * (nv2a_gfx_vulkan.cpp): it records on one command buffer at a time, its memory, upload ring and
 + * buffer pool, and what a resource is on Vulkan.
@@ -44179,6 +44736,9 @@ index 0000000..e188dc9
 +    void SavePipelineCache(size_t pipelines, bool now);
 +    Memory memory;
 +    bool custom_border = false, maintenance5 = false, d24s8 = false, a4r4g4b4 = false;
++    /* Pipelines put together from parts made earlier, quickly (the generic
++     * pixel shader's: nv2a_gfx_vulkan.cpp). RECOMP_VULKAN_PIPELINE_LIBRARY=0: not. */
++    bool pipeline_library = false;
 +    float max_anisotropy = 1.0f;
 +    /* For GPU timers: the queue's timestamp bits (0: none), and whether
 +     * pipeline statistics and resetting queries from the CPU are on. */
