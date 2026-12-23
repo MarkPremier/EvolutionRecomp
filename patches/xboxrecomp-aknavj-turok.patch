@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index b946ee9..7ba80d5 100644
+index b946ee9..7861ba3 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -1,7 +1,13 @@
@@ -12,7 +12,7 @@ index b946ee9..7ba80d5 100644
 +    enable_testing()
 +endif()
 +
-+option(XBOXRECOMP_GPU_NATIVE "Build the NV2A D3D11 renderer with DXVK-native on Linux" OFF)
++option(XBOXRECOMP_GPU_NATIVE "Build the NV2A GPU renderer on Linux (Vulkan)" OFF)
 +if(WIN32 OR XBOXRECOMP_GPU_NATIVE)
      enable_language(CXX)
  endif()
@@ -22376,7 +22376,7 @@ index 4779275..71c6f5f 100644
   * Get controller capabilities.
   */
 diff --git a/src/kernel/CMakeLists.txt b/src/kernel/CMakeLists.txt
-index a1d3ccb..b3c0e6b 100644
+index a1d3ccb..f9ec483 100644
 --- a/src/kernel/CMakeLists.txt
 +++ b/src/kernel/CMakeLists.txt
 @@ -41,9 +41,25 @@ target_include_directories(xbox_kernel PUBLIC
@@ -22407,36 +22407,34 @@ index a1d3ccb..b3c0e6b 100644
      # platform is an INTERFACE target on Windows: it contributes the src/
      # include path that "platform/xbox_winnt.h" resolves against.
      target_link_libraries(xbox_kernel PUBLIC platform kernel32 bcrypt)
-@@ -52,14 +68,42 @@ else()
+@@ -52,14 +68,40 @@ else()
      # Linux: platform layer (POSIX host primitives) + OpenSSL for crypto.
      find_package(OpenSSL REQUIRED)
      target_link_libraries(xbox_kernel PUBLIC platform OpenSSL::Crypto)
 +    if(XBOXRECOMP_GPU_NATIVE)
 +        find_package(PkgConfig REQUIRED)
-+        pkg_check_modules(DXVK REQUIRED IMPORTED_TARGET dxvk-d3d11 dxvk-dxgi)
-+        pkg_check_modules(VKD3D_SHADER REQUIRED IMPORTED_TARGET libvkd3d-shader)
++        # DXVK-native's headers only, for the Windows and Direct3D types the
++        # shared renderer is written in: none of its libraries is linked.
++        pkg_check_modules(DXVK REQUIRED dxvk-d3d11)
 +        find_package(SDL2 REQUIRED)
-+        # The shared renderer on its Direct3D 11 backend, which DXVK runs on
-+        # Vulkan, and on its own Vulkan one (RECOMP_RENDERER=vulkan), whose
-+        # shaders DXC's libdxcompiler.so makes. No Direct3D 12.
-+        target_sources(xbox_kernel PRIVATE nv2a_gpu.cpp nv2a_gfx_d3d11.cpp nv2a_gpu_native.cpp
-+            d3d12/nv2a_d3d12_none.cpp)
++        # The shared renderer on its own Vulkan backend, whose shaders DXC's
++        # libdxcompiler.so makes (opened at run time). No Direct3D 11 or 12.
++        target_sources(xbox_kernel PRIVATE nv2a_gpu.cpp nv2a_gpu_native.cpp
++            nv2a_gfx_d3d11_none.cpp d3d12/nv2a_d3d12_none.cpp
++            nv2a_gfx_vulkan.cpp vulkan/nv2a_vulkan_shader.cpp
++            vulkan/nv2a_vulkan_engine.cpp vulkan/nv2a_vulkan_dxc_linux.cpp)
 +        set(XBOXRECOMP_DXC_DIR "${XBOXRECOMP_SRC_DIR}/../../deps/dxc" CACHE PATH
 +            "Where the Linux release of DirectXShaderCompiler v1.8.2505.1 is (include/, lib/)")
 +        find_path(XBOXRECOMP_VULKAN_INCLUDE vulkan/vulkan.h)
-+        if(XBOXRECOMP_VULKAN_INCLUDE AND EXISTS "${XBOXRECOMP_DXC_DIR}/include/dxc/dxcapi.h")
-+            target_sources(xbox_kernel PRIVATE nv2a_gfx_vulkan.cpp vulkan/nv2a_vulkan_shader.cpp
-+                vulkan/nv2a_vulkan_engine.cpp vulkan/nv2a_vulkan_dxc_linux.cpp)
-+            target_include_directories(xbox_kernel PRIVATE "${XBOXRECOMP_VULKAN_INCLUDE}")
-+            set_property(SOURCE vulkan/nv2a_vulkan_dxc_linux.cpp APPEND PROPERTY
-+                INCLUDE_DIRECTORIES "${XBOXRECOMP_DXC_DIR}/include")
-+        else()
-+            target_sources(xbox_kernel PRIVATE vulkan/nv2a_vulkan_none.cpp)
-+            message(STATUS "Vulkan headers or DXC (${XBOXRECOMP_DXC_DIR}) not found: built without the Vulkan renderer")
++        if(NOT XBOXRECOMP_VULKAN_INCLUDE OR NOT EXISTS "${XBOXRECOMP_DXC_DIR}/include/dxc/dxcapi.h")
++            message(FATAL_ERROR "The Vulkan renderer needs the Vulkan headers (libvulkan-dev) and DXC in ${XBOXRECOMP_DXC_DIR}")
 +        endif()
++        target_include_directories(xbox_kernel PRIVATE ${DXVK_INCLUDE_DIRS} "${XBOXRECOMP_VULKAN_INCLUDE}")
++        set_property(SOURCE vulkan/nv2a_vulkan_dxc_linux.cpp APPEND PROPERTY
++            INCLUDE_DIRECTORIES "${XBOXRECOMP_DXC_DIR}/include")
 +        target_compile_features(xbox_kernel PRIVATE cxx_std_17)
 +        target_compile_definitions(xbox_kernel PUBLIC RECOMP_GPU_NATIVE=1)
-+        target_link_libraries(xbox_kernel PRIVATE PkgConfig::DXVK PkgConfig::VKD3D_SHADER SDL2::SDL2 ${CMAKE_DL_LIBS})
++        target_link_libraries(xbox_kernel PRIVATE SDL2::SDL2 ${CMAKE_DL_LIBS})
 +        set_property(SOURCE nv2a_pb_exec.c APPEND PROPERTY COMPILE_OPTIONS -msse4.2)
 +    endif()
  endif()
@@ -25965,6 +25963,24 @@ index 0000000..a8c7791
 + * `usage`). */
 +Ref<Texture> adopt(ID3D11Texture2D *texture, uint32_t usage);
 +
++}  /* namespace d3d11 */
++}  /* namespace gfx */
+diff --git a/src/kernel/nv2a_gfx_d3d11_none.cpp b/src/kernel/nv2a_gfx_d3d11_none.cpp
+new file mode 100644
+index 0000000..7c2ce54
+--- /dev/null
++++ b/src/kernel/nv2a_gfx_d3d11_none.cpp
+@@ -0,0 +1,12 @@
++/* Built in place of the Direct3D 11 backend where there is no Direct3D 11
++ * (Linux, which draws on Vulkan alone): no device is ever wrapped. */
++#include "nv2a_gpu_native.h"
++#include "nv2a_gfx_d3d11.h"
++
++namespace gfx {
++namespace d3d11 {
++Device *wrap(ID3D11Device *, ID3D11DeviceContext *) { return nullptr; }
++ID3D11DeviceContext *immediate(Device *) { return nullptr; }
++ID3D11Resource *resource(Texture *texture) { return reinterpret_cast<ID3D11Resource *>(texture); }
 +}  /* namespace d3d11 */
 +}  /* namespace gfx */
 diff --git a/src/kernel/nv2a_gfx_d3d12.cpp b/src/kernel/nv2a_gfx_d3d12.cpp
@@ -31060,10 +31076,10 @@ index 0000000..bfb7176
 +}  /* namespace gfx */
 diff --git a/src/kernel/nv2a_gpu.cpp b/src/kernel/nv2a_gpu.cpp
 new file mode 100644
-index 0000000..a2e0ac2
+index 0000000..bacd42d
 --- /dev/null
 +++ b/src/kernel/nv2a_gpu.cpp
-@@ -0,0 +1,7959 @@
+@@ -0,0 +1,8108 @@
 +#include "nv2a_gpu.h"
 +#include <d3d11.h>
 +#include <d3d11_1.h>
@@ -31147,7 +31163,7 @@ index 0000000..a2e0ac2
 +        return nv2a_vulkan_compile(source, size, name, defines, entry, profile, flags1, code, errors);
 +    }
 +#ifndef _WIN32
-+    return nv2a_native_compile(source, size, name, defines, include, entry, profile, flags1, flags2, code, errors);
++    return E_NOTIMPL;   /* Vulkan alone here: every shader is DXC's, above */
 +#else
 +    static ShaderCompiler bundled;
 +    static std::once_flag once;
@@ -32683,10 +32699,6 @@ index 0000000..a2e0ac2
 +    if (!directory.empty()) {
 +        uint64_t key[2] = {0xCBF29CE484222325ull, 0x84222325CBF29CE4ull};
 +        shader_key_mix(key, source, size);
-+#ifdef RECOMP_GPU_NATIVE
-+        static const char compiler_key[] = "vkd3d-1.19-native-combiners-v2";
-+        shader_key_mix(key, compiler_key, sizeof compiler_key);
-+#endif
 +        if (vulkan_shaders && nv2a_specialize::wanted(defines)) {
 +            static const char written_out[] = "written-out-v1";   /* nv2a_shader_specialize.h */
 +            shader_key_mix(key, written_out, sizeof written_out);
@@ -32697,13 +32709,6 @@ index 0000000..a2e0ac2
 +        for (const D3D_SHADER_MACRO *macro = defines; macro && macro->Name; macro++) {
 +            shader_key_mix(key, macro->Name, std::strlen(macro->Name));
 +            shader_key_mix(key, macro->Definition, std::strlen(macro->Definition));
-+#ifdef RECOMP_GPU_NATIVE
-+            if (!std::strcmp(macro->Name, "NV_DEPTH_SEMANTIC") &&
-+                !std::strcmp(macro->Definition, "SV_DepthGreaterEqual") && nv2a_native_conservative_depth()) {
-+                static const char depth_key[] = "native-conservative-depth";
-+                shader_key_mix(key, depth_key, sizeof depth_key);
-+            }
-+#endif
 +        }
 +        wchar_t file[40];
 +        swprintf(file, 40, vulkan_shaders ? L"\\%016llx%016llx.spv" : L"\\%016llx%016llx.dxbc",
@@ -35378,6 +35383,12 @@ index 0000000..a2e0ac2
 +    gfx::Ref<gfx::Buffer> constants;
 +    gfx::Ref<gfx::Texture> pixels;
 +    UINT pixels_width = 0, pixels_height = 0;
++    /* The overlay's (present_overlay). */
++    gfx::Ref<gfx::VertexInput> overlay_vertex;
++    gfx::Ref<gfx::Shader> overlay_pixel, backdrop_pixel;
++    gfx::Ref<gfx::Texture> overlay_image;
++    uint32_t overlay_serial = 0;
++    bool overlay_failed = false;
 +    bool failed = false;
 +};
 +static Presenter presenter;
@@ -35418,7 +35429,7 @@ index 0000000..a2e0ac2
 +    presenter.chain->set_maximum_latency(1);
 +
 +    static const char source[] =
-+        "cbuffer PresentConstants:register(b0){float4 extent;};"
++        "cbuffer PresentConstants:register(b0){float4 extent;float4 unused;};"
 +        "Texture2D<float4> image:register(t0);SamplerState smooth:register(s0);"
 +        "struct V{float4 position:SV_Position;float2 uv:TEXCOORD0;};"
 +        "V vs(uint id:SV_VertexID){V v;float2 t=float2((id<<1)&2,id&2);"
@@ -35441,7 +35452,7 @@ index 0000000..a2e0ac2
 +    sampler.min = sampler.mag = sampler.mip = gfx::Filter::Linear;
 +    presenter.sampler = gpu->create_sampler(sampler);
 +    gfx::BufferDesc constants;
-+    constants.bytes = 16; constants.usage = gfx::ConstantBuffer;
++    constants.bytes = 32; constants.usage = gfx::ConstantBuffer;
 +    presenter.constants = gpu->create_buffer(constants);
 +    if (!presenter.vertex || !presenter.pixel || !presenter.sampler || !presenter.constants)
 +        return presenter_failed("pipeline");
@@ -35458,6 +35469,132 @@ index 0000000..a2e0ac2
 +    return presented_aspect;
 +}
 +
++/* ---- the overlay --------------------------------------------------------
++ *
++ * Triangles of the host's own (a game's weapon wheel) over the frame, drawn at
++ * the window's resolution after everything the title and the upscalers did.
++ * One image for all of them, set once; the triangles are given again each
++ * frame they are wanted and go by themselves soon after. Nothing is made
++ * until the first call, which may be for none: then the first ones shown do
++ * not wait for a shader. Any thread may set them. */
++struct OverlayVertex {
++    float x, y;        /* from the picture's middle, right and down, in its heights */
++    float u, v;        /* across the image, 0 to 1 */
++    float color[4];    /* red, green, blue, alpha: multiplies the image */
++};
++static_assert(sizeof(OverlayVertex) == 32, "nv2a_gpu_overlay's eight floats a vertex");
++static std::mutex overlay_lock;
++static std::vector<OverlayVertex> overlay_vertices;   /* under overlay_lock, with the rest */
++static ULONGLONG overlay_until;
++static float overlay_backdrop;
++static bool overlay_wanted;
++static std::vector<uint32_t> overlay_pixels;
++static uint32_t overlay_width, overlay_height, overlay_pixels_serial;
++
++extern "C" void nv2a_gpu_overlay_image(const uint32_t *bgra, uint32_t width, uint32_t height)
++{
++    std::lock_guard<std::mutex> hold(overlay_lock);
++    overlay_pixels.assign(bgra, bgra + (size_t)width * height);
++    overlay_width = width; overlay_height = height;
++    overlay_pixels_serial++;
++}
++
++/* `count` vertices of eight floats (OverlayVertex), three a triangle, shown for
++ * `milliseconds` or until the next call; none: the overlay goes. `backdrop`,
++ * 0 to 1, is how far the frame behind them is blurred, greyed and darkened. */
++extern "C" void nv2a_gpu_overlay(const float *vertices, uint32_t count, uint32_t milliseconds, float backdrop)
++{
++    std::lock_guard<std::mutex> hold(overlay_lock);
++    count -= count % 3;
++    overlay_vertices.resize(count);
++    if (count) std::memcpy(overlay_vertices.data(), vertices, count * sizeof(OverlayVertex));
++    overlay_until = GetTickCount64() + milliseconds;
++    overlay_backdrop = std::min(std::max(backdrop, 0.0f), 1.0f);
++    overlay_wanted = true;
++}
++
++/* The overlay's shaders and image, and whether there is one to draw; how far
++ * the frame is to be blurred for it. A failure leaves it out, never the frame. */
++static bool overlay_ready(float *backdrop)
++{
++    std::lock_guard<std::mutex> hold(overlay_lock);
++    *backdrop = 0;
++    if (!overlay_wanted || overlay_pixels.empty() || presenter.overlay_failed) return false;
++    if (!presenter.overlay_vertex) {
++        static const char source[] =
++            "cbuffer OverlayConstants:register(b0){float4 scale;};"
++            "Texture2D<float4> image:register(t0);SamplerState smooth:register(s0);"
++            "struct A{float2 position:POSITION;float2 uv:TEXCOORD0;float4 color:COLOR0;};"
++            "struct V{float4 position:SV_Position;float2 uv:TEXCOORD0;float4 color:COLOR0;};"
++            "V vs(A a){V v;v.position=float4(a.position*scale.xy,0,1);v.uv=a.uv;v.color=a.color;return v;}"
++            "float4 ps(V v):SV_Target{return image.SampleLevel(smooth,v.uv,0)*v.color;}";
++        static const gfx::VertexAttribute attributes[] = {
++            {"POSITION", 0, 0, 2}, {"TEXCOORD", 0, 8, 2}, {"COLOR", 0, 16, 4}};
++        presenter.overlay_vertex = make_vertex_input(source, sizeof source - 1, "NV2A overlay", "vs",
++                                                     D3DCOMPILE_OPTIMIZATION_LEVEL3, attributes, 3, sizeof(OverlayVertex));
++        presenter.overlay_pixel = make_shader(gfx::Stage::Pixel, source, sizeof source - 1, "NV2A overlay", "ps");
++        /* The frame as `ps` above draws it, but the average of a disc round
++         * each pixel (48 bilinear taps on a spiral, the middle ones weighing
++         * more); without it the frame is just left sharp. */
++        static const char blurred[] =
++            "cbuffer PresentConstants:register(b0){float4 extent;float4 backdrop;};"   /* .x how far, .y the aspect */
++            "Texture2D<float4> image:register(t0);SamplerState smooth:register(s0);"
++            "struct V{float4 position:SV_Position;float2 uv:TEXCOORD0;};"
++            "float4 ps(V v):SV_Target{float3 c=0;float total=0;"
++            "float2 reach=0.013*backdrop.x*extent.xy*float2(1/backdrop.y,1),last=extent.xy-0.5*extent.zw;"
++            "[loop]for(int i=0;i<48;i++){float r=sqrt((i+0.5)/48),a=i*2.3999632,w=exp(-1.8*r*r);"
++            "c+=w*image.SampleLevel(smooth,clamp(v.uv+float2(cos(a),sin(a))*r*reach,0,last),0).rgb;total+=w;}"
++            "c/=total;c=lerp(c,dot(c,float3(0.30,0.59,0.11)),0.55*backdrop.x);"
++            "return float4(c*(1-0.25*backdrop.x),1);}";
++        presenter.backdrop_pixel = make_shader(gfx::Stage::Pixel, blurred, sizeof blurred - 1, "NV2A overlay backdrop", "ps");
++    }
++    if (presenter.overlay_vertex && presenter.overlay_pixel && presenter.overlay_serial != overlay_pixels_serial) {
++        gfx::TextureDesc desc;
++        desc.width = overlay_width; desc.height = overlay_height;
++        desc.format = gfx::Format::BGRA8; desc.usage = gfx::Sampled | gfx::Immutable;
++        gfx::SubresourceData data = {overlay_pixels.data(), overlay_width * 4, overlay_width * overlay_height * 4};
++        presenter.overlay_image = gpu->create_texture(desc, &data);
++        presenter.overlay_serial = overlay_pixels_serial;
++    }
++    if (!presenter.overlay_vertex || !presenter.overlay_pixel || !presenter.overlay_image) {
++        std::fprintf(stderr, "[GPU] overlay unavailable\n");
++        presenter.overlay_failed = true;
++        return false;
++    }
++    if (overlay_vertices.empty()) return false;
++    if (GetTickCount64() >= overlay_until) { overlay_vertices.clear(); return false; }
++    if (presenter.backdrop_pixel) *backdrop = overlay_backdrop;
++    return true;
++}
++
++/* Over the picture just drawn: the target, viewport, depth, raster and sampler
++ * are present_view's. */
++static void present_overlay(float aspect)
++{
++    std::lock_guard<std::mutex> hold(overlay_lock);
++    if (overlay_vertices.empty()) return;
++    uint32_t bytes = (uint32_t)(overlay_vertices.size() * sizeof(OverlayVertex));
++    gfx::Upload vertices = gctx->upload(gfx::UploadKind::Vertices, bytes, 16);
++    if (!vertices) return;
++    std::memcpy(vertices.cpu, overlay_vertices.data(), bytes);
++    const float scale[4] = {2.0f / aspect, -2.0f, 0, 0};
++    gfx::Upload constants = gctx->upload(gfx::UploadKind::Constants, sizeof scale, 256);
++    if (!constants) return;
++    std::memcpy(constants.cpu, scale, sizeof scale);
++    gfx::BlendDesc blend;
++    blend.enable = true;
++    blend.source = gfx::Blend::SrcAlpha; blend.destination = gfx::Blend::InvSrcAlpha;
++    blend.source_alpha = gfx::Blend::Zero; blend.destination_alpha = gfx::Blend::One;
++    gctx->set_blend(blend);
++    gctx->set_input(presenter.overlay_vertex.get());
++    gctx->set_shader(gfx::Stage::Pixel, presenter.overlay_pixel.get());
++    gctx->set_constants(gfx::VertexStage | gfx::PixelStage, 0, constants);
++    gfx::Texture *image = presenter.overlay_image.get();
++    gctx->set_textures(0, 1, &image);
++    gctx->set_geometry(vertices, sizeof(OverlayVertex), UINT32_MAX);
++    gctx->draw((uint32_t)overlay_vertices.size(), 0);
++}
++
 +/* Draw `image` (its top-left u x v) letterboxed at `aspect`, then present. */
 +static bool present_view(gfx::Texture *image, float u, float v, float aspect, int interval)
 +{
@@ -35469,7 +35606,9 @@ index 0000000..a2e0ac2
 +    presented_aspect = aspect;
 +    if (shown_height > height) { shown_height = height; shown_width = height * aspect; }
 +    /* The shown part's size, and the step one window pixel takes across it. */
-+    const float extent[4] = {u, v, u / shown_width, v / shown_height};
++    float backdrop;
++    const bool overlay = overlay_ready(&backdrop);
++    const float extent[8] = {u, v, u / shown_width, v / shown_height, backdrop, shown_width / shown_height, 0, 0};
 +    gctx->update(presenter.constants.get(), extent, sizeof extent);
 +    gctx->set_targets(target, nullptr);
 +    gctx->set_blend(gfx::BlendDesc{});
@@ -35477,7 +35616,7 @@ index 0000000..a2e0ac2
 +    gctx->set_input(presenter.vertex.get());
 +    gctx->set_topology(gfx::Topology::Triangles);
 +    gctx->set_shader(gfx::Stage::Geometry, nullptr);
-+    gctx->set_shader(gfx::Stage::Pixel, presenter.pixel.get());
++    gctx->set_shader(gfx::Stage::Pixel, (backdrop > 0 ? presenter.backdrop_pixel : presenter.pixel).get());
 +    gctx->set_constants(gfx::VertexStage | gfx::PixelStage, 0, presenter.constants.get());
 +    present_dump(image, false);
 +    gctx->set_textures(0, 1, &image);
@@ -35488,6 +35627,7 @@ index 0000000..a2e0ac2
 +    gctx->set_raster(raster);
 +    gctx->set_viewport({(width - shown_width) * 0.5f, (height - shown_height) * 0.5f, shown_width, shown_height, 0.0f, 1.0f});
 +    gctx->draw(3, 0);
++    if (overlay) present_overlay(shown_width / shown_height);
 +    present_dump(target, true);
 +    /* The next draw binds its own state; the surface just sampled may be its
 +     * render target. */
@@ -38916,6 +39056,7 @@ index 0000000..a2e0ac2
 +#endif
 +}
 +
++#ifdef _WIN32
 +static ComPtr<IDXGIAdapter1> high_performance_adapter()
 +{
 +    ComPtr<IDXGIFactory1> factory;
@@ -38946,21 +39087,44 @@ index 0000000..a2e0ac2
 +        return nullptr;
 +    return adapter;
 +}
++#endif
 +
 +extern "C" int nv2a_gpu_available(void)
 +{
 +    static bool attempted;
 +    if (!attempted) {
 +        attempted = true;
++#ifndef _WIN32
++        /* Linux draws on the renderer's own Vulkan backend alone, whatever
++         * RECOMP_RENDERER says. Nothing else can draw, so without it stop
++         * and say why (the launcher shows it) instead of a black window. */
++        const char *renderer = std::getenv("RECOMP_RENDERER");
++        if (renderer && *renderer && _stricmp(renderer, "vulkan"))
++            std::fprintf(stderr, "[GPU] RECOMP_RENDERER=%s: only Vulkan here\n", renderer);
++        gpu = gfx::create_vulkan(nullptr);
++        if (!gpu) {
++            std::fprintf(stderr, "[GPU] Vulkan could not start: %s\n", nv2a_vulkan_compiler_present()
++                ? "no working graphics driver with Vulkan 1.3. Install or update your GPU's Vulkan driver "
++                  "(mesa-vulkan-drivers for AMD and Intel on Ubuntu or Debian)."
++                : "libdxcompiler.so, its shader compiler, could not be loaded. It belongs in lib/ beside the "
++                  "program: extract the whole release again.");
++            std::fflush(stderr);
++            _exit(1);
++        }
++        own_fences = true;
++        vulkan_shaders = true;
++        gctx = &gpu->context();
++        const gfx::Capabilities &can = gpu->capabilities();
++        std::fprintf(stderr, "[GPU] Vulkan: in use (native)\n");
++        std::fprintf(stderr, "[GPU] adapter: %s, %u MB video memory, vendor %04X device %04X\n", can.name,
++                     (unsigned)(can.video_memory >> 20), can.vendor, can.device);
++        g_xbox_path_hook = nv2a_cloak_path_hook;
++#else
 +        D3D_FEATURE_LEVEL level = {};
 +        HRESULT result = E_FAIL;
 +        const char *renderer = std::getenv("RECOMP_RENDERER");
 +        ComPtr<IDXGIAdapter1> adapter;
-+#ifndef _WIN32
-+        /* DXGI is DXVK's here: the Vulkan renderer picks its GPU without it. */
-+        if (!renderer || _stricmp(renderer, "vulkan"))
-+#endif
-+            adapter = high_performance_adapter();
++        adapter = high_performance_adapter();
 +        /* RECOMP_RENDERER=d3d12 or vulkan: the renderer's own backend on
 +         * that (nv2a_gfx_d3d12.cpp; nv2a_gfx_vulkan.cpp, its shaders SPIR-V
 +         * from DXC), no Direct3D 11 device at all. Direct3D 11 if it fails. */
@@ -39020,6 +39184,7 @@ index 0000000..a2e0ac2
 +        std::fprintf(stderr, "[GPU] constant buffer offsetting: %s\n",
 +                     gpu->capabilities().constant_offsets ? "supported" : "unavailable, one constant upload at a time");
 +        g_xbox_path_hook = nv2a_cloak_path_hook;
++#endif
 +    }
 +    return gpu != nullptr;
 +}
@@ -42498,19 +42663,12 @@ index f031faf..0000000
 \ No newline at end of file
 diff --git a/src/kernel/nv2a_gpu_native.cpp b/src/kernel/nv2a_gpu_native.cpp
 new file mode 100644
-index 0000000..5566ce3
+index 0000000..11bbf29
 --- /dev/null
 +++ b/src/kernel/nv2a_gpu_native.cpp
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,27 @@
 +#include "nv2a_gpu_native.h"
-+#include "nv2a_shader_specialize.h"
-+#include <vkd3d_shader.h>
 +#include <new>
-+#include <cstdlib>
-+#include <cstdint>
-+#include <cstdio>
-+#include <cstring>
-+#include <string>
 +
 +class NativeShaderBlob final : public ID3DBlob {
 +    std::atomic<ULONG> references{1};
@@ -42536,136 +42694,16 @@ index 0000000..5566ce3
 +    try { *blob = new NativeShaderBlob(size); return S_OK; }
 +    catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
 +}
-+
-+bool nv2a_native_conservative_depth()
-+{
-+    static const bool supported = [] {
-+        // Stock vkd3d 1.19 cannot emit oDepthGE. Test the loaded compiler,
-+        // since a patched or newer library can supply it under the same ABI.
-+        static constexpr char source[] = "float main() : SV_DepthGreaterEqual { return 0.5; }";
-+        vkd3d_shader_hlsl_source_info hlsl = {};
-+        hlsl.type = VKD3D_SHADER_STRUCTURE_TYPE_HLSL_SOURCE_INFO;
-+        hlsl.entry_point = "main";
-+        hlsl.profile = "ps_5_0";
-+        vkd3d_shader_compile_info info = {};
-+        info.type = VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO;
-+        info.next = &hlsl;
-+        info.source = {source, sizeof source - 1};
-+        info.source_type = VKD3D_SHADER_SOURCE_HLSL;
-+        info.target_type = VKD3D_SHADER_TARGET_DXBC_TPF;
-+        info.log_level = VKD3D_SHADER_LOG_NONE;
-+        vkd3d_shader_code code = {};
-+        bool ok = vkd3d_shader_compile(&info, &code, nullptr) >= 0;
-+        vkd3d_shader_free_shader_code(&code);
-+        std::fprintf(stderr, "[GPU-D3D11] native compiler conservative depth: %s\n", ok ? "available" : "unavailable");
-+        return ok;
-+    }();
-+    return supported;
-+}
-+
-+HRESULT nv2a_native_compile(const void *source, size_t size, const char *name,
-+    const D3D_SHADER_MACRO *defines, ID3DInclude *include, const char *entry,
-+    const char *profile, UINT flags1, UINT flags2, ID3DBlob **code, ID3DBlob **errors)
-+{
-+    if (code) *code = nullptr;
-+    if (errors) *errors = nullptr;
-+    if (!code || !source || !profile || include) return E_INVALIDARG;
-+    (void)flags1; (void)flags2;
-+    /* vkd3d 1.19 does not implement these SM4 intrinsics. Bit tests retain
-+     * NaN/Inf behavior even when the compiler folds floating comparisons. */
-+    std::string prefixed;
-+    for (int n = 1; n <= 4; n++) {
-+        std::string suffix = n == 1 ? "" : std::to_string(n);
-+        prefixed += "bool" + suffix + " nv_isnan(float" + suffix + " v){return (asuint(v)&0x7fffffffu)>0x7f800000u;}\n";
-+        prefixed += "bool" + suffix + " nv_isinf(float" + suffix + " v){return (asuint(v)&0x7fffffffu)==0x7f800000u;}\n";
-+        prefixed += "bool" + suffix + " nv_isfinite(float" + suffix + " v){return (asuint(v)&0x7f800000u)!=0x7f800000u;}\n";
-+    }
-+    // Pixel-only helpers share the renderer's source with VS/GS entry points.
-+    // Their sample-count expression is unreachable in those other stages.
-+    std::string body(static_cast<const char *>(source), size);
-+    for (const char *function : {"isnan(", "isinf(", "isfinite("}) {
-+        for (size_t at = 0; (at = body.find(function, at)) != std::string::npos; at += std::strlen(function) + 3)
-+            body.insert(at, "nv_");
-+    }
-+    // FXC can unroll these nested combiner/texture loops cheaply; vkd3d's
-+    // simplifier expands them for minutes. SM5 loop control has the same
-+    // results and keeps native shader compilation bounded.
-+    bool specialized = false;
-+    for (const D3D_SHADER_MACRO *macro = defines; macro && macro->Name; macro++)
-+        specialized |= !std::strcmp(macro->Name, "NV_COMPILED");
-+    if (specialized && profile[0] == 'p' && entry && !std::strcmp(entry, "ps_main"))
-+        nv2a_specialize::combiners(body, defines);
-+    if (profile[0] == 'p') {
-+        for (const char *index : {"stage", "product", "rectangle", "index"}) {
-+            if (specialized && (!std::strcmp(index, "stage") || !std::strcmp(index, "product"))) continue;
-+            const std::string loop = std::string("[unroll]for(uint ") + index;
-+            for (size_t at = 0; (at = body.find(loop, at)) != std::string::npos; at += 6)
-+                body.replace(at, 8, "[loop]");
-+        }
-+    }
-+    if (profile[0] != 'p') {
-+        const std::string expression = "GetRenderTargetSampleCount()";
-+        for (size_t at = 0; (at = body.find(expression, at)) != std::string::npos; at++)
-+            body.replace(at, expression.size(), "1");
-+    }
-+    prefixed += body;
-+    /* RECOMP_NATIVE_HLSL_DUMP=<file>: append each pixel shader's final source
-+     * (diagnostic, for reviewing the specialized combiners). */
-+    if (profile[0] == 'p') {
-+        if (const char *dump = std::getenv("RECOMP_NATIVE_HLSL_DUMP"); dump && *dump) {
-+            if (FILE *f = std::fopen(dump, "ab")) {
-+                std::fprintf(f, "// ---- %s %s%s\n", name ? name : "?", entry ? entry : "?", specialized ? " (specialized)" : "");
-+                std::fwrite(prefixed.data(), 1, prefixed.size(), f);
-+                std::fclose(f);
-+            }
-+        }
-+    }
-+    std::vector<vkd3d_shader_macro> macros;
-+    for (; defines && defines->Name; defines++) {
-+        const char *value = defines->Definition;
-+        // Ordinary depth writes preserve the result on stock vkd3d.
-+        if (!std::strcmp(defines->Name, "NV_DEPTH_SEMANTIC") && value &&
-+            (!std::strcmp(value, "SV_DepthGreaterEqual") || !std::strcmp(value, "SV_DepthLessEqual")) &&
-+            !nv2a_native_conservative_depth())
-+            value = "SV_DEPTH";
-+        macros.push_back({defines->Name, value});
-+    }
-+    vkd3d_shader_preprocess_info preprocess = {};
-+    preprocess.type = VKD3D_SHADER_STRUCTURE_TYPE_PREPROCESS_INFO;
-+    preprocess.macros = macros.data(); preprocess.macro_count = macros.size();
-+    vkd3d_shader_hlsl_source_info hlsl = {};
-+    hlsl.type = VKD3D_SHADER_STRUCTURE_TYPE_HLSL_SOURCE_INFO;
-+    hlsl.next = &preprocess; hlsl.entry_point = entry; hlsl.profile = profile;
-+    vkd3d_shader_compile_info info = {};
-+    info.type = VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO;
-+    info.next = &hlsl; info.source = {prefixed.data(), prefixed.size()};
-+    info.source_type = VKD3D_SHADER_SOURCE_HLSL;
-+    info.target_type = VKD3D_SHADER_TARGET_DXBC_TPF;
-+    info.log_level = VKD3D_SHADER_LOG_WARNING; info.source_name = name;
-+    const vkd3d_shader_compile_option options[] = {
-+        {VKD3D_SHADER_COMPILE_OPTION_API_VERSION, VKD3D_SHADER_API_VERSION_1_19},
-+    };
-+    info.options = options; info.option_count = sizeof options / sizeof options[0];
-+    vkd3d_shader_code result = {};
-+    char *messages = nullptr;
-+    int status = vkd3d_shader_compile(&info, &result, &messages);
-+    if (messages && errors && SUCCEEDED(nv2a_native_blob(std::strlen(messages) + 1, errors)))
-+        std::memcpy((*errors)->GetBufferPointer(), messages, std::strlen(messages) + 1);
-+    vkd3d_shader_free_messages(messages);
-+    HRESULT hr = status < 0 ? E_FAIL : nv2a_native_blob(result.size, code);
-+    if (SUCCEEDED(hr)) std::memcpy((*code)->GetBufferPointer(), result.code, result.size);
-+    vkd3d_shader_free_shader_code(&result);
-+    return hr;
-+}
 diff --git a/src/kernel/nv2a_gpu_native.h b/src/kernel/nv2a_gpu_native.h
 new file mode 100644
-index 0000000..12ce388
+index 0000000..5aa75f1
 --- /dev/null
 +++ b/src/kernel/nv2a_gpu_native.h
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,165 @@
 +#pragma once
-+/* Host adapters for DXVK-native. This translation unit uses DXVK's Win32
-+ * vocabulary, independently of the kernel's POSIX compatibility vocabulary. */
++/* The renderer's Windows vocabulary on Linux: DXVK-native's Win32 and Direct3D
++ * headers (types only; nothing of DXVK is linked), independently of the
++ * kernel's POSIX compatibility vocabulary. */
 +#include <windows.h>
 +#include <d3dcompiler.h>
 +#include <SDL.h>
@@ -42824,12 +42862,7 @@ index 0000000..12ce388
 +static inline HMODULE LoadLibraryW(const wchar_t *path) { return dlopen(native_path(path).c_str(), RTLD_NOW | RTLD_LOCAL); }
 +static inline void *GetProcAddress(HMODULE module, const char *name) { return dlsym(module, name); }
 +
-+/* vkd3d-utils exposes Windows-ABI COM objects. DXVK-native uses the host ABI,
-+ * so use vkd3d-shader's C API and own the resulting bytes in a native blob. */
-+bool nv2a_native_conservative_depth();
-+HRESULT nv2a_native_compile(const void *source, size_t size, const char *name,
-+    const D3D_SHADER_MACRO *defines, ID3DInclude *include, const char *entry,
-+    const char *profile, UINT flags1, UINT flags2, ID3DBlob **code, ID3DBlob **errors);
++/* Compiled shaders and their messages, in a blob of our own. */
 +HRESULT nv2a_native_blob(size_t size, ID3DBlob **blob);
 +#define D3DCreateBlob nv2a_native_blob
 diff --git a/src/kernel/nv2a_gpu_shader.h b/src/kernel/nv2a_gpu_shader.h
@@ -50124,7 +50157,7 @@ index d8dc03b..a35cebb 100644
      (void)ctx; (void)xbox_va;
      return 0;
 diff --git a/src/usb/usb_gamepad.c b/src/usb/usb_gamepad.c
-index d1e477d..7dd7379 100644
+index d1e477d..bafec86 100644
 --- a/src/usb/usb_gamepad.c
 +++ b/src/usb/usb_gamepad.c
 @@ -170,12 +170,12 @@ int usb_gamepad_control(int pad, const UsbSetup *setup, uint8_t *out, int max)
@@ -50165,7 +50198,7 @@ index d1e477d..7dd7379 100644
              fflush(stderr);
          }
          out[2] |= st->digital;
-@@ -556,6 +561,27 @@ static void pad_script_apply(int pad, uint8_t *out)
+@@ -556,6 +561,68 @@ static void pad_script_apply(int pad, uint8_t *out)
      }
  }
  
@@ -50190,20 +50223,82 @@ index d1e477d..7dd7379 100644
 +    xbox_InputSetState((DWORD)pad, &vibration);
 +}
 +
++/* What the host keeps of pad 1 for itself (a weapon wheel, say): an analog
++ * button (0 A, 1 B, 2 X, 3 Y, 4 Black, 5 White, 6 and 7 the triggers; -1 none)
++ * and, with `stick`, the right stick. The title sees them at rest while they
++ * are kept; usb_gamepad_kept reads what they really are. It lasts for
++ * `milliseconds`, so a caller that stops asking gives them back. */
++static volatile int kept_button = -1, kept_stick, kept_down, kept_x, kept_y;
++static volatile uint32_t kept_until;
++
++void usb_gamepad_keep(int button, int stick, uint32_t milliseconds)
++{
++    kept_until = (uint32_t)GetTickCount() + milliseconds;
++    kept_stick = stick;
++    kept_button = button;
++}
++
++/* 1 while the kept button is down; the right stick, right and up positive. */
++int usb_gamepad_kept(int *x, int *y)
++{
++    if (x) *x = kept_x;
++    if (y) *y = kept_y;
++    return kept_button >= 0 && kept_down;
++}
++
++static void keep_from_title(int pad, uint8_t *out)
++{
++    if (pad != 0) return;
++    if (kept_button >= 0 && (int32_t)((uint32_t)GetTickCount() - kept_until) >= 0) {
++        kept_button = -1;
++        kept_stick = 0;
++    }
++    kept_x = (int16_t)(out[16] | out[17] << 8);
++    kept_y = (int16_t)(out[18] | out[19] << 8);
++    if (kept_button < 0 || kept_button > 7) {
++        kept_down = 0;
++        return;
++    }
++    kept_down = out[4 + kept_button] > 30;
++    out[4 + kept_button] = 0;
++    if (kept_stick) memset(&out[16], 0, 4);
++}
++
  int usb_gamepad_report(int pad, uint8_t *out, int max)
  {
      XBOX_INPUT_STATE state;
+@@ -627,6 +694,7 @@ int usb_gamepad_report(int pad, uint8_t *out, int max)
+     if (xbox_InputGetState((DWORD)pad, &state) != 0) {
+         out[2] = synth;
+         pad_script_apply(pad, out);
++        keep_from_title(pad, out);
+         return 20;
+     }
+ 
+@@ -644,5 +712,6 @@ int usb_gamepad_report(int pad, uint8_t *out, int max)
+     out[18] = (uint8_t)(g->sThumbRY & 0xFF);
+     out[19] = (uint8_t)((g->sThumbRY >> 8) & 0xFF);
+     pad_script_apply(pad, out);
++    keep_from_title(pad, out);
+     return 20;
+ }
 diff --git a/src/usb/usb_gamepad.h b/src/usb/usb_gamepad.h
-index 18291d7..156cdb4 100644
+index 18291d7..be2d710 100644
 --- a/src/usb/usb_gamepad.h
 +++ b/src/usb/usb_gamepad.h
-@@ -36,6 +36,10 @@ int usb_gamepad_control(int pad, const UsbSetup *setup, uint8_t *out, int max);
+@@ -36,6 +36,16 @@ int usb_gamepad_control(int pad, const UsbSetup *setup, uint8_t *out, int max);
  /* Fill in pad `pad`'s 20-byte input report. Returns the byte count written. */
  int usb_gamepad_report(int pad, uint8_t *out, int max);
  
 +/* A rumble report the title sent pad `pad`: left (large) and right (small)
 + * motor speeds, passed to the host pad its input comes from. */
 +void usb_gamepad_rumble(int pad, uint16_t left, uint16_t right);
++
++/* Keeps pad 1's analog `button` (0 A ... 4 Black, 5 White, 6 and 7 the
++ * triggers; -1 none) and, with `stick`, its right stick from the title for
++ * `milliseconds`; usb_gamepad_kept reads them: 1 while the button is down. */
++void usb_gamepad_keep(int button, int stick, uint32_t milliseconds);
++int usb_gamepad_kept(int *x, int *y);
 +
  /* The address the host assigned pad `pad` with SET_ADDRESS, 0 until it does,
   * and whether it has been configured. */
@@ -53115,31 +53210,36 @@ index 0000000..ec1e672
 +}
 diff --git a/tests/nv2a_gpu_native/CMakeLists.txt b/tests/nv2a_gpu_native/CMakeLists.txt
 new file mode 100644
-index 0000000..2e2247e
+index 0000000..d92000e
 --- /dev/null
 +++ b/tests/nv2a_gpu_native/CMakeLists.txt
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,17 @@
 +cmake_minimum_required(VERSION 3.20)
 +project(nv2a_gpu_native_test CXX)
 +find_package(PkgConfig REQUIRED)
-+pkg_check_modules(DXVK REQUIRED IMPORTED_TARGET dxvk-d3d11 dxvk-dxgi)
-+pkg_check_modules(VKD3D_SHADER REQUIRED IMPORTED_TARGET libvkd3d-shader)
++pkg_check_modules(DXVK REQUIRED dxvk-d3d11)   # its headers only
 +find_package(SDL2 REQUIRED)
-+add_executable(nv2a_gpu_native_test test_main.cpp ../../src/kernel/nv2a_gpu_native.cpp)
-+target_include_directories(nv2a_gpu_native_test PRIVATE ../../src/kernel)
++set(XBOXRECOMP_DXC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../deps/dxc" CACHE PATH "DirectXShaderCompiler's Linux release")
++add_executable(nv2a_gpu_native_test test_main.cpp ../../src/kernel/nv2a_gpu_native.cpp
++    ../../src/kernel/vulkan/nv2a_vulkan_shader.cpp ../../src/kernel/vulkan/nv2a_vulkan_dxc_linux.cpp)
++target_include_directories(nv2a_gpu_native_test PRIVATE ../../src/kernel ${DXVK_INCLUDE_DIRS})
++set_property(SOURCE ../../src/kernel/vulkan/nv2a_vulkan_dxc_linux.cpp APPEND PROPERTY
++    INCLUDE_DIRECTORIES "${XBOXRECOMP_DXC_DIR}/include")
 +target_compile_features(nv2a_gpu_native_test PRIVATE cxx_std_17)
-+target_link_libraries(nv2a_gpu_native_test PRIVATE PkgConfig::DXVK PkgConfig::VKD3D_SHADER SDL2::SDL2 ${CMAKE_DL_LIBS})
++target_link_libraries(nv2a_gpu_native_test PRIVATE SDL2::SDL2 ${CMAKE_DL_LIBS})
++set_target_properties(nv2a_gpu_native_test PROPERTIES BUILD_RPATH "${XBOXRECOMP_DXC_DIR}/lib")
 +enable_testing()
 +add_test(NAME nv2a_gpu_native_test COMMAND nv2a_gpu_native_test)
 +set_tests_properties(nv2a_gpu_native_test PROPERTIES TIMEOUT 45)
 diff --git a/tests/nv2a_gpu_native/test_main.cpp b/tests/nv2a_gpu_native/test_main.cpp
 new file mode 100644
-index 0000000..0cccd4e
+index 0000000..7dcee79
 --- /dev/null
 +++ b/tests/nv2a_gpu_native/test_main.cpp
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,99 @@
 +#include "nv2a_gpu_native.h"
 +#include "nv2a_gpu_shader.h"
++#include "vulkan/nv2a_vulkan_shader.h"
 +
 +using Microsoft::WRL::ComPtr;
 +static int failures;
@@ -53173,11 +53273,11 @@ index 0000000..0cccd4e
 +    for (const auto &program : programs) {
 +        ComPtr<ID3DBlob> code, errors;
 +        auto started = std::chrono::steady_clock::now();
-+        HRESULT result = nv2a_native_compile(nv2a_gpu_shader_source, sizeof nv2a_gpu_shader_source - 1,
-+            "NV2A native regression", nullptr, nullptr, program.entry, program.profile,
-+            D3DCOMPILE_IEEE_STRICTNESS, 0, &code, &errors);
-+        check(SUCCEEDED(result) && code && code->GetBufferSize() > 4 &&
-+              !std::memcmp(code->GetBufferPointer(), "DXBC", 4), program.entry);
++        HRESULT result = nv2a_vulkan_compile(nv2a_gpu_shader_source, sizeof nv2a_gpu_shader_source - 1,
++            "NV2A native regression", nullptr, program.entry, program.profile,
++            D3DCOMPILE_IEEE_STRICTNESS, &code, &errors);
++        check(SUCCEEDED(result) && code && nv2a_vulkan_is_spirv(code->GetBufferPointer(), code->GetBufferSize()),
++              program.entry);
 +        if (FAILED(result) && errors) std::fprintf(stderr, "%s\n", (char *)errors->GetBufferPointer());
 +        std::printf("  %.3f seconds\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
 +    }
@@ -53194,8 +53294,8 @@ index 0000000..0cccd4e
 +    {
 +        ComPtr<ID3DBlob> code, errors;
 +        auto started = std::chrono::steady_clock::now();
-+        HRESULT result = nv2a_native_compile(nv2a_gpu_shader_source, sizeof nv2a_gpu_shader_source - 1,
-+            "specialized", specialized, nullptr, "ps_main", "ps_5_0", 0, 0, &code, &errors);
++        HRESULT result = nv2a_vulkan_compile(nv2a_gpu_shader_source, sizeof nv2a_gpu_shader_source - 1,
++            "specialized", specialized, "ps_main", "ps_5_0", 0, &code, &errors);
 +        check(SUCCEEDED(result) && code, "specialized texture/combiner pixel shader");
 +        if (FAILED(result) && errors) std::fprintf(stderr, "%s\n", (char *)errors->GetBufferPointer());
 +        std::printf("  %.3f seconds, %zu bytes\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(), code ? code->GetBufferSize() : 0);
@@ -53203,18 +53303,16 @@ index 0000000..0cccd4e
 +    const char source[] = "float4 main():SV_Target{return float4(VALUE,0,0,1);}";
 +    const D3D_SHADER_MACRO defines[] = {{"VALUE", "0.5"}, {nullptr, nullptr}};
 +    ComPtr<ID3DBlob> code, errors;
-+    check(SUCCEEDED(nv2a_native_compile(source, sizeof source - 1, "macros", defines, nullptr,
-+          "main", "ps_5_0", 0, 0, &code, &errors)), "preprocessor macros reach vkd3d");
++    check(SUCCEEDED(nv2a_vulkan_compile(source, sizeof source - 1, "macros", defines,
++          "main", "ps_5_0", 0, &code, &errors)), "preprocessor macros reach DXC");
 +    const char depth[] = "struct O{float4 color:SV_Target;float depth:NV_DEPTH_SEMANTIC;};"
 +                         "O main(){O o;o.color=1;o.depth=0.5;return o;}";
 +    const D3D_SHADER_MACRO depth_defines[] = {{"NV_DEPTH_SEMANTIC", "SV_DepthGreaterEqual"}, {nullptr, nullptr}};
-+    check(SUCCEEDED(nv2a_native_compile(depth, sizeof depth - 1, "depth", depth_defines, nullptr,
-+          "main", "ps_5_0", 0, 0, &code, &errors)),
-+          nv2a_native_conservative_depth() ? "native compiler accepts conservative depth" :
-+                                            "stock compiler falls back to ordinary depth writes");
++    check(SUCCEEDED(nv2a_vulkan_compile(depth, sizeof depth - 1, "depth", depth_defines,
++          "main", "ps_5_0", 0, &code, &errors)), "conservative depth compiles");
 +    const char invalid[] = "float4 main():SV_Target{return missing;}";
-+    check(FAILED(nv2a_native_compile(invalid, sizeof invalid - 1, "invalid", nullptr, nullptr,
-+          "main", "ps_5_0", 0, 0, &code, &errors)) && !code && errors &&
++    check(FAILED(nv2a_vulkan_compile(invalid, sizeof invalid - 1, "invalid", nullptr,
++          "main", "ps_5_0", 0, &code, &errors)) && !code && errors &&
 +          std::strstr((char *)errors->GetBufferPointer(), "missing"), "compile failure returns diagnostics and no bytecode");
 +
 +    char directory[] = "/tmp/nv2a-native-files.XXXXXX";
