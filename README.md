@@ -1,5 +1,8 @@
 # EvolutionRecomp
 
+The local `linux-native` port is documented in [LINUX.md](LINUX.md). The
+release behavior and performance figures below describe the Windows build.
+
 A static recompilation of **Turok: Evolution** (Xbox, USA) to native Windows,
 built with the xboxrecomp toolkit
 ([sp00nznet/xboxrecomp](https://github.com/sp00nznet/xboxrecomp), with the
@@ -109,6 +112,11 @@ game's `default.xbe` is checked to be the USA release's (SHA-1
 executable's, so other releases are refused. `RECOMP_GAME_DIR` names the
 folder by hand. Saves go in that folder's `udata`.
 
+If the graphics driver stops working while the game runs (Windows resets it, or
+it is updated), the game says so and closes. It used to quit without a word or
+stay on its last frame (issue #44). The log has a `device lost` line with the
+reason; `RECOMP_GPU_LOSE=<seconds>` tests it.
+
 If the game crashes, the details are in `turok_log.txt` beside the program
 (the run before is kept as `turok_log.prev.txt`, so starting again does not
 lose it), and a crash dump in the `CrashDumps` folder beside it
@@ -141,10 +149,26 @@ background as their shaders load, the 1024 used most recently, ahead of the
 draws (`RECOMP_PIPELINE_PRELOAD=0` turns that off). What a machine has never
 drawn before can still appear late once. With `RECOMP_SHADER_ASYNC=0` a draw
 waits for its pipeline too, so nothing is left out.
+That once could be seconds: a new model waited for its vertex shader behind
+the pixel shaders, then for a pipeline with the generic pixel shader (the
+driver takes most of a second over each), and was left out again while its
+own pipeline was made. Now vertex shaders go first, up to 6 threads compile
+where it was 3, a draw keeps its generic pipeline until its own is ready, and
+Vulkan compiles the generic shader once and links it into each pipeline
+(`RECOMP_VULKAN_PIPELINE_LIBRARY=0` turns that off). In Chapter 10, with the
+shaders on disk and no pipelines, nothing new was more than 0.2 s late; with
+neither, most things are under 0.3 s and the longest about 1 s. The log has a
+`late draw` line for anything over a quarter of a second (`RECOMP_LATE_LOG=1`
+for all), and `RECOMP_STAND_IN=0` leaves draws out instead of using the
+generic shader.
 Vertex layouts are cached separately for each attribute mask. A shader
 that fails compilation or creation is remembered for the rest of the run,
 using the generic pixel shader where available, rather than retried on
 every draw. Restart the program to retry after fixing the compiler or driver.
+A pipeline the driver refuses to make on Direct3D 12 or Vulkan is likewise
+replaced by the generic shader's, where there is one, instead of leaving its
+draws out for the whole run (`RECOMP_PIPELINE_REFUSE=1` tests that with all of
+them: slower, and the same picture).
 
 On a PC with more than one GPU the game takes the high-performance one;
 `RECOMP_GPU_ADAPTER=<part of its name>` (`AMD`, `Intel`, `RTX`...) takes
@@ -178,7 +202,14 @@ nearly full scale), brought both ears to the same loudness, and sent the left
 ear's sound to both sides: every 3D sound was garbled and came from the
 middle (issue #51). They now read as the game wrote them, keep their
 difference in level and go to their own sides. How loud the console plays them
-against 2D sounds is not known; a sound straight ahead is as loud as before.
+against 2D sounds is not known. At first they came out 2.5 to 3 dB louder than
+they had always been here, and the music seemed too quiet; they are now on
+average as loud as before (measured on the game's own sounds in two levels).
+The game often stops one sound to play the next (steps, swings), or turns one
+that is playing down to nothing. Both cut its wave off mid-swing, a faint tick,
+some fifty in twenty seconds of fighting. A stopped sound now dies away within
+a few milliseconds and a new volume is reached over 0.7 ms
+(`RECOMP_APU_VOLUME_RAMP=0`: at once).
 The sound is paced by the output queue as well as the clock: the APU thread
 keeps about 43 ms of sound queued for XAudio2 (`RECOMP_APU_QUEUE`, in 5.3 ms
 packets, default 8) and runs above the game's threads. With only the lead
@@ -663,7 +694,10 @@ past the game's square.
   narrowed about the view's centre, or they burst left of the crosshair
   (issue #52). 2D draws stay at 4:3 in the middle unless
   they reach the screen's edge (fades, the damage flash), so the HUD keeps its
-  shape. The front end, movies, loading screens and in-engine cutscenes (framed
+  shape. The scopes of the sniper pistol and the tek bow are pictures over the
+  whole screen, which that rule stretched: they are drawn from wide copies
+  made at the start, the game's picture at its 4:3 shape with black beside it
+  (`RECOMP_WIDE_SCOPE=0` for the stretched ones). The front end, movies, loading screens and in-engine cutscenes (framed
   for 4:3, with their own bars; StartCinema/EndCinema, `sub_00164230`/
   `sub_001642A0`) stay 4:3, unless Cutscenes is set to wide. A level is 4:3 from its load until its loading
   screen comes down (`sub_000FFF20`), so that screen holds one size. The window
@@ -777,6 +811,10 @@ past the game's square.
   GroupAnimalAI): the frogs, fish and other critters often have an update
   distance shorter than where they are drawn even at the original draw
   distance, so the Xbox showed them frozen mid-hop a few metres away.
+  The game also stops anything more than 60 units away that is not in front of
+  the camera by compass direction, so when looking up, far birds near the top of
+  the screen hung still; drawn wildlife and pickups are let past that as well
+  (`RECOMP_UPDATE_FAR=0` for the original, `RECOMP_UPDATE_TRACE=1` logs it).
   Off-screen pickups and wildlife, and all enemies, retain their original
   update limits. Any other class seen frozen on screen is named once in the
   log (`[UPDATE] drawn but beyond its update distance`).
@@ -859,6 +897,15 @@ Video Options page derived from Game Options, the main menu its Quit entry
 translated text its layout fixes; nothing from the disc is in
 this repository. `RECOMP_VIDEO_OPTIONS=0` removes it and leaves the menus as
 the disc has them. A `patch0.tre` that something else wrote is left alone.
+
+Placed sounds: a level's waterfalls, rivers and machines loop on objects that
+start them, and silence them past their range, when they update. A few of
+those objects update within less than the sound's range -- Chapter 4 Level 2's
+waterfall within 15 units, for a sound that carries 120 -- so it was silent
+until close by, came on at full volume and was never silenced after. They now
+update out to the sound's range, so it fades in and out with distance like the
+same waterfalls in Chapter 1. This is in the Xbox game's own data and code;
+`RECOMP_SOUND_REACH=0` restores it.
 
 ## Project files
 

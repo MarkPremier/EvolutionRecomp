@@ -24,7 +24,18 @@
 #include <stdlib.h>   /* getenv */
 #include <string.h>
 #include <math.h>     /* shadow light camera angle */
-#include <intrin.h>   /* _mm_mfence */
+#ifdef _WIN32
+#include <intrin.h>
+#else
+#include <emmintrin.h>
+#include "platform/xbox_winnt.h"
+#endif
+
+#if defined(_MSC_VER)
+#define RECOMP_TLS __declspec(thread)
+#else
+#define RECOMP_TLS _Thread_local
+#endif
 
 /* ── ICALL trace ring buffer ───────────────────────────────── */
 
@@ -50,7 +61,7 @@ typedef void (*recomp_func_t)(void);
 
 /* ── Register state (defined in xbox_memory_layout.c) ──────── */
 
-extern __declspec(thread) uint32_t g_eax;   /* thread-local, like the whole register file */
+extern RECOMP_TLS uint32_t g_eax;   /* thread-local, like the whole register file */
 extern ptrdiff_t g_xbox_mem_offset;
 
 /* The D3D fence-wait wrapper and fence-rescue thread from main are not
@@ -61,7 +72,7 @@ extern ptrdiff_t g_xbox_mem_offset;
 #define TUROK_D3D_DEVICE_PTR   0x001A1AD0u
 
 /* Thread-local like the rest of the register file; see main.c. */
-extern __declspec(thread) uint32_t g_esp;
+extern RECOMP_TLS uint32_t g_esp;
 
 /* ── D3D GetVisibilityTestResult (sub_00194B40) ────────────── */
 
@@ -114,7 +125,7 @@ void sub_00194B40(void)
  * NULL and the process dies (most often when a level is quit and every voice
  * is released at once). An unowned handle has nothing to unlink: ignore it.
  */
-extern __declspec(thread) uint32_t g_ecx;
+extern RECOMP_TLS uint32_t g_ecx;
 extern void sub_001B23DD_gen(void);
 typedef struct MCPXAPUState MCPXAPUState;
 extern MCPXAPUState *g_apu_state;
@@ -190,7 +201,7 @@ void sub_001B22DA(void)
  * still gets its notification. Anything else is unlinked (without writing
  * into the object) and skipped. */
 extern void sub_001AE520_gen(void);
-extern __declspec(thread) uint32_t g_edi, g_esi;
+extern RECOMP_TLS uint32_t g_edi, g_esi;
 
 static int dsound_voice_ok(uint32_t ds, uint32_t obj)
 {
@@ -336,10 +347,18 @@ extern void sub_00198650_gen(void);
 extern int d3d_wait_begin(uint32_t time, uint32_t outer[3]);
 extern void d3d_wait_end(const uint32_t outer[3]);
 
+#ifndef _WIN32
+extern void d3d_wait_paced(uint32_t time);
+#endif
+
 void sub_00198650(void)
 {
     uint32_t outer[3];
-    int watched = d3d_wait_begin(TUROK_MEM32(g_esp + 4u), outer);
+    int watched;
+#ifndef _WIN32
+    d3d_wait_paced(TUROK_MEM32(g_esp + 4u));
+#endif
+    watched = d3d_wait_begin(TUROK_MEM32(g_esp + 4u), outer);
     sub_00198650_gen();
     if (watched) d3d_wait_end(outer);
 }
@@ -499,7 +518,7 @@ extern void sub_000F21B0_gen(void);
  * flushed from the brush (the birds that burst up at the start of the first
  * level) always cast theirs, however high they climb. Flying enemies
  * (FlyingEnemyAI) always cast. RECOMP_SHADOW_BIRDS=1: every bird does. */
-extern __declspec(thread) uint32_t g_esi;
+extern RECOMP_TLS uint32_t g_esi;
 #define FLYING_INDIGENOUS_AI_VTABLE 0x0021A240u
 
 /* A bird sitting in the brush is a "Ground" type (BirdForm +0x7F0 0, its
@@ -755,7 +774,7 @@ void sub_00085370(void)
 #define AIM_WOBBLE_RATE   60.0f
 #define GAME_TIMER_PTR    0x00250A84u
 
-static __declspec(thread) int s_wobble_held;   /* sub_00122CD0's wobble is not due */
+static RECOMP_TLS int s_wobble_held;   /* sub_00122CD0's wobble is not due */
 
 #define AIM_WOBBLE_CLOCKS 64u
 static struct { uint32_t self; float owed[4]; } s_wobble_clocks[AIM_WOBBLE_CLOCKS];
@@ -863,7 +882,7 @@ static float frame_seconds(void);   /* the game's frame time, below */
 #define ENEMY_FIRE_CLOCKS 256u
 
 static struct { uint32_t self; float owed; } s_fire_clocks[ENEMY_FIRE_CLOCKS];
-static __declspec(thread) int s_fly_fire_held;   /* this frame's toss is not due */
+static RECOMP_TLS int s_fly_fire_held;   /* this frame's toss is not due */
 
 static int enemy_fire_due(uint32_t self)
 {
@@ -1239,7 +1258,7 @@ extern void sub_00096EE0_gen(void);
 extern void sub_000B9D40_gen(void);
 extern void sub_000B98D0_gen(void);
 extern void sub_000B9700_gen(void);
-extern __declspec(thread) uint32_t g_edx;
+extern RECOMP_TLS uint32_t g_edx;
 recomp_func_t recomp_lookup(uint32_t xbox_va);
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va);
 
@@ -1384,14 +1403,16 @@ extern void sub_000E90F0_gen(void);
 extern void sub_000BBDF0_gen(void);
 extern void sub_000E6CD0_gen(void);
 extern void sub_000BBB30_gen(void);
-extern __declspec(thread) uint32_t g_ebx, g_ebp;
+extern RECOMP_TLS uint32_t g_ebx, g_ebp;
 
 /* DIAG, RECOMP_DRAW_LOG: F9 logs, for one frame from the particles on, the
  * bytes each of the frame's draw calls put in the D3D push buffer
  * ([0x1A1AD0] +0), so which of them drew what is known. */
 static int s_order_trace;
 static int s_meshes_first;   /* in the frame's particles, the fix on */
+#ifdef _WIN32
 __declspec(dllimport) short __stdcall GetAsyncKeyState(int key);
+#endif
 extern int xbox_FramebufferKeyDown(int vk);
 extern void nv2a_gpu_draw_log_ask(void);
 static uint32_t order_put(void)
@@ -2380,7 +2401,7 @@ extern void sub_00022590_gen(void);
 void sub_00021740(void) { s_cull_widen++; sub_00021740_gen(); s_cull_widen--; }
 void sub_00021860(void) { s_cull_widen++; sub_00021860_gen(); s_cull_widen--; }
 void sub_00022590(void) { s_cull_widen++; sub_00022590_gen(); s_cull_widen--; }
-extern __declspec(thread) uint16_t g_fp_control_word;
+extern RECOMP_TLS uint16_t g_fp_control_word;
 
 /* One x87 operation's result as the generated code rounds it: to float
  * while the control word asks for single precision (as D3D leaves it), else
@@ -2630,9 +2651,11 @@ extern void sub_000FFA00_gen(void);
 extern void sub_000FFF20_gen(void);
 extern void sub_000FFDE0_gen(void);
 void sub_000FFDE0(void);
-extern __declspec(thread) uint32_t g_edx;
+extern RECOMP_TLS uint32_t g_edx;
+#ifdef _WIN32
 __declspec(dllimport) void __stdcall Sleep(unsigned long milliseconds);
 __declspec(dllimport) unsigned long __stdcall GetCurrentThreadId(void);
+#endif
 static clock_t s_loading_since;     /* when the screen went up; 0 when down */
 
 static long loading_hold_ms(void)
@@ -2742,11 +2765,11 @@ typedef union RecompXmm {
     uint64_t q[2];
 } RecompXmm;
 #endif
-extern __declspec(thread) RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3, g_xmm4, g_xmm5, g_xmm6, g_xmm7;
-extern __declspec(thread) uint32_t g_ebx, g_esi, g_edi, g_ebp, g_seh_ebp;
-extern __declspec(thread) int g_fp_top, g_df;
-extern __declspec(thread) double g_fp_stack[8];
-extern __declspec(thread) uint16_t g_fp_cc;
+extern RECOMP_TLS RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3, g_xmm4, g_xmm5, g_xmm6, g_xmm7;
+extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi, g_ebp, g_seh_ebp;
+extern RECOMP_TLS int g_fp_top, g_df;
+extern RECOMP_TLS double g_fp_stack[8];
+extern RECOMP_TLS uint16_t g_fp_cc;
 
 /* The loader's longest stretch without a tick builds the level's shaders
  * (XGraphics, sub_001ABF4D, 5-17 ms each), a dozen at a time: 130-150 ms
@@ -2865,7 +2888,7 @@ void sub_0002F580(void)
  * A_MDD, where it is gone (grass and plants: 15 to 25 units), 0 for no limit.
  * For the draw distance setting the two are scaled while the fade is worked
  * out, then put back. */
-extern __declspec(thread) uint32_t g_esi;
+extern RECOMP_TLS uint32_t g_esi;
 /* the body: lifted or generated (the "Lifted leaves" section below) */
 void sub_0003C9E0_lifted(void);
 
@@ -2919,14 +2942,19 @@ static int wildlife_vtable(uint32_t table)
            table == 0x0021BAF0u;    /* GroupAnimalAI */
 }
 
+static int updates_while_drawn(uint32_t actor, uint32_t table)
+{
+    return *(uint8_t *)((uintptr_t)(actor + 0x53u) + g_xbox_mem_offset) &&
+        (table == 0x001FCFB8u || table == 0x00210450u || table == 0x002255F0u || /* Pickup, TurokPickup, MPPickup */
+         wildlife_vtable(table));
+}
+
 void sub_0003B110(void)
 {
     float scale = video_settings_draw_distance(), reach;
     uint32_t actor = TUROK_MEM32(g_esp + 4u), bits, table = actor ? TUROK_MEM32(actor) : 0;
     int drawn = actor && *(uint8_t *)((uintptr_t)(actor + 0x53u) + g_xbox_mem_offset);
-    int visible_always = drawn &&
-        (table == 0x001FCFB8u || table == 0x00210450u || table == 0x002255F0u || /* Pickup, TurokPickup, MPPickup */
-         wildlife_vtable(table));
+    int visible_always = drawn && updates_while_drawn(actor, table);
 
     if (!visible_always && (scale == 1.0f || table != FLYING_INDIGENOUS_AI_VTABLE ||
         TUROK_MEM32(actor + 0x7F8u) != 3u)) {
@@ -2955,6 +2983,135 @@ void sub_0003B110(void)
     memcpy((void *)((uintptr_t)(actor + 0x1D0u) + g_xbox_mem_offset), &reach, 4);
     sub_0003B110_gen();
     TUROK_MEM32(actor + 0x1D0u) = bits;
+}
+
+/* ── Placed looping sounds (sub_0003B210) ── RECOMP_SOUND_REACH=0 ──
+ *
+ * thiscall (the actor): whether it updates this frame. A level's waterfalls,
+ * rivers and machines are NullActors whose link plays a looping sound when
+ * they first update, and whose update also silences it past the sound's own
+ * range (DV). A few also have an AU_D shorter than that range -- Chapter 4
+ * Level 2's waterfall updates within 15 units but carries 120 -- so it was
+ * silent until 15 units away, came on at full volume, and once the player
+ * left was never silenced again (issue #32; the Xbox's own data and code).
+ * Such an actor updates out to its sound's range, and while its sound is
+ * playing, so the sound comes in and goes out with distance as it does for
+ * the same waterfalls in Chapter 1, which have no AU_D. */
+#define NULL_ACTOR_VTABLE       0x00225808u
+#define PLAY_SOUND_EVENT_VTABLE 0x00204B9Cu
+#define SOUND_PLAYING           1u   /* a sound record's +0x11 */
+
+/* The furthest range of the looping sounds the actor's own links play; 0
+ * without one. */
+static int32_t looping_sound_range(uint32_t actor)
+{
+    uint32_t links = TUROK_MEM32(actor + 0x1C0u), at, end;
+    int32_t range = 0;
+    if (!links) return 0;
+    for (at = TUROK_MEM32(links + 4u), end = TUROK_MEM32(links + 8u); at < end; at += 4u) {
+        uint32_t link = TUROK_MEM32(at), event = TUROK_MEM32(link + 0xCu), last = TUROK_MEM32(link + 0x10u);
+        for (; event < last; event += 4u) {
+            uint32_t play = TUROK_MEM32(event);
+            if (TUROK_MEM32(play) != PLAY_SOUND_EVENT_VTABLE) continue;
+            if (!(TUROK_MEM32(play + 0x2Cu) & 1u) || !(TUROK_MEM32(play + 0x28u) & 8u)) continue; /* play, loop */
+            if ((int32_t)TUROK_MEM32(play + 0x68u) > range) range = (int32_t)TUROK_MEM32(play + 0x68u);
+        }
+    }
+    return range;
+}
+
+static int looping_sound_playing(uint32_t actor)
+{
+    uint32_t sounds = TUROK_MEM32(actor + 0x1E0u), at, end;
+    if (!sounds) return 0;
+    for (at = TUROK_MEM32(sounds), end = TUROK_MEM32(sounds + 4u); at < end; at += 0x34u)
+        if (((TUROK_MEM32(at + 0x10u) >> 8) & 0xFFu) == SOUND_PLAYING && (TUROK_MEM32(at + 0x14u) & 0xFFu)) return 1;
+    return 0;
+}
+
+extern void sub_0003B210(void);
+
+/* RECOMP_UPDATE_TRACE: where a far flyer is in the view (its offset right and
+ * up over its depth, from the camera's matrix), how far off, where it is, and
+ * whether the game lets it update. */
+extern void sub_00052010(void);
+extern void sub_00100B00(void);
+static void update_trace(uint32_t actor, uint32_t table, uint32_t updates)
+{
+    static unsigned long last;
+    static int left;
+    unsigned long now = (unsigned long)clock();
+    uint32_t eax = g_eax, ecx = g_ecx, edx = g_edx, view, front, axis;
+    float d[3], along[3];
+    int k;
+    if (now - last >= 250) { last = now; left = 200; }
+    if (left <= 0 || guest_float(actor + 0x1D0u) != 150.0f) return;
+    left--;
+    g_ecx = TUROK_MEM32(actor + 0x48u);
+    g_esp -= 4; TUROK_MEM32(g_esp) = 0;
+    g_esp -= 4; TUROK_MEM32(g_esp) = 0;
+    sub_00052010();
+    view = g_eax;
+    if (!view) { g_eax = eax; g_ecx = ecx; g_edx = edx; return; }
+    g_esp -= 4; TUROK_MEM32(g_esp) = actor;
+    g_esp -= 4; TUROK_MEM32(g_esp) = view;
+    g_esp -= 4; TUROK_MEM32(g_esp) = 0;
+    sub_00100B00();   /* cdecl: in front of the camera, as the game judges it */
+    g_esp += 8;
+    front = g_eax;
+    g_eax = eax; g_ecx = ecx; g_edx = edx;
+    for (k = 0; k < 3; k++) d[k] = guest_float(actor + 0x38u + 4u * k) - guest_float(view + 0x38u + 4u * k);
+    for (k = 0; k < 3; k++) {   /* right, up, forward */
+        axis = view + 0x234u + 0x18u + 16u * k;
+        along[k] = d[0] * guest_float(axis) + d[1] * guest_float(axis + 4u) + d[2] * guest_float(axis + 8u);
+    }
+    fprintf(stderr, "[UPDATE] %06X %08X %s: %.1f away, right %.2f up %.2f forward %.2f, drawn %u front %u, t %lu pos %.3f %.3f %.3f, looking %.2f %.2f %.2f\n",
+            table, actor, updates ? "updates" : "held", sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), along[0], along[1], along[2],
+            (TUROK_MEM32(actor + 0x50u) >> 24) & 0xFFu, front, now,
+            guest_float(actor + 0x38u), guest_float(actor + 0x3Cu), guest_float(actor + 0x40u),
+            guest_float(view + 0x26Cu), guest_float(view + 0x270u), guest_float(view + 0x274u));
+}
+
+/* The gate's second half is the game's own say (sub_00100C90): an actor more
+ * than 60 units from the camera -- nearer in thick fog -- updates only while
+ * in front of it, and "in front" is by compass direction alone
+ * (sub_00100B00). Look up and the top of the screen is behind you by that
+ * measure, so far birds up there hung frozen until looked at directly. The
+ * kinds sub_0003B110 lets update at any distance while drawn pass this too.
+ * RECOMP_UPDATE_FAR=0 keeps the original; RECOMP_UPDATE_TRACE=1 logs the far
+ * flyers (AU_D 150) four times a second, "held" being the game's answer. */
+static void far_update(uint32_t actor)
+{
+    static int on = -1, trace;
+    uint32_t table = TUROK_MEM32(actor);
+    if (on < 0) {
+        const char *text = getenv("RECOMP_UPDATE_FAR");
+        on = !text || atoi(text) != 0;
+        trace = getenv("RECOMP_UPDATE_TRACE") != NULL;
+    }
+    if (trace && wildlife_vtable(table)) update_trace(actor, table, g_eax);
+    if (on && !g_eax && updates_while_drawn(actor, table)) g_eax = 1;
+}
+
+static void sound_reach_sub_0003B210(void)
+{
+    static int on = -1;
+    uint32_t actor = g_ecx, bits;
+    float reach, range;
+    if (on < 0) { const char *text = getenv("RECOMP_SOUND_REACH"); on = !text || atoi(text) != 0; }
+    if (on && TUROK_MEM32(actor) == NULL_ACTOR_VTABLE) {
+        bits = TUROK_MEM32(actor + 0x1D0u);
+        memcpy(&reach, &bits, 4);
+        if (reach > 0.0f && (range = (float)looping_sound_range(actor)) > reach) {
+            if (looping_sound_playing(actor)) range = 0.0f; /* always */
+            memcpy((void *)((uintptr_t)(actor + 0x1D0u) + g_xbox_mem_offset), &range, 4);
+            sub_0003B210();
+            TUROK_MEM32(actor + 0x1D0u) = bits;
+            return;
+        }
+    }
+    sub_0003B210();
+    far_update(actor);
 }
 
 /* ── Stick response curve (sub_00142280) ───────────────────────
@@ -3171,6 +3328,7 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
      * if (xbox_va == 0x000ABCDE) return fixed_sub_000ABCDE;
      */
 
+    if (xbox_va == 0x0003B210u) return sound_reach_sub_0003B210;
     if (xbox_va == 0x0004E1A0u) return video_settings_draw_menu_widget;
     return (recomp_func_t)0;
 }
@@ -3287,7 +3445,7 @@ void recomp_unimpl(const char *text, uint32_t va)
  * and the blocked turn left the ship tumbling in every direction. A path's
  * own orientation is not something collision should bend: for that caller
  * the turn is taken as given. RECOMP_PATH_TURN_DIRECT=0 turns this off. */
-void sub_00042450_gen(void);
+extern void sub_00042450_gen(void);
 void sub_00042450(void)
 {
     static int direct = -1;
@@ -3551,7 +3709,7 @@ void sub_00080EE0(void)
 extern void sub_00160760_gen(void);
 extern void sub_0015FDA0(void);
 extern void sub_001605A0(void);
-extern __declspec(thread) uint32_t g_eax, g_edx, g_esp;
+extern RECOMP_TLS uint32_t g_eax, g_edx, g_esp;
 
 /* Weapon IDs per key, '1' to '9' then '0' (the table at 0x24B790): 1 War
  * Club, 2 Bow, 3 Tek Bow, 4 Spiked Mine, 5 Pistol, 6 Shotgun, 7 Minigun,
@@ -3862,7 +4020,7 @@ void sub_0015F400(void)
  * (sub_0003F380). At 60 fps and below nothing changes. */
 extern void sub_00144B90_gen(void);
 extern void sub_0003F380(void);
-extern __declspec(thread) uint32_t g_eax, g_edx, g_esp;
+extern RECOMP_TLS uint32_t g_eax, g_edx, g_esp;
 
 static float frame_seconds(void)
 {
@@ -4290,7 +4448,7 @@ void sub_0014FA70(void) { air_gun_centre(sub_0014FA70_gen); }
  * RECOMP_MATRIX_VERIFY=1 runs the original after it and reports any
  * difference. */
 extern void sub_000E7570_gen(void);
-extern __declspec(thread) uint32_t g_eax, g_edx;
+extern RECOMP_TLS uint32_t g_eax, g_edx;
 
 static double mx_round(double x)
 {
@@ -4801,10 +4959,10 @@ static int native_enabled(const char *own)
 extern void sub_00036D00_gen(void);
 #ifdef RECOMP_HAVE_LIFTED_LIGHTING
 extern void sub_00036D00_native(void);
-extern __declspec(thread) uint32_t g_ebx, g_esi, g_edi, g_seh_ebp;
-extern __declspec(thread) int g_fp_top;
-extern __declspec(thread) double g_fp_stack[8];
-extern __declspec(thread) uint16_t g_fp_cc;
+extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi, g_seh_ebp;
+extern RECOMP_TLS int g_fp_top;
+extern RECOMP_TLS double g_fp_stack[8];
+extern RECOMP_TLS uint16_t g_fp_cc;
 
 #define LIGHTING_RAM (64u << 20)
 
@@ -5587,9 +5745,9 @@ void sub_00145BD0(void)
 extern void sub_00015DE0_gen(void);
 extern void sub_0017F940_gen(void);
 extern void sub_0001A980_gen(void);
-extern __declspec(thread) int g_fp_top;
-extern __declspec(thread) int g_fp_cmp;
-extern __declspec(thread) uint16_t g_fp_cc;
+extern RECOMP_TLS int g_fp_top;
+extern RECOMP_TLS int g_fp_cmp;
+extern RECOMP_TLS uint16_t g_fp_cc;
 #define MXV(va) ((double)guest_float(va))
 /* The generated code's compare and its status word (recomp_types.h). */
 #ifndef RECOMP_FCMP
@@ -6035,8 +6193,8 @@ void sub_0001A980(void)
  * the same guest RAM and registers and reports any word or register that
  * differs ([LIFTED] lines; another thread writing RAM in that moment shows
  * up too). */
-extern __declspec(thread) uint32_t g_ebx, g_esi, g_edi, g_ebp;
-extern __declspec(thread) double g_fp_stack[8];
+extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi, g_ebp;
+extern RECOMP_TLS double g_fp_stack[8];
 #define LIFTED_RAM (64u << 20)
 
 typedef struct LiftedRegs {

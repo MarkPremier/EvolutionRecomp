@@ -14,6 +14,7 @@ void nv2a_gpu_replace_texture(uint64_t hash,const uint32_t *pixels,uint32_t widt
     assert(width<=64 && height<=64);widths[at]=width;heights[at]=height;
     memcpy(images[at],pixels,(size_t)width*height*4);calls++;
 }
+#define HOST_SEP "\\"
 #include "pc_icons_under_test.inc"
 static void preview(void)
 {

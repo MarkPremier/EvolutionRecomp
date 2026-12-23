@@ -11,6 +11,9 @@ cmake_minimum_required(VERSION 3.20)
 # ============================================================================
 
 project(turok_evolution C)
+if(XBOXRECOMP_GPU_NATIVE AND NOT WIN32)
+    enable_language(CXX)
+endif()
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -68,12 +71,19 @@ set(GAME_SOURCES
     src/recomp_manual.c
     src/d3d_wait.c
     src/vy_watch.c
-    src/video_settings.c
     src/game_files.c
     # Add game-specific sources here, e.g.:
     # src/asset_loader.c
     # src/custom_renderer.c
 )
+
+# The enhanced Options menu drives the fork's D3D11 renderer: Windows, and the
+# Linux GPU build (DXVK). The CPU renderer keeps the console's menus.
+if(WIN32 OR XBOXRECOMP_GPU_NATIVE)
+    list(APPEND GAME_SOURCES src/video_settings.c)
+else()
+    list(APPEND GAME_SOURCES src/video_settings_cpu.c)
+endif()
 
 # The recomp pipeline also generates a dispatch header and function declarations.
 # These are included by the generated .c files:
@@ -85,6 +95,8 @@ set(GAME_SOURCES
 # their traced copies, tools/lift_trace.py): like src/recomp/gen, made from the
 # XBE and not kept in the repository. Without them the generated code runs.
 set(RECOMP_LIFTED_DEFINITIONS)
+set(RECOMP_MISSING_LIFTS)
+option(RECOMP_REQUIRE_LIFTED "Require all native functions (generate with tools/generate_native.py)" OFF)
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/native/sub_00036D00.c)
     list(APPEND GAME_SOURCES src/native/sub_00036D00.c)
     list(APPEND RECOMP_LIFTED_DEFINITIONS RECOMP_HAVE_LIFTED_LIGHTING)
@@ -92,6 +104,8 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/native/sub_00036D00.c)
         list(APPEND GAME_SOURCES src/native/sub_00036D00_tracelift.c src/native/sub_00036D00_tracegen.c)
         list(APPEND RECOMP_LIFTED_DEFINITIONS RECOMP_HAVE_LIFT_TRACE)
     endif()
+else()
+    list(APPEND RECOMP_MISSING_LIFTS 00036D00)
 endif()
 
 # Hot leaf functions lifted the same way (recomp_manual.c, "Lifted leaves"):
@@ -110,8 +124,16 @@ foreach(LIFTED_LEAF 00070930 00022ED0 0002FD10 00070DF0
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/native/sub_${LIFTED_LEAF}.c)
         list(APPEND GAME_SOURCES src/native/sub_${LIFTED_LEAF}.c)
         list(APPEND RECOMP_LIFTED_DEFINITIONS RECOMP_HAVE_LIFTED_${LIFTED_LEAF})
+    else()
+        list(APPEND RECOMP_MISSING_LIFTS ${LIFTED_LEAF})
     endif()
 endforeach()
+list(LENGTH RECOMP_MISSING_LIFTS RECOMP_MISSING_LIFT_COUNT)
+if(RECOMP_REQUIRE_LIFTED AND RECOMP_MISSING_LIFT_COUNT)
+    message(FATAL_ERROR "Missing ${RECOMP_MISSING_LIFT_COUNT} native functions. Run your recompiler Python environment's python tools/generate_native.py /path/to/default.xbe before configuring.")
+endif()
+list(LENGTH RECOMP_LIFTED_DEFINITIONS RECOMP_LIFT_COUNT)
+message(STATUS "Native function lifts enabled: ${RECOMP_LIFT_COUNT}; missing: ${RECOMP_MISSING_LIFT_COUNT}")
 
 add_executable(${PROJECT_NAME} WIN32
     ${GAME_SOURCES}
@@ -129,17 +151,32 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     ${XBOXRECOMP_DIR}/include
 )
 
-# Windows SDK libraries needed at link time
-target_link_libraries(${PROJECT_NAME} PRIVATE
-    d3d11
-    dxgi
-    dxguid
-    $<IF:$<BOOL:${MINGW}>,xinput1_4,xinput>   # see src/input/CMakeLists.txt
-    winmm
-    # Lets the fault handler resolve the host RIP back to the generated
-    # function's symbol, i.e. to the guest function that faulted.
-    dbghelp
-)
+if(WIN32)
+    # Windows SDK libraries needed at link time
+    target_link_libraries(${PROJECT_NAME} PRIVATE
+        d3d11
+        dxgi
+        dxguid
+        $<IF:$<BOOL:${MINGW}>,xinput1_4,xinput>   # see src/input/CMakeLists.txt
+        winmm
+        # Lets the fault handler resolve the host RIP back to the generated
+        # function's symbol, i.e. to the guest function that faulted.
+        dbghelp
+    )
+else()
+    find_package(OpenSSL REQUIRED)
+    target_link_libraries(${PROJECT_NAME} PRIVATE ${CMAKE_DL_LIBS} m OpenSSL::Crypto)
+    if(XBOXRECOMP_GPU_NATIVE)
+        # video_settings_posix.h: the monitor's mode.
+        find_package(SDL2 REQUIRED)
+        target_link_libraries(${PROJECT_NAME} PRIVATE SDL2::SDL2)
+    endif()
+    set_target_properties(${PROJECT_NAME} PROPERTIES ENABLE_EXPORTS ON)
+    if(XBOXRECOMP_DXC_DIR)
+        # The Vulkan renderer opens libdxcompiler.so at run time; a release has it in lib/.
+        set_property(TARGET ${PROJECT_NAME} APPEND PROPERTY BUILD_RPATH "${XBOXRECOMP_DXC_DIR}/lib")
+    endif()
+endif()
 
 # MSVC-specific: large address aware, increase section limit for big generated files
 if(MSVC)

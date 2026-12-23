@@ -94,30 +94,40 @@ static std::mutex gate;
 static std::vector<uint64_t> order;
 struct Job {
     uint64_t hash = 0;
-    void make() { std::lock_guard<std::mutex> hold(gate); order.push_back(hash); }
+    /* A while each, as a compile takes: with none, a worker the system set
+     * aside between taking a job and noting it here was overtaken by dozens. */
+    void make()
+    {
+        { std::lock_guard<std::mutex> hold(gate); order.push_back(hash); }
+        Sleep(10);
+    }
 };
 
 static void test_threads()
 {
+    using Turn = gfx::PipelineTurn;
     auto &threads = *new gfx::PipelineThreads<Job>();   /* its threads outlive it */
     auto job = [](uint64_t hash) { std::unique_ptr<Job> j(new Job()); j->hash = hash; return j; };
     std::vector<std::unique_ptr<Job>> done;
     {
         std::lock_guard<std::mutex> hold(gate);   /* every worker stops in its first */
-        for (uint64_t i = 1; i <= 40; i++) assert(threads.add(job(i), true));
-        assert(!threads.add(job(40), false));     /* never twice */
+        for (uint64_t i = 1; i <= 40; i++) assert(threads.add(job(i), Turn::Ahead));
+        for (uint64_t i = 61; i <= 80; i++) assert(threads.add(job(i), Turn::StandIn));
+        assert(!threads.add(job(40), Turn::Wanted));     /* never twice */
         assert(threads.want(40) && !threads.want(41));
-        assert(threads.add(job(50), false));
+        assert(threads.add(job(50), Turn::Wanted));
         Sleep(50);
     }
-    for (int i = 0; i < 500 && done.size() < 41; i++) { threads.take(done); Sleep(2); }
-    assert(done.size() == 41 && order.size() == 41);
+    for (int i = 0; i < 2500 && done.size() < 61; i++) { threads.take(done); Sleep(2); }
+    assert(done.size() == 61 && order.size() == 61);
     /* What a draw waits for comes before what is only made ahead: after at
-     * most the one each of the (up to three) workers had begun. */
+     * most the one each of the (up to six) workers had begun, and those they
+     * took next. A stand-in comes after the first and before the second. */
     auto place = [](uint64_t hash) { return std::find(order.begin(), order.end(), hash) - order.begin(); };
-    assert(place(40) < 8 && place(50) < 8);
+    assert(place(40) < 13 && place(50) < 13);
+    assert(place(50) < place(80) && place(80) < place(39));
     assert(!threads.want(40));   /* handed over: no longer in hand */
-    puts("PASS: a pipeline a draw waits for is made first, and none twice");
+    puts("PASS: a pipeline a draw waits for is made first, a stand-in's next, and none twice");
 }
 
 int main() { test_notes(); test_threads(); return 0; }

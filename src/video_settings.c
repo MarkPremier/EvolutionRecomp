@@ -31,7 +31,14 @@
  * wins at start-up.
  */
 
+#ifdef _WIN32
 #include <windows.h>
+#define HOST_SEP "\\"
+#else
+#include "video_settings_posix.h"   /* the Linux GPU build */
+#include "kernel/kernel.h"
+#define HOST_SEP "/"
+#endif
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
@@ -97,9 +104,15 @@ typedef struct VideoSetting {
 /* Renderer: the graphics API the game is drawn through, read at start-up (the
  * device is made once). Each draws the same picture; where the chosen one
  * cannot start, the toolkit starts Direct3D 11 (RECOMP_RENDERER, which wins
- * over this when set by hand: nv2a_gpu_available). */
+ * over this when set by hand: nv2a_gpu_available). Linux has the Direct3D 11
+ * one, which DXVK runs on Vulkan, and Vulkan itself. */
+#ifdef _WIN32
 static const char *const k_renderers[] = {"dx11", "dx12", "vulkan"};
 static const char *const k_renderer_names[] = {"d3d11", "d3d12", "vulkan"};
+#else
+static const char *const k_renderers[] = {"dxvk", "vulkan"};
+static const char *const k_renderer_names[] = {"d3d11", "vulkan"};
+#endif
 /* "auto" is the monitor's own lines (the toolkit's automatic_render_scale).
  * 720p, a 720p laptop's own, without the shrinking 960p takes (issue #37). */
 static const char *const k_resolutions[] = {"auto", "480p", "720p", "960p", "1440p", "1920p", "2160p"};
@@ -148,7 +161,12 @@ static const char *const k_look_limits[] = {"original", "extended"};
  * not an upscaler -- named so (dlss_bridge.dll, which runs DLSS through
  * Direct3D 12 since its Direct3D 11 path faulted the GPU, issue #43;
  * nv2a_gpu_set_taa). */
-static const char *const k_taa_modes[] = {"off", "on", "dlaa"};
+static const char *const k_taa_modes[] = {
+    "off", "on",
+#ifdef _WIN32
+    "dlaa",
+#endif
+};
 /* 3D width: the 3D view at the game's double width (as the console draws
  * it: two samples per pixel across, squeezed to the screen) or at the
  * screen's width, for about half the GPU's work -- the render scale, MSAA
@@ -428,10 +446,15 @@ void video_settings_load(void)
     const char *env;
     int s;
 
+#ifdef _WIN32
     GetModuleFileNameA(NULL, s_ini_path, sizeof s_ini_path);
     slash = strrchr(s_ini_path, '\\');
     snprintf(slash ? slash + 1 : s_ini_path, sizeof s_ini_path - (slash ? (size_t)(slash + 1 - s_ini_path) : 0),
              "turok_settings.ini");
+#else
+    (void)slash;
+    vs_settings_path(s_ini_path, sizeof s_ini_path);
+#endif
 
     /* A Steam Deck (Steam sets SteamDeck=1 in a game's environment): settings
      * not yet saved start lighter there -- Xbox shadows, the normal draw
@@ -453,10 +476,21 @@ void video_settings_load(void)
         if (!*text && s == SET_LIGHTING)
             GetPrivateProfileStringA("video", "character_lighting", "", text, sizeof text, s_ini_path);
         s_values[s] = value_index(s, text);
+#ifndef _WIN32
+        /* Older Linux builds accepted DLAA and rendered with ordinary TAA. */
+        if (s == SET_TAA && !_stricmp(text, "dlaa")) s_values[s] = 1;
+#endif
         /* Files from before the values were words. */
         if (s_values[s] < 0 && *text && s == SET_RESOLUTION) s_values[s] = resolution_from_scale(text);
         if (s_values[s] < 0 && *text && (s == SET_DISPLAY || s == SET_VSYNC)) s_values[s] = atoi(text) != 0;
         if (s_values[s] < 0) s_values[s] = k_settings[s].fallback;
+#ifndef _WIN32
+        /* Linux: 480p until one is chosen. "auto" (the monitor's lines)
+         * is 3x on a 1504-line laptop panel, more than the integrated GPUs
+         * this build mostly meets can hold at 60 (scale 2 left one ~96%
+         * busy); the page raises it. */
+        if (s == SET_RESOLUTION && !*text) s_values[s] = 1;
+#endif
     }
 
     /* What the runtime reads at start-up, unless set by hand; set by hand, it
@@ -475,6 +509,13 @@ void video_settings_load(void)
     if (!env || !*env) _putenv_s("RECOMP_RENDERER", k_renderer_names[s_values[SET_RENDERER]]);
     s_started_renderer = env && *env ? value_index(SET_RENDERER, env) : s_values[SET_RENDERER];
     if (s_started_renderer < 0) s_started_renderer = 0;   /* the toolkit starts Direct3D 11 */
+#ifndef _WIN32
+    env = getenv("RECOMP_TAA");
+    if (env && *env) {
+        s_values[SET_TAA] = atoi(env) > 0;
+        _putenv_s("RECOMP_TAA", s_values[SET_TAA] ? "1" : "0");
+    }
+#endif
 
     fprintf(stderr, "[VIDEO] settings %s:", s_ini_path);
     for (s = 0; s < SETTING_COUNT; s++)
@@ -576,7 +617,7 @@ static int trees_open(Trees *trees, const char *game_dir)
         char path[MAX_PATH];
         uint32_t count, index;
         FILE *file;
-        snprintf(path, sizeof path, "%s\\supertree%d.tre", game_dir, tree);
+        snprintf(path, sizeof path, "%s" HOST_SEP "supertree%d.tre", game_dir, tree);
         file = fopen(path, "rb");
         if (!file) break;
         trees->files[tree] = file;
@@ -2305,9 +2346,17 @@ static int english_movies_in(Node *node, const char *game_dir)
         if (name && _strnicmp(language, "English\\", 8)) {
             *name++ = 0;
             dot = strrchr(name, '.');
-            snprintf(path, sizeof path, "%s\\data\\video\\%s\\%.*s.xmv", game_dir, language,
-                     (int)(dot ? dot - name : (ptrdiff_t)strlen(name)), name);
-            if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
+            int stem = (int)(dot ? dot - name : (ptrdiff_t)strlen(name));
+#ifdef _WIN32
+            snprintf(path, sizeof path, "%s\\data\\video\\%s\\%.*s.xmv", game_dir, language, stem, name);
+            int found = GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+#else
+            char relative[MAX_PATH];
+            snprintf(relative, sizeof relative, "Data/Video/%s/%.*s.xmv", language, stem, name);
+            int found = xbox_translate_path(relative, path, sizeof path) &&
+                        GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+#endif
+            if (!found) {
                 snprintf(path, sizeof path, MOVIE_PREFIX "English\\%s", name);
                 set_text(node, path);
                 changed++;
@@ -2532,7 +2581,7 @@ static int write_patch(const char *game_dir)
     FILE *file;
 
     memset(files, 0, sizeof files);
-    snprintf(path, sizeof path, "%s\\patch0.tre", game_dir);
+    snprintf(path, sizeof path, "%s" HOST_SEP "patch0.tre", game_dir);
     if (!patch_is_ours(path)) {
         fprintf(stderr, "[VIDEO] %s is not ours; Video Options left out\n", path);
         return 0;
@@ -2673,7 +2722,7 @@ static int write_patch(const char *game_dir)
         else
             fprintf(stderr, "[VIDEO] Skip intro: startup screens could not be patched\n");
     }
-    snprintf(path, sizeof path, "%s\\patch0.tre", game_dir);
+    snprintf(path, sizeof path, "%s" HOST_SEP "patch0.tre", game_dir);
 
     if (!trees_read(&trees, "data\\history\\history.txt", &files[HISTORY_LIST].data)) goto done;
     while (files[HISTORY_LIST].data.size &&
@@ -2723,11 +2772,17 @@ done:
 static int guest_read(uint32_t va, uint32_t *value)
 {
     if (va < 0x10000u) return 0;
+#ifdef _WIN32
     __try {
         *value = *(volatile uint32_t *)((uintptr_t)va + g_xbox_mem_offset);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return 0;
     }
+#else
+    /* No SEH: only inside guest RAM, the one range always mapped. */
+    if (!vs_guest_ram(va, 4)) return 0;
+    *value = *(volatile uint32_t *)((uintptr_t)va + g_xbox_mem_offset);
+#endif
     return 1;
 }
 
@@ -2736,12 +2791,19 @@ static int guest_name_is(uint32_t va, const char *suffix)
     char name[64];
     size_t n = 0, s = strlen(suffix);
     if (va < 0x10000u) return 0;
+#ifdef _WIN32
     __try {
         const char *text = (const char *)((uintptr_t)va + g_xbox_mem_offset);
         while (n + 1 < sizeof name && text[n]) { name[n] = text[n]; n++; }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return 0;
     }
+#else
+    {
+        const char *text = (const char *)((uintptr_t)va + g_xbox_mem_offset);
+        while (n + 1 < sizeof name && vs_guest_ram(va + (uint32_t)n, 1) && text[n]) { name[n] = text[n]; n++; }
+    }
+#endif
     name[n] = 0;
     return n >= s && !_stricmp(name + n - s, suffix);
 }
@@ -2891,7 +2953,7 @@ static uint32_t *pc_texture(const char *directory, const char *path, uint32_t *w
     uint8_t *data;
     long size;
     FILE *file;
-    snprintf(full, sizeof full, "%s\\data\\Textures\\%s", directory, path);
+    snprintf(full, sizeof full, "%s" HOST_SEP "data" HOST_SEP "Textures" HOST_SEP "%s", directory, path);
     if (!(file = fopen(full, "rb"))) return NULL;
     fseek(file, 0, SEEK_END); size = ftell(file); fseek(file, 0, SEEK_SET);
     data = (uint8_t *)malloc(size > 0 ? (size_t)size : 1);
@@ -2965,10 +3027,15 @@ static int load_pc_icons(void)
 
 static void item_write(uint32_t items, int item, int value)
 {
+#ifdef _WIN32
     __try {
         *(volatile int32_t *)((uintptr_t)(items + 8u * (uint32_t)(item - 1)) + g_xbox_mem_offset) = value;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+#else
+    uint32_t va = items + 8u * (uint32_t)(item - 1);
+    if (vs_guest_ram(va, 4)) *(volatile int32_t *)((uintptr_t)va + g_xbox_mem_offset) = value;
+#endif
 }
 
 static DEVMODEA monitor_mode(void)
@@ -3078,12 +3145,14 @@ static void dxt3_decode(const uint8_t *data, int width, int height, uint32_t *ou
         }
 }
 
-/* `side` x `side` DXT3 from the archives (a .tgax: 64-byte header, then the levels). */
+/* `side` x `side` DXT3 from the archives (a .tgax: a header, 64 bytes for these
+ * sizes and 80 for a scope's 256, then the levels). */
 static int load_crosshair_file(Trees *trees, const char *path, int side, uint32_t *out)
 {
+    const size_t header = side >= 256 ? 80 : 64;
     Buffer file = {0};
-    int ok = trees_read(trees, path, &file) && file.size >= 64 + (size_t)side * side;
-    if (ok) dxt3_decode(file.data + 64, side, side, out);
+    int ok = trees_read(trees, path, &file) && file.size >= header + (size_t)side * side;
+    if (ok) dxt3_decode(file.data + header, side, side, out);
     free(file.data);
     return ok;
 }
@@ -3233,11 +3302,68 @@ static void apply_crosshair(void)
         nv2a_gpu_set_texture_override(ROCKET_RETICLE_HASH, image, CROSSHAIR_CANVAS, CROSSHAIR_CANVAS, levels);
 }
 
+/* ── Scopes in widescreen ── RECOMP_WIDE_SCOPE=0 for the stretched ones.
+ * The sniper pistol's scope and the tek bow's are pictures drawn over the
+ * whole screen, made for 4:3: a round view in black. A 2D draw that reaches
+ * both sides of a wide screen is left spanning it (fades, the damage flash),
+ * which pulled the round view into an oval. Each is drawn from a wide copy
+ * instead: the game's picture at its 4:3 shape in the middle, black beside
+ * it. The copy depends on the chosen aspect alone, so it is made once. */
+#define SCOPE_SIDE 256   /* DXT3 */
+#define SCOPE_WIDE 1024
+#define SCOPE_HIGH 512
+static const struct { uint64_t hash; const char *path; } k_scopes[] = {
+    {0x517D9416F4268B99ull, "data\\textures\\onscreengraphics\\weapons\\sniper\\osg_dl_sniperview.tgax"},
+    {0xC660B80E4148D4F0ull, "data\\textures\\onscreengraphics\\weapons\\sniper\\osg_sb_tekbowview.tgax"},
+};
+static uint32_t *s_scopes[COUNT(k_scopes)];   /* BGRA, the top level */
+
+static void load_scopes(const char *game_dir)
+{
+    Trees trees;
+    int i;
+    if (trees_open(&trees, game_dir))
+        for (i = 0; i < COUNT(k_scopes); i++) {
+            uint32_t *image = (uint32_t *)malloc(SCOPE_SIDE * SCOPE_SIDE * sizeof *image);
+            if (!image || !load_crosshair_file(&trees, k_scopes[i].path, SCOPE_SIDE, image)) {
+                free(image);
+                continue;
+            }
+            s_scopes[i] = image;
+        }
+    trees_close(&trees);
+}
+
+static void apply_scopes(void)
+{
+    const char *value = getenv("RECOMP_WIDE_SCOPE");
+    float wide = aspect_ratio() * 3 / 4;
+    uint32_t *image = wide > 1.001f && !(value && *value == '0') ?
+        (uint32_t *)malloc(SCOPE_WIDE * SCOPE_HIGH * sizeof *image) : NULL;
+    int i, x, y;
+    for (i = 0; i < COUNT(k_scopes); i++) {
+        if (!image || !s_scopes[i]) {
+            nv2a_gpu_set_texture_override(k_scopes[i].hash, NULL, 0, 0, 0);
+            continue;
+        }
+        for (y = 0; y < SCOPE_HIGH; y++)
+            for (x = 0; x < SCOPE_WIDE; x++) {
+                float u = 0.5f + ((x + 0.5f) / SCOPE_WIDE - 0.5f) * wide, v = (y + 0.5f) / SCOPE_HIGH;
+                const float texel = 0.5f / SCOPE_SIDE;   /* the outer half texels, as the clamp drew them */
+                image[y * SCOPE_WIDE + x] = u < 0 || u > 1 ? 0xFF000000u :
+                    crosshair_sample(s_scopes[i], SCOPE_SIDE, fminf(fmaxf(u, texel), 1 - texel),
+                                     fminf(fmaxf(v, texel), 1 - texel));
+            }
+        nv2a_gpu_set_texture_override(k_scopes[i].hash, image, SCOPE_WIDE, SCOPE_HIGH, 1);
+    }
+    free(image);
+}
+
 static void apply_setting(int setting)
 {
     switch (setting) {
     case SET_RESOLUTION: nv2a_gpu_set_render_scale(k_resolution_scales[s_values[SET_RESOLUTION]]); break;
-    case SET_ASPECT: apply_aspect(); xbox_FramebufferSetWindowAspect(aspect_ratio()); break;
+    case SET_ASPECT: apply_aspect(); apply_scopes(); xbox_FramebufferSetWindowAspect(aspect_ratio()); break;
     case SET_CUTSCENES:
     case SET_MENUS: apply_aspect(); break;
     case SET_DISPLAY: xbox_FramebufferSetFullscreen(s_values[SET_DISPLAY]); break;
@@ -3604,7 +3730,7 @@ static int archive_read(const char *path, Buffer *out)
     char patch[MAX_PATH];
     uint32_t count, index, record[4], key = tree_key(path);
     FILE *file;
-    snprintf(patch, sizeof patch, "%s\\patch0.tre", s_game_dir);
+    snprintf(patch, sizeof patch, "%s" HOST_SEP "patch0.tre", s_game_dir);
     if ((file = fopen(patch, "rb")) != NULL) {
         if (fread(&count, 4, 1, file) == 1 && count < 4096)
             for (index = 0; index < count && fread(record, 16, 1, file) == 1; index++) {
@@ -3768,11 +3894,15 @@ static void collect_prompt(uint32_t actor, MenuPrompt prompts[2])
     if (!guest_read(actor + 0x1E, &visible) || !(visible & 255u) ||
             !guest_read(actor + 0x2E4, &color) || !(color >> 24) ||
             !guest_read(actor + 0x5C, &name_ptr) || !name_ptr) return;
+#ifdef _WIN32
     __try {
         snprintf(name, sizeof name, "%s", (const char *)((uintptr_t)name_ptr + g_xbox_mem_offset));
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return;
     }
+#else
+    if (!vs_guest_string(name, sizeof name, name_ptr)) return;
+#endif
     if (!_stricmp(name, "AButton")) prompts[0].icon = actor;
     else if (!_stricmp(name, "BButton")) prompts[1].icon = actor;
     else if (!_stricmp(name, "TextSelect")) prompts[0].label = actor;
@@ -3822,11 +3952,15 @@ static const OptionRow *option_row(uint32_t actor)
     uint32_t text;
     int i;
     if (!actor || !guest_read(actor + 0x5C, &text)) return NULL;
+#ifdef _WIN32
     __try {
         snprintf(name, sizeof name, "%s", (const char *)((uintptr_t)text + g_xbox_mem_offset));
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return NULL;
     }
+#else
+    if (!vs_guest_string(name, sizeof name, text)) return NULL;
+#endif
     for (i = 0; i < s_option_row_count; i++)
         if (!strcmp(name, s_option_rows[i].name)) return &s_option_rows[i];
     return NULL;
@@ -4033,7 +4167,7 @@ static void press(const char *target, int count)
 static void press_step(void)
 {
     DWORD now = GetTickCount();
-    if (!s_press_count || (long)(now - s_press_next) < 0) return;
+    if (!s_press_count || (int32_t)(now - s_press_next) < 0) return;
     xbox_KbmPulse(s_press_target, PRESS_MS);
     s_press_next = now + 2 * PRESS_MS;
     s_press_count--;
@@ -4131,7 +4265,7 @@ static int pressed_key(void)
 
 static void capture_step(void)
 {
-    int key, expired = (long)(GetTickCount() - s_capture_until) >= 0;
+    int key, expired = (int32_t)(GetTickCount() - s_capture_until) >= 0;
     if (s_capture < 3 && (expired || s_capture_screens != s_menu_screens || !s_in_menu)) {
         controls_show(s_capture_bind, s_capture_old);
         s_capture = 3;
@@ -4165,7 +4299,7 @@ static void controls_watch(void)
     static uint32_t seen;
     uint32_t items, value;
     int b;
-    if ((long)(GetTickCount() - next) < 0) return;
+    if ((int32_t)(GetTickCount() - next) < 0) return;
     next = GetTickCount() + 100;
     if (!(items = history_items("pccontrols.hst", BIND_COUNT))) return;
     if (items != seen) {
@@ -4210,11 +4344,15 @@ static void scroll_collect(uint32_t screen, int count, int controls)
     if (!guest_read(screen + 0x9C, &actor)) return;
     for (n = 0; actor && n < 2048 && s_scroll_count < COUNT(s_scroll); n++, actor = next_actor(actor)) {
         if (!guest_read(actor + 0x5C, &text) || text < 0x10000u) continue;
+#ifdef _WIN32
         __try {
             snprintf(name, sizeof name, "%s", (const char *)((uintptr_t)text + g_xbox_mem_offset));
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             continue;
         }
+#else
+        if (!vs_guest_string(name, sizeof name, text)) continue;
+#endif
         for (k = 0; k < count; k++) {
             const char *key = controls ? k_binds[k].key : k_settings[video_row_setting(k)].key;
             size_t length = strlen(key);
@@ -4346,7 +4484,7 @@ static void menu_pointer(void)
 
     /* The keys or a pad moved the focus: the arrow goes until the mouse moves. */
     if (s_menu_screens == last_screen && last_focus && focus != last_focus && !moved && !pressed &&
-            !s_press_count && (long)(now - pointer_busy_until) >= 0)
+            !s_press_count && (int32_t)(now - pointer_busy_until) >= 0)
         xbox_FramebufferHidePointer();
 
     /* Moving onto an entry focuses it; a still pointer leaves the keys be. */
@@ -4482,6 +4620,8 @@ void video_settings_start(const char *game_dir)
     load_pc_icons();
     load_pc_cursor();
     load_crosshairs(game_dir);
+    load_scopes(game_dir);
+    apply_scopes();
     apply_crosshair();
     apply_setting(SET_ANISOTROPY);
     apply_setting(SET_MSAA);

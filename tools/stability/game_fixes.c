@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <math.h>
 
+#define RECOMP_TLS __declspec(thread)
+
 static unsigned char memory[8u << 20];
 ptrdiff_t g_xbox_mem_offset;
 __declspec(thread) uint32_t g_eax, g_ecx, g_edx, g_esp, g_esi, g_edi;
@@ -15,6 +17,7 @@ static int keep;
 static uint32_t manager = 0x10000u;
 static unsigned killed;
 static void video_settings_draw_menu_widget(void) {}
+static void sound_reach_sub_0003B210(void) {}
 
 #include "game_overrides_under_test.inc"
 #include "effect_part_generated.inc"

@@ -1,2 +1,6 @@
 # Patches must stay byte-exact, including the space on blank context lines.
 *.patch -text -whitespace
+# Run on Linux: bash and python3 refuse a carriage return after #!.
+*.sh text eol=lf
+tools/run_linux.py text eol=lf
+tools/install_linux_desktop.py text eol=lf

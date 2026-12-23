@@ -1,0 +1,12 @@
+--- a/libs/vkd3d-shader/tpf.c
++++ b/libs/vkd3d-shader/tpf.c
+@@ -3010,2 +3010,4 @@
+         {"sv_depth",            true,  VKD3D_SHADER_TYPE_PIXEL,    VKD3DSPR_DEPTHOUT,      false},
++        {"sv_depthgreaterequal", true,  VKD3D_SHADER_TYPE_PIXEL,    VKD3DSPR_DEPTHOUTGE,      false},
++        {"sv_depthlessequal",    true,  VKD3D_SHADER_TYPE_PIXEL,    VKD3DSPR_DEPTHOUTLE,      false},
+         {"sv_target",           true,  VKD3D_SHADER_TYPE_PIXEL,    VKD3DSPR_OUTPUT,        true},
+@@ -3139,2 +3141,4 @@
+         {"sv_depth",                    true,  VKD3D_SHADER_TYPE_PIXEL,     VKD3D_SHADER_SV_DEPTH},
++        {"sv_depthgreaterequal",        true,  VKD3D_SHADER_TYPE_PIXEL,     VKD3D_SHADER_SV_DEPTH_GREATER_EQUAL},
++        {"sv_depthlessequal",           true,  VKD3D_SHADER_TYPE_PIXEL,     VKD3D_SHADER_SV_DEPTH_LESS_EQUAL},
+         {"sv_coverage",                 true,  VKD3D_SHADER_TYPE_PIXEL,     VKD3D_SHADER_SV_COVERAGE},
