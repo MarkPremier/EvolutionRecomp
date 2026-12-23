@@ -82,7 +82,7 @@ enum { SET_RESOLUTION, SET_ASPECT, SET_CUTSCENES, SET_DISPLAY, SET_VSYNC, SET_FR
        SET_MOUSE_LOOK, SET_MOUSE_SPEED, SET_FLIGHT_MOUSE, SET_FLIGHT_SPEED, SET_FLIGHT_INVERT,
        SET_CONTROLLER_AIM, SET_LADDER_FREELOOK, SET_LOOK_LIMIT, SET_CLUB_HOLD, SET_KEEP_WEAPONS,
        SET_FALL_DAMAGE, SET_CROSSHAIR, SET_CROSSHAIR_SIZE, SET_AUDIO_OUTPUT, SET_RESAMPLING, SET_SKIP_INTRO,
-       SET_MENUS, SET_RENDERER, SETTING_COUNT };
+       SET_MENUS, SET_RENDERER, SET_EFFECT_ORDER, SETTING_COUNT };
 /* PC Settings' rows end here; Fall damage, the crosshair, Skip intro and Menus are
  * on Game Options (add_game_rows), Audio out and Resampling on Sound Options
  * (add_audio_rows). */
@@ -183,6 +183,7 @@ static const char *const k_resamplings[] = {"standard", "high"};
  * (the console's mono). */
 static const char *const k_audio_outputs[] = {"auto", "stereo", "5.1", "7.1", "mono"};
 static const char *const k_speeds[] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "10"};
+static const char *const k_effect_orders[] = {"original", "fixed"};
 #define COUNT(array) ((int)(sizeof array / sizeof *array))
 
 static const VideoSetting k_settings[SETTING_COUNT] = {
@@ -232,6 +233,10 @@ static const VideoSetting k_settings[SETTING_COUNT] = {
     {"menus", "menus", k_cutscenes, COUNT(k_cutscenes), 0},
     /* Video Options' first row (video_row_setting); applies at the next start. */
     {"renderer", "renderer", k_renderers, COUNT(k_renderers), 0},
+    /* On Video Options, under Heat haze (video_row_setting). Fixed: what is in
+     * front covers what is behind -- fire over lamps, water and mist over blood,
+     * gibs and dust (recomp_manual.c, "Fire over the lamps"). */
+    {"effect_order", "effect order", k_effect_orders, COUNT(k_effect_orders), 1},
 };
 
 static int s_values[SETTING_COUNT];
@@ -943,7 +948,8 @@ static int values_of(int setting)
 #define GAME_TEXT_SKIP_INTRO (GAME_TEXT_CROSSHAIR_SIZE + 1 + COUNT(k_crosshair_sizes))
 #define GAME_TEXT_MENUS (GAME_TEXT_SKIP_INTRO + 1 + COUNT(k_switches))
 #define GAME_TEXT_RENDERER (GAME_TEXT_MENUS + 1 + COUNT(k_cutscenes))
-#define GAME_TEXT_RESTART (GAME_TEXT_RENDERER + 1 + COUNT(k_renderers))   /* Video Options' note */
+#define GAME_TEXT_EFFECT_ORDER (GAME_TEXT_RENDERER + 1 + COUNT(k_renderers))
+#define GAME_TEXT_RESTART (GAME_TEXT_EFFECT_ORDER + 1 + COUNT(k_effect_orders))   /* Video Options' note */
 #define GAME_TEXT_BLANK (GAME_TEXT_RESTART + 1)                             /* (and the note when not shown) */
 
 static int in_game_text(int setting)
@@ -954,7 +960,8 @@ static int in_game_text(int setting)
            setting == SET_HEAT_HAZE || setting == SET_SCENE_WIDTH || setting == SET_CUTSCENES ||
            setting == SET_LOD_RANGE || setting == SET_LIGHTING || setting == SET_RESAMPLING ||
            setting == SET_FALL_DAMAGE || setting == SET_CROSSHAIR || setting == SET_CROSSHAIR_SIZE ||
-           setting == SET_SKIP_INTRO || setting == SET_MENUS || setting == SET_RENDERER;
+           setting == SET_SKIP_INTRO || setting == SET_MENUS || setting == SET_RENDERER ||
+           setting == SET_EFFECT_ORDER;
 }
 
 static int text_label(int setting)
@@ -981,6 +988,7 @@ static int text_label(int setting)
     if (setting == SET_SKIP_INTRO) return GAME_TEXT_SKIP_INTRO;
     if (setting == SET_MENUS) return GAME_TEXT_MENUS;
     if (setting == SET_RENDERER) return GAME_TEXT_RENDERER;
+    if (setting == SET_EFFECT_ORDER) return GAME_TEXT_EFFECT_ORDER;
     for (s = 0; s < setting; s++)
         if (!in_game_text(s)) key += 1 + (values_of(s) == s ? k_settings[s].count : 0);
     return key;
@@ -1207,12 +1215,15 @@ typedef struct PageRow {
  * Video.hst's items). */
 #define VIDEO_STEP  2.8f
 #define VIDEO_SHOWN 10
-#define VIDEO_ROWS  (SET_MOUSE_LOOK + 1)
-/* Video Options' rows top to bottom: Renderer (added later, so at the end of
- * Video.hst), then the settings up to Mouse look. */
+#define VIDEO_ROWS  (SET_MOUSE_LOOK + 2)
+/* Video Options' rows top to bottom: Renderer, then the settings up to Mouse
+ * look with Effect order under Heat haze (both added later, so at the end of
+ * Video.hst). */
 static int video_row_setting(int row)
 {
-    return row ? row - 1 : SET_RENDERER;
+    if (!row) return SET_RENDERER;
+    if (row == SET_HEAT_HAZE + 2) return SET_EFFECT_ORDER;
+    return row <= SET_HEAT_HAZE + 1 ? row - 1 : row - 2;
 }
 #define CONTROLS_STEP  2.05f
 #define CONTROLS_SHOWN 12
@@ -3267,6 +3278,7 @@ static void apply_setting(int setting)
     case SET_KEEP_WEAPONS:           /* read at each level's start */
     case SET_SKIP_INTRO:             /* read when building the startup screens */
     case SET_RENDERER:               /* read at start-up */
+    case SET_EFFECT_ORDER:           /* read each frame */
     case SET_AUDIO_OUTPUT: break;
     case SET_RESAMPLING: mcpx_apu_set_resample_quality(s_values[SET_RESAMPLING]); break;
     }
@@ -3390,6 +3402,12 @@ float video_settings_lod_factor(void)
 {
     static const float factors[] = {1.0f, 2.0f, 4.0f, 1.0e6f};
     return factors[s_values[SET_LOD_RANGE]];
+}
+
+/* Effect order: 1 fixed, 0 the original. */
+int video_settings_effect_order(void)
+{
+    return s_values[SET_EFFECT_ORDER];
 }
 
 /* Audio output: XA2_OUTPUT_AUTO, _STEREO, _SURROUND, _7_1 or _MONO. */

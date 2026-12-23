@@ -1311,6 +1311,529 @@ void sub_000B98D0(void)
     sub_000B98D0_gen();
 }
 
+/* Fire over the lamps. The particles (sub_00096630 from the frame,
+ * sub_00052140 at 0x5230F; their draw sub_000BAB00) go group by group: each
+ * group's particles are collected -- a sprite into a batch, a particle with a
+ * mesh (sc-12-a's wall lamps: an opaque body and a see-through shade) onto
+ * the deferred objects' list ([0x2515C8], drawn by its method +0x2C,
+ * sub_000E90F0, emptied by sub_000671B0) -- and the batch drawn
+ * (sub_000E6CD0, which sets its own states). The list was drawn only after
+ * all the particles, so a lamp behind an explosion, its fire writing no
+ * depth, was painted over the fire, whole (the original does it too). Here
+ * the meshes collected so far are drawn, and the list emptied, before each
+ * batch. Some meshes (Through the Jungle's waterfall) are queued only by the
+ * group's mesh pass after its batch (sub_000BBB30, on the same group object,
+ * [ebp+0x74], which sub_000E6CD0 gets first); that pass reads the group's
+ * particles only, so it runs before the batch here, and not again after.
+ *
+ * The lamps' see-through shades are not particles: the scene walk queues
+ * see-through world parts on [0x252548] (sub_000A0410 .. sub_000A0450), and
+ * the frame plays them back (sub_000A09B0 from 0x5237A, with a view the
+ * frame sets up after the particles) -- after the particles too. So the
+ * frame's particles are held back and drawn right after that playback, then
+ * the deferred objects' list as the frame drew it after them (at 0x52320);
+ * if the playback is skipped, before sub_000D58A0 (0x523A8), which every
+ * frame reaches.
+ *
+ * Decals -- blood splats, bullet holes: the particles' first group (of four,
+ * sub_000BAB00; drawn with a polygon offset) -- lie on solid ground, yet came
+ * after the world's see-through parts, so at Through the Jungle's river and
+ * waterfall they showed crisp over the water and the mist (the Xbox's order
+ * too). They now go with the world, between its solid and see-through
+ * materials (sub_000E90F0), and the frame's particles leave that group out.
+ * So do the second group's flat quads -- blood splats on the ground, normally
+ * blended, not turned to the camera -- the rest of that group (mist puffs,
+ * ripples, smoke) staying in its place. Effect order
+ * "original" (Video Options), or RECOMP_PARTICLES_LAST=0, keeps the original
+ * order. */
+extern void sub_00096630_gen(void);
+extern void sub_000671B0(void);
+extern void sub_000A09B0_gen(void);
+extern void sub_000D58A0_gen(void);
+extern void sub_000E90F0_gen(void);
+extern void sub_000BBDF0_gen(void);
+extern void sub_000E6CD0_gen(void);
+extern void sub_000BBB30_gen(void);
+extern __declspec(thread) uint32_t g_ebx, g_ebp;
+
+/* DIAG, RECOMP_DRAW_LOG: F9 logs, for one frame from the particles on, the
+ * bytes each of the frame's draw calls put in the D3D push buffer
+ * ([0x1A1AD0] +0), so which of them drew what is known. */
+static int s_order_trace;
+static int s_meshes_first;   /* in the frame's particles, the fix on */
+__declspec(dllimport) short __stdcall GetAsyncKeyState(int key);
+extern int xbox_FramebufferKeyDown(int vk);
+extern void nv2a_gpu_draw_log_ask(void);
+static uint32_t order_put(void)
+{
+    uint32_t device = TUROK_MEM32(0x001A1AD0u);
+    return device ? TUROK_MEM32(device) : 0;
+}
+extern int nv2a_gpu_draw_log_next(void);
+static void order_note(const char *what, uint32_t before)
+{
+    int draw = nv2a_gpu_draw_log_next();
+    if (s_order_trace || draw >= 0) {
+        uint32_t list = TUROK_MEM32(0x2515C8u);
+        fprintf(stderr, "[ORDER] %s: %d bytes (ret %06X), list %08X %08X, put %08X\n", what,
+                (int)(order_put() - before), TUROK_MEM32(g_esp - 4u), list ? TUROK_MEM32(list + 0x30D8u) : 0,
+                list ? TUROK_MEM32(list + 0x30DCu) : 0, order_put());
+    }
+}
+
+static void call_list_method(uint32_t list, recomp_func_t fn)
+{
+    uint32_t eax = g_eax, ebx = g_ebx, ecx = g_ecx, edx = g_edx, esi = g_esi, edi = g_edi, ebp = g_ebp, esp = g_esp;
+    g_esp -= 4;
+    TUROK_MEM32(g_esp) = 0;   /* return address */
+    g_ecx = list;
+    fn();
+    g_eax = eax; g_ebx = ebx; g_ecx = ecx; g_edx = edx; g_esi = esi; g_edi = edi; g_ebp = ebp; g_esp = esp;
+}
+
+/* Video Options' Effect order; RECOMP_PARTICLES_LAST wins over it. */
+extern int video_settings_effect_order(void);
+static int particles_last_on(void)
+{
+    static int forced = -1;
+    if (forced < 0) {
+        const char *value = getenv("RECOMP_PARTICLES_LAST");
+        forced = value && *value ? 1 + (*value != '0') : 0;
+    }
+    return forced ? forced - 1 : video_settings_effect_order();
+}
+
+static int s_particles_pending;
+static uint32_t s_particles_ecx, s_particles_arg;
+
+enum { GROUPS_ALL, GROUPS_DECALS_ONLY, GROUPS_BUT_DECALS };
+static int s_groups = GROUPS_ALL;   /* which particle groups sub_000BAB00 goes through */
+static int s_decals_drawn;          /* this frame's decals drawn with the world */
+uint32_t g_frame_this;              /* sub_00052140's this, while it runs */
+static uint32_t s_mesh_pass_done;   /* group object whose mesh pass already ran */
+
+void sub_000BBB30(void)
+{
+    uint32_t before;
+    if (s_meshes_first && g_ecx && g_ecx == s_mesh_pass_done) {
+        s_mesh_pass_done = 0;
+        g_esp += 4;   /* ret */
+        return;
+    }
+    before = order_put();
+    sub_000BBB30_gen();
+    order_note("000BBB30", before);
+}
+
+/* Group 1's flat quads -- blood splats lying on the ground, normally blended
+ * and not turned to the camera -- go with the decals (see "Decals" above): that
+ * pass collects the group once, draws only them, and sets the rest of its
+ * quads aside (each sprite node, 0x70 bytes in the batch's array [+4], and each
+ * material bucket's chain, [+0x1C] + index * 8, drawn [+0x40]..[+0x44] by
+ * sub_000E6790), which the frame's particles put back and draw in the group's
+ * place, without collecting it again. */
+#define PARTICLE_NODE 0x70u
+typedef struct { uint32_t addr; uint8_t bytes[PARTICLE_NODE]; } held_node;
+static struct {
+    int valid;
+    uint32_t batch, base, count, lo, hi, flat;
+    uint32_t head_va, head;              /* group 1's emitter list, emptied while its slot passes */
+    held_node *node; uint32_t nodes, node_cap;
+    uint32_t *bucket; uint32_t buckets, bucket_cap;   /* index, chain head */
+} s_held1;
+
+/* A sprite node's quad: corners at +0x34 + right (+4) * x + up (+0x14) * y;
+ * blend mode +0x6C & 7 (0 normal, 1 additive...), 8 a mesh. Camera-facing
+ * quads have the camera's forward axis as their normal: the third row of
+ * 0x24ED58, the view's (0x24ED98) inverse (sub_00015DE0, at 0x1568B). */
+static int quad_lies_flat(uint32_t node, int log)
+{
+    float r[3], u[3], n[3], f[3], len, dot;
+    uint32_t mode = TUROK_MEM32(node + 0x6Cu);
+    int i;
+    for (i = 0; i < 3; i++) {
+        r[i] = guest_float(node + 4u + 4u * i);
+        u[i] = guest_float(node + 0x14u + 4u * i);
+    }
+    n[0] = r[1] * u[2] - r[2] * u[1];
+    n[1] = r[2] * u[0] - r[0] * u[2];
+    n[2] = r[0] * u[1] - r[1] * u[0];
+    f[0] = guest_float(0x24ED58u + 0x20u); f[1] = guest_float(0x24ED58u + 0x24u); f[2] = guest_float(0x24ED58u + 0x28u);
+    len = sqrtf((n[0] * n[0] + n[1] * n[1] + n[2] * n[2]) * (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]));
+    dot = len > 1e-12f ? fabsf(n[0] * f[0] + n[1] * f[1] + n[2] * f[2]) / len : 1.0f;
+    if (log)
+        fprintf(stderr, "[ORDER]   quad %08X mode %X, normal (%.2f %.2f %.2f), facing %.3f\n", node,
+                mode & 0xFFu, n[0], n[1], n[2], dot);
+    return (mode & 0xFu) == 0u && dot < 0.98f;
+}
+
+static void hold_node(uint32_t node)
+{
+    if (s_held1.nodes == s_held1.node_cap) {
+        uint32_t cap = s_held1.node_cap ? s_held1.node_cap * 2u : 256u;
+        held_node *grown = (held_node *)realloc(s_held1.node, cap * sizeof *grown);
+        if (!grown) return;
+        s_held1.node = grown;
+        s_held1.node_cap = cap;
+    }
+    s_held1.node[s_held1.nodes].addr = node;
+    memcpy(s_held1.node[s_held1.nodes].bytes, (const void *)((uintptr_t)node + g_xbox_mem_offset), PARTICLE_NODE);
+    s_held1.nodes++;
+}
+
+static int hold_bucket(uint32_t index, uint32_t head)
+{
+    if (s_held1.buckets == s_held1.bucket_cap) {
+        uint32_t cap = s_held1.bucket_cap ? s_held1.bucket_cap * 2u : 64u;
+        uint32_t *grown = (uint32_t *)realloc(s_held1.bucket, cap * 2u * sizeof *grown);
+        if (!grown) return 0;
+        s_held1.bucket = grown;
+        s_held1.bucket_cap = cap;
+    }
+    s_held1.bucket[2u * s_held1.buckets] = index;
+    s_held1.bucket[2u * s_held1.buckets + 1u] = head;
+    s_held1.buckets++;
+    return 1;
+}
+
+/* The decals' pass, group 1 collected: its flat quads left in the batch, the
+ * rest set aside. */
+static void split_group1(uint32_t batch)
+{
+    uint32_t lo = TUROK_MEM32(batch + 0x40u), hi = TUROK_MEM32(batch + 0x44u);
+    uint32_t buckets = TUROK_MEM32(batch + 0x1Cu), i, total = 0;
+    int log = s_order_trace != 0, logged = 0;
+    s_held1.valid = 0;
+    s_held1.nodes = s_held1.buckets = s_held1.flat = 0;
+    for (i = lo; (int32_t)i <= (int32_t)hi; i++) {
+        uint32_t slot = buckets + i * 8u, node = TUROK_MEM32(slot);
+        uint32_t flat = 0, flat_tail = 0, rest = 0, rest_tail = 0;
+        while (node) {
+            uint32_t next = TUROK_MEM32(node);
+            total++;
+            if (quad_lies_flat(node, log && logged++ < 48)) {
+                if (flat_tail) TUROK_MEM32(flat_tail) = node; else flat = node;
+                flat_tail = node;
+                s_held1.flat++;
+            } else {
+                if (rest_tail) TUROK_MEM32(rest_tail) = node; else rest = node;
+                rest_tail = node;
+            }
+            node = next;
+        }
+        if (flat_tail) TUROK_MEM32(flat_tail) = 0;
+        if (rest_tail) TUROK_MEM32(rest_tail) = 0;
+        TUROK_MEM32(slot) = flat;
+        if (rest) {
+            if (!hold_bucket(i, rest)) return;
+            for (node = rest; node; node = TUROK_MEM32(node)) hold_node(node);
+        }
+    }
+    s_held1.batch = batch;
+    s_held1.base = TUROK_MEM32(batch + 4u);
+    s_held1.count = TUROK_MEM32(batch);
+    s_held1.lo = lo;
+    s_held1.hi = hi;
+    s_held1.valid = 1;
+    if (s_order_trace || nv2a_gpu_draw_log_next() >= 0)
+        fprintf(stderr, "[ORDER] group 1: %u of %u quads flat, drawn with the decals\n", s_held1.flat, total);
+}
+
+/* The frame's particles, group 1's slot (neither reset nor collected, so its
+ * meshes' list [+0x10] is as the decals' pass left it): the set-aside quads
+ * back in the batch. */
+static void put_back_group1(uint32_t batch)
+{
+    uint32_t i, buckets = TUROK_MEM32(batch + 0x1Cu);
+    uint32_t count = (TUROK_MEM32(batch + 0x20u) - buckets) / 8u;
+    s_held1.valid = 0;
+    if (batch != s_held1.batch || TUROK_MEM32(batch + 4u) != s_held1.base) return;
+    for (i = 0; i < s_held1.buckets; i++)
+        if (s_held1.bucket[2u * i] >= count) return;
+    for (i = s_held1.lo; (int32_t)i <= (int32_t)s_held1.hi; i++)
+        TUROK_MEM32(buckets + i * 8u) = 0;   /* the flat quads, drawn */
+    for (i = 0; i < s_held1.nodes; i++)
+        memcpy((void *)((uintptr_t)s_held1.node[i].addr + g_xbox_mem_offset), s_held1.node[i].bytes, PARTICLE_NODE);
+    for (i = 0; i < s_held1.buckets; i++)
+        TUROK_MEM32(buckets + s_held1.bucket[2u * i] * 8u) = s_held1.bucket[2u * i + 1u];
+    TUROK_MEM32(batch) = s_held1.count;
+    TUROK_MEM32(batch + 0x40u) = s_held1.lo;
+    TUROK_MEM32(batch + 0x44u) = s_held1.hi;
+}
+
+void sub_000E6CD0(void)
+{
+    uint32_t before, group = 0, batch = TUROK_MEM32(g_esp + 4u);
+    int at_group = TUROK_MEM32(g_esp) == 0xBAC77u;
+    if (at_group) group = TUROK_MEM32(g_esp + 0x14u + 0x30u);   /* sub_000BAB00's [esp+0x30] */
+    if (at_group && group == 1u && s_held1.head_va) {
+        TUROK_MEM32(s_held1.head_va) = s_held1.head;
+        s_held1.head_va = 0;
+        put_back_group1(batch);
+    }
+    if (s_meshes_first && at_group && group == 1u && s_groups == GROUPS_DECALS_ONLY) {
+        /* Group 1's meshes wait for the frame's particles: drawn now, through
+         * the deferred objects' list, they would empty it while the world's
+         * see-through materials (the river's water) are set aside in it. */
+        s_mesh_pass_done = batch;
+    } else if (s_meshes_first) {
+        uint32_t list, group = TUROK_MEM32(g_esp + 4u);
+        if (group && TUROK_MEM32(g_esp) == 0xBAC77u) {
+            before = order_put();
+            call_list_method(group, sub_000BBB30_gen);
+            s_mesh_pass_done = group;
+            order_note("group's mesh pass, before its batch", before);
+        }
+        list = TUROK_MEM32(0x2515C8u);
+        if (list && (TUROK_MEM32(list + 0x30D8u) || TUROK_MEM32(list + 0x30DCu))) {
+            uint32_t va = TUROK_MEM32(TUROK_MEM32(list) + 0x2Cu);
+            recomp_func_t fn = recomp_lookup_manual(va);
+            if (!fn) fn = recomp_lookup(va);
+            if (fn) {
+                before = order_put();
+                call_list_method(list, fn);
+                call_list_method(list, sub_000671B0);
+                order_note("meshes before the batch", before);
+            }
+        }
+    }
+    if (at_group && group == 1u && s_groups == GROUPS_DECALS_ONLY) split_group1(batch);
+    before = order_put();
+    sub_000E6CD0_gen();
+    order_note("000E6CD0", before);
+}
+
+/* A group's setup in sub_000BAB00's loop over groups (0..3 for the frame's
+ * layer): the loop's bounds, its [esp+0x30] and [esp+0x34], cut to the
+ * decals' groups (0 and 1, the latter's flat quads) or past the decals, so each
+ * group is collected once a frame. */
+void sub_000BBDF0(void)
+{
+    uint32_t before = order_put();
+    if (s_groups != GROUPS_ALL && TUROK_MEM32(g_esp) == 0xBAB88u) {
+        uint32_t first = g_esp + 4u + 0x30u, end = g_esp + 4u + 0x34u;
+        if (TUROK_MEM32(end) == 4u) {
+            if (s_groups == GROUPS_DECALS_ONLY) TUROK_MEM32(end) = 2u;
+            else if (TUROK_MEM32(first) == 0u) TUROK_MEM32(first) = 1u;
+        }
+        /* Group 1, collected with the decals: its emitters' list (head
+         * [ebp+0x314C + group*0x1BC], end ebp+0x3848 + group*0x1BC) left empty. */
+        if (s_groups == GROUPS_BUT_DECALS && TUROK_MEM32(first) == 1u && s_held1.valid &&
+            g_ecx == s_held1.batch && TUROK_MEM32(g_ecx + 4u) == s_held1.base) {
+            s_held1.head_va = g_ebp + 0x314Cu + 0x1BCu;
+            s_held1.head = TUROK_MEM32(s_held1.head_va);
+            TUROK_MEM32(s_held1.head_va) = g_ebp + 0x3848u + 0x1BCu;
+            g_esp += 4;   /* ret: the batch kept as group 1 left it */
+            order_note("000BBDF0, group 1 kept", before);
+            return;
+        }
+    }
+    sub_000BBDF0_gen();
+    order_note("000BBDF0", before);
+}
+
+/* See-through fade: a marker in the push buffer (method 0x1FC, value), put
+ * as the title puts a register (sub_001924B0: ecx the header, edx the value),
+ * telling the renderer where the world's see-through materials and the
+ * particles after them start and end (nv2a_gpu_host_marker): particles behind
+ * water or mist then fade instead of showing crisp over it.
+ * RECOMP_SEE_THROUGH_FADE=0: none. */
+extern void sub_001924B0(void);
+static int see_through_fade_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *value = getenv("RECOMP_SEE_THROUGH_FADE");
+        on = !(value && *value == '0');
+        fprintf(stderr, "[VIDEO] particles behind water and mist: %s\n", on ? "faded" : "drawn over it (original)");
+    }
+    return on;
+}
+extern int nv2a_gpu_available(void);
+static void push_marker(uint32_t value)
+{
+    uint32_t eax = g_eax, ebx = g_ebx, ecx = g_ecx, edx = g_edx, esi = g_esi, edi = g_edi, ebp = g_ebp, esp = g_esp;
+    g_esp -= 4;
+    TUROK_MEM32(g_esp) = 0;   /* return address */
+    g_ecx = (1u << 18) | 0x01FCu;
+    g_edx = value;
+    sub_001924B0();
+    g_eax = eax; g_ebx = ebx; g_ecx = ecx; g_edx = edx; g_esi = esi; g_edi = edi; g_ebp = ebp; g_esp = esp;
+}
+
+/* The frame's particles (as from 0x5230F), only the decals' group. */
+static void draw_decals(void)
+{
+    uint32_t eax = g_eax, ebx = g_ebx, ecx = g_ecx, edx = g_edx, esi = g_esi, edi = g_edi, ebp = g_ebp, esp = g_esp;
+    g_esp -= 4;
+    TUROK_MEM32(g_esp) = 1;          /* as the frame pushes it (0x5230D) */
+    g_esp -= 4;
+    TUROK_MEM32(g_esp) = 0x52314u;   /* return address, as from the frame; its ret 4 pops both */
+    g_ecx = TUROK_MEM32(g_frame_this + 0x17Cu);   /* as the frame passes it (0x52307) */
+    s_groups = GROUPS_DECALS_ONLY;
+    s_mesh_pass_done = 0;
+    s_meshes_first = 1;
+    s_held1.valid = 0;
+    sub_00096630_gen();
+    s_meshes_first = 0;
+    s_groups = GROUPS_ALL;
+    s_mesh_pass_done = 0;
+    g_eax = eax; g_ebx = ebx; g_ecx = ecx; g_edx = edx; g_esi = esi; g_edi = edi; g_ebp = ebp; g_esp = esp;
+}
+
+/* The deferred objects' list drawn (see "Fire over the lamps"). From the
+ * world's pass (0x5224E): its solid materials (+0x30D8), then the decals'
+ * group, then its see-through materials (+0x30DC: water, mist, foliage's
+ * blended pass). The list is set aside while the decals go, so any meshes of
+ * their own go through it alone, before their batch (sub_000E6CD0). */
+void sub_000E90F0(void)
+{
+    uint32_t list = g_ecx, ret = TUROK_MEM32(g_esp), before = order_put();
+    if (ret == 0x5224Eu && g_frame_this && TUROK_MEM32(g_frame_this + 0x17Cu) && particles_last_on()) {
+        uint32_t see_through = TUROK_MEM32(list + 0x30DCu), solid;
+        TUROK_MEM32(list + 0x30DCu) = 0;
+        call_list_method(list, sub_000E90F0_gen);
+        order_note("world, solid", before);
+        before = order_put();
+        solid = TUROK_MEM32(list + 0x30D8u);
+        TUROK_MEM32(list + 0x30D8u) = 0;
+        draw_decals();
+        TUROK_MEM32(list + 0x30D8u) = 0;
+        TUROK_MEM32(list + 0x30DCu) = see_through;
+        s_decals_drawn = 1;
+        order_note("decals' group", before);
+        before = order_put();
+        if (see_through_fade_on()) {
+            /* Its water first, then the rest: the list goes by material, the
+             * falls before the river, which came out over them. Drawn twice,
+             * the renderer taking one part each time; the drawing only clears
+             * the materials' item lists (+0x3C) and the list's heads. */
+            uint32_t items[256], count = 0, node, layer = TUROK_MEM32(list + 0x30E0u);
+            push_marker(0x5EE00001u);
+            for (node = see_through; node && count < 256u; node = TUROK_MEM32(node + 0x38u))
+                items[count++] = TUROK_MEM32(node + 0x3Cu);
+            if (count && !node && nv2a_gpu_available()) {
+                uint32_t index = 0;
+                push_marker(0x5EE00006u);
+                call_list_method(list, sub_000E90F0_gen);
+                for (node = see_through; index < count; node = TUROK_MEM32(node + 0x38u))
+                    TUROK_MEM32(node + 0x3Cu) = items[index++];
+                TUROK_MEM32(list + 0x30D8u) = 0;
+                TUROK_MEM32(list + 0x30DCu) = see_through;
+                TUROK_MEM32(list + 0x30E0u) = layer;
+                push_marker(0x5EE00007u);
+            }
+        }
+        g_ecx = list;
+        sub_000E90F0_gen();
+        if (see_through_fade_on()) push_marker(0x5EE00002u);
+        TUROK_MEM32(list + 0x30D8u) = solid;
+        order_note("world, see-through", before);
+        return;
+    }
+    sub_000E90F0_gen();
+    order_note("000E90F0", before);
+}
+
+static void draw_held_particles(const char *where)
+{
+    uint32_t eax = g_eax, ebx = g_ebx, ecx = g_ecx, edx = g_edx, esi = g_esi, edi = g_edi, ebp = g_ebp, esp = g_esp;
+    uint32_t list, before = order_put();
+    int fade;
+    s_particles_pending = 0;
+    g_esp -= 4;
+    TUROK_MEM32(g_esp) = s_particles_arg;
+    g_esp -= 4;
+    TUROK_MEM32(g_esp) = 0x52314u;   /* return address, as from the frame; its ret 4 pops both */
+    g_ecx = s_particles_ecx;
+    s_meshes_first = 1;
+    s_groups = s_decals_drawn ? GROUPS_BUT_DECALS : GROUPS_ALL;
+    fade = s_decals_drawn && see_through_fade_on();
+    s_decals_drawn = 0;
+    if (fade) push_marker(0x5EE00003u);
+    sub_00096630_gen();
+    if (fade) push_marker(0x5EE00004u);
+    if (s_held1.head_va) {   /* group 1's slot never came: its emitters back */
+        TUROK_MEM32(s_held1.head_va) = s_held1.head;
+        s_held1.head_va = 0;
+    }
+    s_held1.valid = 0;
+    s_groups = GROUPS_ALL;
+    s_meshes_first = 0;
+    g_eax = eax; g_ebx = ebx; g_ecx = ecx; g_edx = edx; g_esi = esi; g_edi = edi; g_ebp = ebp; g_esp = esp;
+    order_note(where, before);
+    /* What the frame did next (0x52314): the deferred objects' list. */
+    list = TUROK_MEM32(0x2515C8u);
+    if (list) {
+        uint32_t va = TUROK_MEM32(TUROK_MEM32(list) + 0x2Cu);
+        recomp_func_t fn = recomp_lookup_manual(va);
+        if (!fn) fn = recomp_lookup(va);
+        if (fn) call_list_method(list, fn);
+    }
+}
+
+void sub_000A09B0(void)
+{
+    uint32_t ret = TUROK_MEM32(g_esp), before = order_put();
+    /* The world's see-through parts played back before the particles: spray
+     * and mist sheets, recorded for the fade with the rest (push_marker). */
+    int record = s_particles_pending && ret == 0x5237Fu && particles_last_on() && see_through_fade_on();
+    if (record) push_marker(0x5EE00005u);
+    sub_000A09B0_gen();
+    if (record) push_marker(0x5EE00002u);
+    order_note("000A09B0 (see-through world parts)", before);
+    if (s_particles_pending && ret == 0x5237Fu) draw_held_particles("particles, after the see-through parts");
+}
+
+void sub_000D58A0(void)
+{
+    uint32_t before;
+    if (s_particles_pending) draw_held_particles("particles, before 000D58A0");
+    before = order_put();
+    sub_000D58A0_gen();
+    order_note("000D58A0", before);
+}
+
+void sub_00096630(void)
+{
+    static int shown = -1;
+    uint32_t ret = TUROK_MEM32(g_esp), before;
+    int on = particles_last_on();
+    if (on != shown) {
+        shown = on;
+        fprintf(stderr, "[VIDEO] particles: %s\n", on ? "drawn over the lamps (meshes before each sprite batch, "
+                        "after the see-through world parts)" : "drawn under the lamps (original order)");
+    }
+    {
+        static int enabled = -1, was_down;
+        static unsigned long calls, at;
+        int down;
+        if (enabled < 0) {
+            const char *value = getenv("RECOMP_DRAW_LOG");
+            enabled = value != NULL;
+            at = value ? strtoul(value, NULL, 10) : 0;   /* >1: that call of the particles too */
+        }
+        calls++;
+        down = enabled && ((GetAsyncKeyState(0x78 /* F9 */) & 0x8000) != 0 || xbox_FramebufferKeyDown(0x78));
+        if (s_order_trace && --s_order_trace == 0) fprintf(stderr, "[ORDER] end\n");
+        /* Four frames traced; the renderer (behind) asked at the second to log one of them. */
+        if (s_order_trace == 3) nv2a_gpu_draw_log_ask();
+        if ((down && !was_down) || (at > 1 && calls == at)) { s_order_trace = 4; fprintf(stderr, "[ORDER] frame from the particles (ret %06X)\n", ret); }
+        was_down = down;
+    }
+    if (on && ret == 0x52314u) {
+        /* Held back (see "Fire over the lamps"): ret 4. */
+        s_particles_ecx = g_ecx;
+        s_particles_arg = TUROK_MEM32(g_esp + 4u);
+        s_particles_pending = 1;
+        g_esp += 8;
+        return;
+    }
+    before = order_put();
+    sub_00096630_gen();
+    order_note("particles 00096630", before);
+}
+
 /* A particle Keep decals made long-lived: its definition (+0x48) has the
  * long life, and the game has not marked it never to be culled. */
 static int particle_kept(uint32_t particle)
@@ -6290,7 +6813,20 @@ extern void sub_0019B0E0_native(void);
 LIFTED_LEAF(000CF3B0)
 LIFTED_LEAF(000E7880)
 LIFTED_LEAF(0008DFB0)
-LIFTED_LEAF(00052140)
+/* The frame (see "Fire over the lamps"): its this -- ebp in it -- holds the
+ * particles' object at +0x17C, for the decals drawn with the world. */
+extern uint32_t g_frame_this;
+extern void sub_00052140_gen(void);
+void sub_00052140(void)
+{
+    static unsigned calls;
+    void (*native)(void) = LIFTED_NATIVE_00052140;
+    uint32_t outer = g_frame_this;
+    g_frame_this = g_ecx;
+    if (native && s_lifted_direct > 0) native();
+    else lifted_run("sub_00052140", native, sub_00052140_gen, &calls);
+    g_frame_this = outer;
+}
 LIFTED_LEAF(0002FA30)
 LIFTED_LEAF(0008DBD0)
 LIFTED_LEAF(000F3350)

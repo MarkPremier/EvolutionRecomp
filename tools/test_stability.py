@@ -67,6 +67,7 @@ def game_functions(root, output):
         settings[settings.index("enum { SET_RESOLUTION"):settings.index("/* Mouse look's state")] +
         settings[settings.index("#define TEXT_ENTRY"):settings.index("/* Then the controls page's:")] +
         function(settings, "static int value_index(") +
+        settings[settings.index("#define VIDEO_ROWS"):settings.index("#define CONTROLS_STEP")] +
         settings[settings.index("static int s_flying_level;"):settings.index("/* Keep weapons: the weapons you own")] +
         settings[settings.index("static void apply_dlaa_scene("):settings.index("/* ── Menu pointer")],
         encoding="utf-8")

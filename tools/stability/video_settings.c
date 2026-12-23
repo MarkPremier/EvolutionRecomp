@@ -35,7 +35,21 @@ int main(void)
     assert(k_settings[SET_RENDERER].count == COUNT(k_renderer_names) && k_settings[SET_RENDERER].fallback == 0);
     assert(value_index(SET_RENDERER, "dx11") == 0 && value_index(SET_RENDERER, "D3D12") == 1 && value_index(SET_RENDERER, "Vulkan") == 2);
     assert(value_index(SET_RENDERER, "opengl") < 0 && text_label(SET_RENDERER) + k_settings[SET_RENDERER].count < 256);
-    assert(GAME_TEXT_RESTART == text_label(SET_RENDERER) + 1 + k_settings[SET_RENDERER].count && GAME_TEXT_BLANK < 256);
+    /* Effect order: fixed by default, under Heat haze, its text after Renderer's. */
+    assert(k_settings[SET_EFFECT_ORDER].count == 2 && k_settings[SET_EFFECT_ORDER].fallback == 1);
+    assert(value_index(SET_EFFECT_ORDER, "original") == 0 && value_index(SET_EFFECT_ORDER, "Fixed") == 1);
+    assert(strlen(k_settings[SET_EFFECT_ORDER].label) <= 15 && in_game_text(SET_EFFECT_ORDER));
+    assert(text_label(SET_EFFECT_ORDER) == text_label(SET_RENDERER) + 1 + k_settings[SET_RENDERER].count);
+    assert(GAME_TEXT_RESTART == text_label(SET_EFFECT_ORDER) + 1 + k_settings[SET_EFFECT_ORDER].count && GAME_TEXT_BLANK < 256);
+    /* Video Options' rows: Renderer, then every setting before Mouse look once, Effect order after Heat haze. */
+    {
+        int row, seen[SETTING_COUNT] = {0};
+        for (row = 0; row < VIDEO_ROWS; row++) seen[video_row_setting(row)]++;
+        for (row = 0; row < SETTING_COUNT; row++)
+            assert(seen[row] == (row < SET_MOUSE_LOOK || row == SET_RENDERER || row == SET_EFFECT_ORDER));
+        for (row = 0; video_row_setting(row) != SET_HEAT_HAZE; row++) {}
+        assert(video_row_setting(0) == SET_RENDERER && video_row_setting(row + 1) == SET_EFFECT_ORDER);
+    }
     assert(k_settings[SET_RESAMPLING].count == 2 && k_settings[SET_RESAMPLING].fallback == 0);
     assert(value_index(SET_RESAMPLING, "standard") == 0 && value_index(SET_RESAMPLING, "High") == 1);
     assert(SET_RESAMPLING >= SETTINGS_ROWS_END && strlen(k_settings[SET_RESAMPLING].label) <= 15);
