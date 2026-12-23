@@ -93,6 +93,89 @@ static void test_lock_handoff(MCPXAPUState *d, uint16_t v)
     puts("PASS: voice updates wait for their own slice; other voices remain independent");
 }
 
+/* The title locks a sound that is playing to move it, and a frame comes round
+ * meanwhile. The mixer has to wait: leaving the voice out for that frame is a
+ * hole in the sound, a click at each end of it (issue #51). */
+static DWORD WINAPI unlock_worker(LPVOID parameter)
+{
+    LockWorker *worker = parameter;
+    WaitForSingleObject(worker->entered, 2000);
+    Sleep(5);
+    voice_lock(worker->d, worker->v, false);
+    return 0;
+}
+
+static void test_no_gap_while_locked(MCPXAPUState *d, uint16_t v)
+{
+    static float expected[24][NUM_SAMPLES_PER_FRAME], heard[24][NUM_SAMPLES_PER_FRAME];
+    float bins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
+    for (int pass = 0; pass < 2; pass++) {
+        setup(d, v, 4096, 1);
+        for (unsigned frame = 0; frame < 24; frame++) {
+            LockWorker worker = {d, v, NULL, NULL};
+            HANDLE thread = NULL;
+            if (pass && frame >= 8 && !(frame % 4)) {
+                worker.entered = CreateEventA(NULL, TRUE, FALSE, NULL);
+                thread = CreateThread(NULL, 0, unlock_worker, &worker, 0, NULL);
+                assert(thread);
+                voice_lock(d, v, true);
+                SetEvent(worker.entered);
+            }
+            memset(bins, 0, sizeof bins);
+            mcpx_apu_vp_frame(d, bins);
+            memcpy((pass ? heard : expected)[frame], bins[0], sizeof bins[0]);
+            if (thread) {
+                assert(WaitForSingleObject(thread, 2000) == WAIT_OBJECT_0);
+                CloseHandle(thread); CloseHandle(worker.entered);
+            }
+        }
+    }
+    assert(fabsf(expected[20][0]) > 0.1f);
+    if (memcmp(expected, heard, sizeof expected)) {
+        puts("FAIL: a sound dropped out while the game was changing it");
+        exit(1);
+    }
+    puts("PASS: a sound plays on without a gap while the game changes it");
+}
+
+/* A sound placed on one side: that ear hears it louder and first, through the
+ * title's own filters, whose bytes are sign and magnitude (issue #51). */
+static void test_3d_placement(MCPXAPUState *d)
+{
+    const uint16_t v = 5;
+    float bins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME], level[2][NUM_MIXBINS];
+    for (int side = 0; side < 2; side++) {
+        const uint8_t near_ear = 0x60, far_ear = 0x20, small_negative = 0x83;   /* 96, 32, -3 */
+        setup(d, v, 4096, 1);
+        d->regs[NV_PAPU_TVL2D] = 0xFFFF;
+        d->regs[NV_PAPU_TVL3D] = v;
+        for (unsigned i = 0; i < 4096; i++) ((int16_t *)(ram + 0x40000))[i] = 8192;
+        /* front left, back left, front right, back right, as DirectSound has them */
+        fe_method(d, NV1BA0_PIO_SET_HRTF_SUBMIXES, 6 | 8 << 8 | 7 << 16 | 9 << 24);
+        voice_set_mask(d, v, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME2, 0);
+        fe_method(d, NV1BA0_PIO_SET_CURRENT_HRTF_ENTRY, 3);
+        for (unsigned slot = 0; slot < 15; slot++) fe_method(d, NV1BA0_PIO_SET_HRIR + slot * 4, 0);
+        fe_method(d, NV1BA0_PIO_SET_HRIR, (uint32_t)(side ? far_ear : near_ear) | (uint32_t)(side ? near_ear : far_ear) << 8 |
+                                          (uint32_t)small_negative << 16 | (uint32_t)small_negative << 24);
+        fe_method(d, NV1BA0_PIO_SET_HRIR_X, 0);
+        assert(fabsf(d->vp.hrtf.entries[3].hrir[0][1] + 3 / 128.0f) < 1e-6f);
+        d->regs[NV_PAPU_FECV] = v;
+        fe_method(d, NV1BA0_PIO_SET_VOICE_TAR_HRTF, 3);
+        for (unsigned frame = 0; frame < 60; frame++) {
+            memset(bins, 0, sizeof bins);
+            mcpx_apu_vp_frame(d, bins);
+        }
+        for (int b = 0; b < NUM_MIXBINS; b++) level[side][b] = bins[b][NUM_SAMPLES_PER_FRAME - 1];
+    }
+    if (!(level[0][6] > level[0][7] * 2) || !(level[1][7] > level[1][6] * 2) ||
+        fabsf(level[0][6] - level[1][7]) > 1e-4f || fabsf(level[0][7] - level[1][6]) > 1e-4f || !(level[0][7] > 0)) {
+        printf("FAIL: a 3D sound is not placed: left %.4f %.4f, right %.4f %.4f\n",
+               level[0][6], level[0][7], level[1][6], level[1][7]);
+        exit(1);
+    }
+    puts("PASS: a sound at one side is louder in that ear, and filters read as the title wrote them");
+}
+
 #define OVERLAP_SLICES 160
 static void render_overlap(MCPXAPUState *d, int mode, unsigned impact_at,
                            float output[OVERLAP_SLICES][NUM_SAMPLES_PER_FRAME])
@@ -193,6 +276,8 @@ int main(void)
     float bins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME] = {{0}};
     MCPXAPUState *d = calloc(1, sizeof *d);
     assert(d);
+    /* Long enough for a busy machine; the voices left locked below cost it once a frame. */
+    _putenv_s("RECOMP_APU_LOCK_WAIT", "300000");
     g_state = d; mcpx_apu_vp_init(d); mcpx_apu_vp_reset(d);
     test_lock_handoff(d, v);
     setup(d, v, 1024, 1);
@@ -267,6 +352,8 @@ int main(void)
     fe_method(d, NV1BA0_PIO_VOICE_OFF, v);
     assert(!voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE));
     puts("PASS: loops, pause/resume, explicit stop, and resampler restart remain functional");
+    test_no_gap_while_locked(d, v);
+    test_3d_placement(d);
     test_shot_impact_overlap(d);
     test_stale_idle(d);
     for (unsigned voice = 0; voice < MCPX_HW_MAX_VOICES; voice++)

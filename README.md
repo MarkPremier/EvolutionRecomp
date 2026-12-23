@@ -147,7 +147,12 @@ way, which is suspected of dropping such a triangle for a frame (black
 flicker) on some AMD cards.
 
 Audio voice updates synchronize with their own mixer slice: the mixer waits
-while the game has a voice locked for a restart or data change. A one-shot
+while the game has a voice locked for a restart or data change. The game also
+locks a playing sound to move it or set its volume. The mixer used to leave
+such a sound out of that 0.7 ms slice, which clicked, several times a second
+while walking (issue #51); it now plays the other sounds first and then waits
+for the lock, up to 0.5 ms a slice (`RECOMP_APU_LOCK_WAIT`, in microseconds; 0
+is the old way). `RECOMP_APU_DIAG=1` counts the waits. A one-shot
 sound also drains its resampler before being reported finished, preserving
 short effects and the ends of longer samples.
 An idle notification that became stale after a voice restart is rejected
@@ -156,6 +161,14 @@ synchronous servicing before either can unlink the new playback. This
 matters for rapid repeated effects such as pistol shots. Set
 `RECOMP_APU_EVENT_TRACE=1` to log starts, first mixed contributions and stale
 idle notifications while diagnosing audio.
+3D sounds are placed by the game's own filters, one for each ear, with the
+delay between them. The code taken from xemu read the filters' bytes as two's
+complement (they are sign and magnitude, so small negative values became
+nearly full scale), brought both ears to the same loudness, and sent the left
+ear's sound to both sides: every 3D sound was garbled and came from the
+middle (issue #51). They now read as the game wrote them, keep their
+difference in level and go to their own sides. How loud the console plays them
+against 2D sounds is not known; a sound straight ahead is as loud as before.
 The sound is paced by the output queue as well as the clock: the APU thread
 keeps about 43 ms of sound queued for XAudio2 (`RECOMP_APU_QUEUE`, in 5.3 ms
 packets, default 8) and runs above the game's threads. With only the lead
