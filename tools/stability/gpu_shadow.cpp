@@ -1,5 +1,5 @@
 #include <cassert>
-#include "../../../xboxrecomp_fork/src/kernel/nv2a_gpu_d3d11.cpp"
+#include "../../../xboxrecomp_fork/src/kernel/nv2a_gpu.cpp"
 
 extern "C" {
 void (*g_xbox_path_hook)(const char *) = nullptr;

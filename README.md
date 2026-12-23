@@ -77,7 +77,7 @@ CPU-renderer build (about 9 fps on the title screen).
   refresh; `RECOMP_PRESENT=gdi` goes back to the old 640x480 window.
 - On a laptop with two GPUs the game runs on the faster one (the NVIDIA or
   AMD card, not the integrated Intel graphics); `turok_log.txt` names the
-  GPU it used on its `[GPU-D3D11] adapter:` line.
+  GPU it used on its `[GPU] adapter:` line.
 - The game renders above its 640x480: by default at the whole multiple of
   480 lines that covers your monitor's height (3x, 1920x1440, on a 1440p
   screen). `RECOMP_RENDER_SCALE=<n>` sets it (1 to 8, fractions allowed; 1 is
@@ -138,7 +138,7 @@ every draw. Restart the program to retry after fixing the compiler or driver.
 
 On a PC with more than one GPU the game takes the high-performance one;
 `RECOMP_GPU_ADAPTER=<part of its name>` (`AMD`, `Intel`, `RTX`...) takes
-another. The log's `[GPU-D3D11] adapter:` line names the GPU in use, its
+another. The log's `[GPU] adapter:` line names the GPU in use, its
 vendor and device IDs and its driver version -- worth quoting with any
 report of a rendering fault. A pixel's depth is worked out from values that
 every driver interpolates alike, also on triangles it has to clip (the ground
@@ -995,7 +995,7 @@ Useful while debugging:
   seconds. Use it to measure speed: a hitch threshold that most frames
   cross logs a line per frame, and those writes slow the game down
   considerably (a run that measured 40 fps that way ran at over 100)
-- Geometry cache (toolkit, `nv2a_pb_exec.c` / `nv2a_gpu_d3d11.cpp`): every
+- Geometry cache (toolkit, `nv2a_pb_exec.c` / `nv2a_gpu.cpp`): every
   vertex-program draw's vertices were converted to floats and uploaded on
   the GPU-command thread each time, and dense jungle at 4x draw distance
   draws the same plant meshes thousands of times a frame (Chapter 6: that

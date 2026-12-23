@@ -1,7 +1,7 @@
 #include <cassert>
 #include <cmath>
 #include <DirectXPackedVector.h>
-#include "../../../xboxrecomp_fork/src/kernel/nv2a_gpu_d3d11.cpp"
+#include "../../../xboxrecomp_fork/src/kernel/nv2a_gpu.cpp"
 extern "C" {
 void (*g_xbox_path_hook)(const char *) = nullptr;
 int nv2a_pb_exec_batch_spans(float) { assert(false);return 0; }

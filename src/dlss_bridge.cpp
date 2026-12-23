@@ -2,7 +2,7 @@
  * Temporal AA setting's "dlaa" value.
  *
  * Kept out of turok_evolution.exe: the renderer (the toolkit's
- * nv2a_gpu_d3d11.cpp) loads this DLL only when DLSS is chosen, and carries
+ * nv2a_gpu.cpp) loads this DLL only when DLSS is chosen, and carries
  * on with its own TAA when it is missing or the GPU cannot run DLSS. It
  * links NVIDIA's NGX SDK (nvsdk_ngx_d.lib) and needs NVIDIA's runtime,
  * nvngx_dlss.dll, beside the program. Neither is part of this repository:

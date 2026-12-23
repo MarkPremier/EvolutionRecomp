@@ -36,7 +36,7 @@ set(XBOXRECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../xboxrecomp_fork" CACHE PATH
 # The runtime must be MarkPremier/xboxrecomp, branch turok-evolution. The
 # upstream sp00nznet/xboxrecomp clone is only used for its disassembler: built
 # against, the game boots but has static for sound, no input and broken 3D.
-if(NOT EXISTS "${XBOXRECOMP_DIR}/src/kernel/nv2a_gpu_d3d11.cpp")
+if(NOT EXISTS "${XBOXRECOMP_DIR}/src/kernel/nv2a_gpu.cpp")
     message(FATAL_ERROR
         "XBOXRECOMP_DIR (${XBOXRECOMP_DIR}) is not the turok-evolution toolkit.
 "

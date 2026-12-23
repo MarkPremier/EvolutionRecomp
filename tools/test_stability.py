@@ -165,15 +165,12 @@ def main():
     compiler = shutil.which("cl.exe", path=environment.get("PATH"))
     if not compiler:
         raise SystemExit("MSVC cl.exe was not found; install Desktop development with C++.")
-    # The tests that include the renderer (nv2a_gpu_d3d11.cpp) need what it
-    # calls: the Direct3D 12 layer, and the Vulkan layer's stand-in, so that
-    # they build without Vulkan-Headers and DXC.
+    # The tests that include the renderer (nv2a_gpu.cpp) need what it
+    # calls: its Direct3D 11 and 12 backends, and the Vulkan one's stand-in, so
+    # that they build without Vulkan-Headers and DXC.
     kernel = root.parent / "xboxrecomp_fork/src/kernel"
-    renderer = [str(kernel / "d3d12" / f"nv2a_d3d12_{part}.cpp") for part in ("device", "context", "swapchain")]
-    renderer.append(str(kernel / "nv2a_gfx_d3d11.cpp"))   # the renderer's Direct3D 11 backend
-    renderer.append(str(kernel / "nv2a_gfx_d3d12.cpp"))   # ... and its Direct3D 12 one
-    renderer.append(str(kernel / "d3d12" / "nv2a_d3d12_engine.cpp"))
-    renderer.append(str(kernel / "vulkan/nv2a_vulkan_none.cpp"))
+    renderer = [str(kernel / part) for part in ("nv2a_gfx_d3d11.cpp", "nv2a_gfx_d3d12.cpp",
+                                                "d3d12/nv2a_d3d12_engine.cpp", "vulkan/nv2a_vulkan_none.cpp")]
     graphics = ["d3d11.lib", "d3d12.lib", "dxgi.lib", "d3dcompiler.lib", "user32.lib"]
     for name, libraries in (
         ("game_fixes.c", []),
