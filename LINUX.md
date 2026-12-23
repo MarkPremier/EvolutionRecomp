@@ -3,22 +3,20 @@
 This `linux-native` branch builds Turok: Evolution as a native Linux program,
 separate from the Windows release (whose instructions and figures are in
 README.md; Windows code paths are unchanged here). It uses the fork's
-renderer, either its Direct3D 11 backend through DXVK-native (the default,
-with vkd3d-shader to compile its shaders) or its own Vulkan backend (with
-Microsoft's DirectX Shader Compiler), SDL2 for the window, sound and input,
-and the DSP56300 audio engine.
+renderer on its own Vulkan backend (with Microsoft's DirectX Shader Compiler),
+SDL2 for the window, sound and input, and the DSP56300 audio engine.
 
 Status: plays through menus, saves and levels, with the enhanced Options menu
 (Video Options, PC Controls, PC Settings, Sound's Resampling) and disc image
 import. On the development laptop (Ryzen 5 with integrated Radeon graphics)
 the Chapter 1 jungle holds the 60 fps cap at 480p with the menu's default
-enhancements (about 170 fps uncapped).
+enhancements (about 130 to 190 fps uncapped).
 
 ## Playing a release
 
 Linux releases are tagged `linux-v*` on GitHub, as pre-releases beside the
 Windows ones. Needs a 64-bit Linux with glibc 2.38 or newer (Ubuntu 24.04,
-Fedora 39, Debian 13 or later), a Vulkan driver (Mesa RADV/ANV, or NVIDIA),
+Fedora 39, Debian 13 or later), a Vulkan 1.3 driver (Mesa RADV/ANV, or NVIDIA),
 SDL2 and OpenSSL 3. On Ubuntu or Debian:
 
 ```sh
@@ -98,22 +96,19 @@ the XBE, not kept in the repository). Packages (Ubuntu 24.04):
 
 ```sh
 sudo apt install build-essential cmake pkg-config libsdl2-dev libssl-dev \
-    libvulkan-dev spirv-headers meson ninja-build glslang-tools bison flex libjson-perl patch python3
+    libvulkan-dev spirv-headers meson ninja-build glslang-tools python3
 ```
 
-Build DXVK-native (v3.2) and vkd3d 1.19 into a local prefix, then the game.
-For the Vulkan renderer, extract Microsoft's Linux release of DirectX Shader
-Compiler v1.8.2505.1 (`linux_dxc_2025_07_14.x86_64.tar.gz`) into `../deps/dxc`
-first; without it the game is built with DXVK alone.
+The renderer draws on Vulkan. Extract Microsoft's Linux release of DirectX
+Shader Compiler v1.8.2505.1 (`linux_dxc_2025_07_14.x86_64.tar.gz`), which
+compiles its shaders, into `../deps/dxc`. The shared renderer is written in
+Direct3D's types, so the build also needs DXVK-native's (v3.2) headers; none
+of its libraries is linked or shipped.
 
 ```sh
 PREFIX=$PWD/../deps/native
 meson setup ../deps/build-dxvk ../deps/dxvk --buildtype release --prefix "$PREFIX"
 ninja -C ../deps/build-dxvk install
-patch -d ../deps/vkd3d-release-1.19 -p1 < tools/vkd3d-1.19-conservative-depth.patch
-(mkdir -p ../deps/build-vkd3d && cd ../deps/build-vkd3d && \
- ../vkd3d-release-1.19/configure --prefix="$PREFIX" --disable-tests --disable-demos \
-     --without-opengl --without-xcb --without-spirv-tools && make -j6 install)
 export PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig:$PREFIX/lib/x86_64-linux-gnu/pkgconfig
 # Use the recompiler's Python environment (requires capstone).
 python3 tools/generate_native.py "/path/to/Turok - Evolution (USA)/default.xbe"
@@ -122,12 +117,8 @@ cmake --build build/linux-native --parallel 6
 python3 tools/run_linux.py "/path/to/Turok - Evolution (USA)"
 ```
 
-Apply the vkd3d patch once before building the compiler. It lets the renderer
-reject hidden pixels earlier in supported draws, such as layered foliage.
-The game detects support at runtime and also works with an unpatched compiler.
-
 `tools/package_linux.sh <version>` builds a release tarball (binary, the
-DXVK, vkd3d and DXC libraries beside it in `lib/`, launcher and licenses).
+DXC library beside it in `lib/`, launcher and licenses).
 It requires all 104 native function lifts. These are regenerated from your
 USA XBE, like the ordinary guest C, and are excluded from git. Set
 `RECOMP_NATIVE_LIFTED=0` to compare against the ordinary generated functions
@@ -194,11 +185,9 @@ Windows file; `RECOMP_SETTINGS_INI` names another). Resolution starts at 480p
 on Linux; raise it on a stronger GPU. The menu pages are made at start-up from
 your disc into the Linux disc view's `patch0.tre`.
 
-Video Options > Renderer chooses between `dxvk` (the default) and `vulkan`,
-the game's own Vulkan renderer, from the next start. The Vulkan one is new on
-Linux and needs a Vulkan 1.3 driver; the game starts on DXVK where it cannot
-start. `RECOMP_RENDERER=vulkan` (or `d3d11`, for DXVK) overrides the menu, and
-the `[GPU]` lines of `turok_linux.log` say which is in use.
+The Linux build always draws with the game's own Vulkan renderer, so Video
+Options has no Renderer row as on Windows. If Vulkan cannot start, the game
+stops and the `[VULKAN]` and `[GPU]` lines of `turok_linux.log` say why.
 
 Sound Options > Audio out takes effect at the next start. Linux supports
 stereo, mono and 5.1/7.1 PCM. Surround falls back to a layout that SDL can
@@ -213,7 +202,6 @@ them in front of the launch command, for example
 | Variable | Effect |
 |----------|--------|
 | `RECOMP_RENDER_SCALE=<n>` | Internal resolution multiple, overriding Video Options > Resolution (1 is 480p) |
-| `RECOMP_RENDERER=<name>` | `vulkan` for the game's own Vulkan renderer, `d3d11` for DXVK, overriding Video Options > Renderer |
 | `RECOMP_GPU_ADAPTER=<name>` | The GPU with that in its name, for a computer with several |
 | `RECOMP_FPS_CAP=0` | No 60 fps cap (`=<hz>` for a fixed rate) |
 | `RECOMP_APU_RESAMPLE=high` | Higher quality sound resampling, overriding Sound Options > Resampling (about three times the audio CPU) |

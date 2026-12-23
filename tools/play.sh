@@ -140,6 +140,9 @@ started=$SECONDS
 python3 "$here/run_linux.py" --executable "$here/turok_evolution" "$disc" "$@"
 status=$?
 echo "exit status $status"
+# No Vulkan, and nothing else to draw with: the game says why and stops.
+reason="$(sed -n 's/^\[GPU\] \(Vulkan could not start: .*\)/\1/p' "$log" | tail -n 1)"
+[ "$status" -eq 0 ] || [ -z "$reason" ] || fail "$reason"
 # A quick non-zero exit is a start-up failure: show the tail of the log.
 # Not when it was stopped on purpose (SIGTERM from Steam, or Ctrl+C).
 if [ "$status" -ne 0 ] && [ "$status" -ne 143 ] && [ "$status" -ne 130 ] &&

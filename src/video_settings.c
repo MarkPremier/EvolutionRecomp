@@ -104,14 +104,14 @@ typedef struct VideoSetting {
 /* Renderer: the graphics API the game is drawn through, read at start-up (the
  * device is made once). Each draws the same picture; where the chosen one
  * cannot start, the toolkit starts Direct3D 11 (RECOMP_RENDERER, which wins
- * over this when set by hand: nv2a_gpu_available). Linux has the Direct3D 11
- * one, which DXVK runs on Vulkan, and Vulkan itself. */
+ * over this when set by hand: nv2a_gpu_available). Linux has Vulkan alone, so
+ * its Video Options has no Renderer row (VIDEO_ROWS). */
 #ifdef _WIN32
 static const char *const k_renderers[] = {"dx11", "dx12", "vulkan"};
 static const char *const k_renderer_names[] = {"d3d11", "d3d12", "vulkan"};
 #else
-static const char *const k_renderers[] = {"dxvk", "vulkan"};
-static const char *const k_renderer_names[] = {"d3d11", "vulkan"};
+static const char *const k_renderers[] = {"vulkan"};
+static const char *const k_renderer_names[] = {"vulkan"};
 #endif
 /* "auto" is the monitor's own lines (the toolkit's automatic_render_scale).
  * 720p, a 720p laptop's own, without the shrinking 960p takes (issue #37). */
@@ -1256,12 +1256,19 @@ typedef struct PageRow {
  * Video.hst's items). */
 #define VIDEO_STEP  2.8f
 #define VIDEO_SHOWN 10
+#ifdef _WIN32
 #define VIDEO_ROWS  (SET_MOUSE_LOOK + 2)
+#else
+#define VIDEO_ROWS  (SET_MOUSE_LOOK + 1)   /* no Renderer: Vulkan alone */
+#endif
 /* Video Options' rows top to bottom: Renderer, then the settings up to Mouse
  * look with Effect order under Heat haze (both added later, so at the end of
  * Video.hst). */
 static int video_row_setting(int row)
 {
+#ifndef _WIN32
+    row++;   /* Renderer's, left out */
+#endif
     if (!row) return SET_RENDERER;
     if (row == SET_HEAT_HAZE + 2) return SET_EFFECT_ORDER;
     return row <= SET_HEAT_HAZE + 1 ? row - 1 : row - 2;
@@ -2040,7 +2047,11 @@ static int edit_video_screen(Node *screen, const char *unused)
         page.rows[s].item = setting + 1;
     }
     if (!make_page(screen, &page)) return 0;
+#ifdef _WIN32
     add_restart_note(screen);
+#else
+    (void)add_restart_note;   /* Renderer's note: no such row */
+#endif
     return 1;
 }
 
