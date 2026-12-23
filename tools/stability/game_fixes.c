@@ -15,6 +15,7 @@ static int keep;
 static uint32_t manager = 0x10000u;
 static unsigned killed;
 static void video_settings_draw_menu_widget(void) {}
+static void sound_reach_sub_0003B210(void) {}
 
 #include "game_overrides_under_test.inc"
 #include "effect_part_generated.inc"

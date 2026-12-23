@@ -571,6 +571,30 @@ static void install_crash_log(void)
     SetUnhandledExceptionFilter(on_unhandled);
 }
 
+/* The graphics driver stopped and was reset, or was updated under the game:
+ * nothing more can be drawn. The program quit without a word, or stood on its
+ * last frame (issue #44). What the title was saving goes on being written
+ * while the message is up. */
+extern void nv2a_gpu_set_lost_handler(void (*handler)(const char *why));
+
+static void on_graphics_lost(const char *why)
+{
+    char text[900];
+    ClipCursor(NULL);
+    fprintf(stderr, "[FATAL] graphics device lost: %s; closing after a message\n", why);
+    fflush(stderr);
+    snprintf(text, sizeof text,
+             "The game has to close: the graphics driver stopped working.\n\n(%s)\n\n"
+             "Your saved games are not affected. You can start the game again.\n\n"
+             "If it keeps happening, try updating the graphics driver, or another Renderer in Game Options. "
+             "To report it, send the game's log (turok_log.txt, beside the program).", why);
+    MessageBoxA(NULL, text, "Turok: Evolution", MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
+    fprintf(stderr, "[FATAL] closed\n");
+    fflush(NULL);
+    /* Not ExitProcess: the driver's own shutdown can wait on the lost device for ever. */
+    TerminateProcess(GetCurrentProcess(), 4);
+}
+
 /* ── WinMain ───────────────────────────────────────────────── */
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
@@ -812,6 +836,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
      * supertrees, made from the game's own menus before the title mounts its
      * archives, and the thread that applies the page's settings. */
     video_settings_start(s_game_dir);
+    nv2a_gpu_set_lost_handler(on_graphics_lost);
 
     /* Step 6: Initialize stack */
     g_esp = XBOX_STACK_TOP;

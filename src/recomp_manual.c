@@ -2919,14 +2919,19 @@ static int wildlife_vtable(uint32_t table)
            table == 0x0021BAF0u;    /* GroupAnimalAI */
 }
 
+static int updates_while_drawn(uint32_t actor, uint32_t table)
+{
+    return *(uint8_t *)((uintptr_t)(actor + 0x53u) + g_xbox_mem_offset) &&
+        (table == 0x001FCFB8u || table == 0x00210450u || table == 0x002255F0u || /* Pickup, TurokPickup, MPPickup */
+         wildlife_vtable(table));
+}
+
 void sub_0003B110(void)
 {
     float scale = video_settings_draw_distance(), reach;
     uint32_t actor = TUROK_MEM32(g_esp + 4u), bits, table = actor ? TUROK_MEM32(actor) : 0;
     int drawn = actor && *(uint8_t *)((uintptr_t)(actor + 0x53u) + g_xbox_mem_offset);
-    int visible_always = drawn &&
-        (table == 0x001FCFB8u || table == 0x00210450u || table == 0x002255F0u || /* Pickup, TurokPickup, MPPickup */
-         wildlife_vtable(table));
+    int visible_always = drawn && updates_while_drawn(actor, table);
 
     if (!visible_always && (scale == 1.0f || table != FLYING_INDIGENOUS_AI_VTABLE ||
         TUROK_MEM32(actor + 0x7F8u) != 3u)) {
@@ -2955,6 +2960,135 @@ void sub_0003B110(void)
     memcpy((void *)((uintptr_t)(actor + 0x1D0u) + g_xbox_mem_offset), &reach, 4);
     sub_0003B110_gen();
     TUROK_MEM32(actor + 0x1D0u) = bits;
+}
+
+/* ── Placed looping sounds (sub_0003B210) ── RECOMP_SOUND_REACH=0 ──
+ *
+ * thiscall (the actor): whether it updates this frame. A level's waterfalls,
+ * rivers and machines are NullActors whose link plays a looping sound when
+ * they first update, and whose update also silences it past the sound's own
+ * range (DV). A few also have an AU_D shorter than that range -- Chapter 4
+ * Level 2's waterfall updates within 15 units but carries 120 -- so it was
+ * silent until 15 units away, came on at full volume, and once the player
+ * left was never silenced again (issue #32; the Xbox's own data and code).
+ * Such an actor updates out to its sound's range, and while its sound is
+ * playing, so the sound comes in and goes out with distance as it does for
+ * the same waterfalls in Chapter 1, which have no AU_D. */
+#define NULL_ACTOR_VTABLE       0x00225808u
+#define PLAY_SOUND_EVENT_VTABLE 0x00204B9Cu
+#define SOUND_PLAYING           1u   /* a sound record's +0x11 */
+
+/* The furthest range of the looping sounds the actor's own links play; 0
+ * without one. */
+static int32_t looping_sound_range(uint32_t actor)
+{
+    uint32_t links = TUROK_MEM32(actor + 0x1C0u), at, end;
+    int32_t range = 0;
+    if (!links) return 0;
+    for (at = TUROK_MEM32(links + 4u), end = TUROK_MEM32(links + 8u); at < end; at += 4u) {
+        uint32_t link = TUROK_MEM32(at), event = TUROK_MEM32(link + 0xCu), last = TUROK_MEM32(link + 0x10u);
+        for (; event < last; event += 4u) {
+            uint32_t play = TUROK_MEM32(event);
+            if (TUROK_MEM32(play) != PLAY_SOUND_EVENT_VTABLE) continue;
+            if (!(TUROK_MEM32(play + 0x2Cu) & 1u) || !(TUROK_MEM32(play + 0x28u) & 8u)) continue; /* play, loop */
+            if ((int32_t)TUROK_MEM32(play + 0x68u) > range) range = (int32_t)TUROK_MEM32(play + 0x68u);
+        }
+    }
+    return range;
+}
+
+static int looping_sound_playing(uint32_t actor)
+{
+    uint32_t sounds = TUROK_MEM32(actor + 0x1E0u), at, end;
+    if (!sounds) return 0;
+    for (at = TUROK_MEM32(sounds), end = TUROK_MEM32(sounds + 4u); at < end; at += 0x34u)
+        if (((TUROK_MEM32(at + 0x10u) >> 8) & 0xFFu) == SOUND_PLAYING && (TUROK_MEM32(at + 0x14u) & 0xFFu)) return 1;
+    return 0;
+}
+
+extern void sub_0003B210(void);
+
+/* RECOMP_UPDATE_TRACE: where a far flyer is in the view (its offset right and
+ * up over its depth, from the camera's matrix), how far off, where it is, and
+ * whether the game lets it update. */
+extern void sub_00052010(void);
+extern void sub_00100B00(void);
+static void update_trace(uint32_t actor, uint32_t table, uint32_t updates)
+{
+    static unsigned long last;
+    static int left;
+    unsigned long now = (unsigned long)clock();
+    uint32_t eax = g_eax, ecx = g_ecx, edx = g_edx, view, front, axis;
+    float d[3], along[3];
+    int k;
+    if (now - last >= 250) { last = now; left = 200; }
+    if (left <= 0 || guest_float(actor + 0x1D0u) != 150.0f) return;
+    left--;
+    g_ecx = TUROK_MEM32(actor + 0x48u);
+    g_esp -= 4; TUROK_MEM32(g_esp) = 0;
+    g_esp -= 4; TUROK_MEM32(g_esp) = 0;
+    sub_00052010();
+    view = g_eax;
+    if (!view) { g_eax = eax; g_ecx = ecx; g_edx = edx; return; }
+    g_esp -= 4; TUROK_MEM32(g_esp) = actor;
+    g_esp -= 4; TUROK_MEM32(g_esp) = view;
+    g_esp -= 4; TUROK_MEM32(g_esp) = 0;
+    sub_00100B00();   /* cdecl: in front of the camera, as the game judges it */
+    g_esp += 8;
+    front = g_eax;
+    g_eax = eax; g_ecx = ecx; g_edx = edx;
+    for (k = 0; k < 3; k++) d[k] = guest_float(actor + 0x38u + 4u * k) - guest_float(view + 0x38u + 4u * k);
+    for (k = 0; k < 3; k++) {   /* right, up, forward */
+        axis = view + 0x234u + 0x18u + 16u * k;
+        along[k] = d[0] * guest_float(axis) + d[1] * guest_float(axis + 4u) + d[2] * guest_float(axis + 8u);
+    }
+    fprintf(stderr, "[UPDATE] %06X %08X %s: %.1f away, right %.2f up %.2f forward %.2f, drawn %u front %u, t %lu pos %.3f %.3f %.3f, looking %.2f %.2f %.2f\n",
+            table, actor, updates ? "updates" : "held", sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), along[0], along[1], along[2],
+            (TUROK_MEM32(actor + 0x50u) >> 24) & 0xFFu, front, now,
+            guest_float(actor + 0x38u), guest_float(actor + 0x3Cu), guest_float(actor + 0x40u),
+            guest_float(view + 0x26Cu), guest_float(view + 0x270u), guest_float(view + 0x274u));
+}
+
+/* The gate's second half is the game's own say (sub_00100C90): an actor more
+ * than 60 units from the camera -- nearer in thick fog -- updates only while
+ * in front of it, and "in front" is by compass direction alone
+ * (sub_00100B00). Look up and the top of the screen is behind you by that
+ * measure, so far birds up there hung frozen until looked at directly. The
+ * kinds sub_0003B110 lets update at any distance while drawn pass this too.
+ * RECOMP_UPDATE_FAR=0 keeps the original; RECOMP_UPDATE_TRACE=1 logs the far
+ * flyers (AU_D 150) four times a second, "held" being the game's answer. */
+static void far_update(uint32_t actor)
+{
+    static int on = -1, trace;
+    uint32_t table = TUROK_MEM32(actor);
+    if (on < 0) {
+        const char *text = getenv("RECOMP_UPDATE_FAR");
+        on = !text || atoi(text) != 0;
+        trace = getenv("RECOMP_UPDATE_TRACE") != NULL;
+    }
+    if (trace && wildlife_vtable(table)) update_trace(actor, table, g_eax);
+    if (on && !g_eax && updates_while_drawn(actor, table)) g_eax = 1;
+}
+
+static void sound_reach_sub_0003B210(void)
+{
+    static int on = -1;
+    uint32_t actor = g_ecx, bits;
+    float reach, range;
+    if (on < 0) { const char *text = getenv("RECOMP_SOUND_REACH"); on = !text || atoi(text) != 0; }
+    if (on && TUROK_MEM32(actor) == NULL_ACTOR_VTABLE) {
+        bits = TUROK_MEM32(actor + 0x1D0u);
+        memcpy(&reach, &bits, 4);
+        if (reach > 0.0f && (range = (float)looping_sound_range(actor)) > reach) {
+            if (looping_sound_playing(actor)) range = 0.0f; /* always */
+            memcpy((void *)((uintptr_t)(actor + 0x1D0u) + g_xbox_mem_offset), &range, 4);
+            sub_0003B210();
+            TUROK_MEM32(actor + 0x1D0u) = bits;
+            return;
+        }
+    }
+    sub_0003B210();
+    far_update(actor);
 }
 
 /* ── Stick response curve (sub_00142280) ───────────────────────
@@ -3171,6 +3305,7 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
      * if (xbox_va == 0x000ABCDE) return fixed_sub_000ABCDE;
      */
 
+    if (xbox_va == 0x0003B210u) return sound_reach_sub_0003B210;
     if (xbox_va == 0x0004E1A0u) return video_settings_draw_menu_widget;
     return (recomp_func_t)0;
 }

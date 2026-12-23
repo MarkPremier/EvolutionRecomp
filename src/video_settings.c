@@ -3078,12 +3078,14 @@ static void dxt3_decode(const uint8_t *data, int width, int height, uint32_t *ou
         }
 }
 
-/* `side` x `side` DXT3 from the archives (a .tgax: 64-byte header, then the levels). */
+/* `side` x `side` DXT3 from the archives (a .tgax: a header, 64 bytes for these
+ * sizes and 80 for a scope's 256, then the levels). */
 static int load_crosshair_file(Trees *trees, const char *path, int side, uint32_t *out)
 {
+    const size_t header = side >= 256 ? 80 : 64;
     Buffer file = {0};
-    int ok = trees_read(trees, path, &file) && file.size >= 64 + (size_t)side * side;
-    if (ok) dxt3_decode(file.data + 64, side, side, out);
+    int ok = trees_read(trees, path, &file) && file.size >= header + (size_t)side * side;
+    if (ok) dxt3_decode(file.data + header, side, side, out);
     free(file.data);
     return ok;
 }
@@ -3233,11 +3235,68 @@ static void apply_crosshair(void)
         nv2a_gpu_set_texture_override(ROCKET_RETICLE_HASH, image, CROSSHAIR_CANVAS, CROSSHAIR_CANVAS, levels);
 }
 
+/* ── Scopes in widescreen ── RECOMP_WIDE_SCOPE=0 for the stretched ones.
+ * The sniper pistol's scope and the tek bow's are pictures drawn over the
+ * whole screen, made for 4:3: a round view in black. A 2D draw that reaches
+ * both sides of a wide screen is left spanning it (fades, the damage flash),
+ * which pulled the round view into an oval. Each is drawn from a wide copy
+ * instead: the game's picture at its 4:3 shape in the middle, black beside
+ * it. The copy depends on the chosen aspect alone, so it is made once. */
+#define SCOPE_SIDE 256   /* DXT3 */
+#define SCOPE_WIDE 1024
+#define SCOPE_HIGH 512
+static const struct { uint64_t hash; const char *path; } k_scopes[] = {
+    {0x517D9416F4268B99ull, "data\\textures\\onscreengraphics\\weapons\\sniper\\osg_dl_sniperview.tgax"},
+    {0xC660B80E4148D4F0ull, "data\\textures\\onscreengraphics\\weapons\\sniper\\osg_sb_tekbowview.tgax"},
+};
+static uint32_t *s_scopes[COUNT(k_scopes)];   /* BGRA, the top level */
+
+static void load_scopes(const char *game_dir)
+{
+    Trees trees;
+    int i;
+    if (trees_open(&trees, game_dir))
+        for (i = 0; i < COUNT(k_scopes); i++) {
+            uint32_t *image = (uint32_t *)malloc(SCOPE_SIDE * SCOPE_SIDE * sizeof *image);
+            if (!image || !load_crosshair_file(&trees, k_scopes[i].path, SCOPE_SIDE, image)) {
+                free(image);
+                continue;
+            }
+            s_scopes[i] = image;
+        }
+    trees_close(&trees);
+}
+
+static void apply_scopes(void)
+{
+    const char *value = getenv("RECOMP_WIDE_SCOPE");
+    float wide = aspect_ratio() * 3 / 4;
+    uint32_t *image = wide > 1.001f && !(value && *value == '0') ?
+        (uint32_t *)malloc(SCOPE_WIDE * SCOPE_HIGH * sizeof *image) : NULL;
+    int i, x, y;
+    for (i = 0; i < COUNT(k_scopes); i++) {
+        if (!image || !s_scopes[i]) {
+            nv2a_gpu_set_texture_override(k_scopes[i].hash, NULL, 0, 0, 0);
+            continue;
+        }
+        for (y = 0; y < SCOPE_HIGH; y++)
+            for (x = 0; x < SCOPE_WIDE; x++) {
+                float u = 0.5f + ((x + 0.5f) / SCOPE_WIDE - 0.5f) * wide, v = (y + 0.5f) / SCOPE_HIGH;
+                const float texel = 0.5f / SCOPE_SIDE;   /* the outer half texels, as the clamp drew them */
+                image[y * SCOPE_WIDE + x] = u < 0 || u > 1 ? 0xFF000000u :
+                    crosshair_sample(s_scopes[i], SCOPE_SIDE, fminf(fmaxf(u, texel), 1 - texel),
+                                     fminf(fmaxf(v, texel), 1 - texel));
+            }
+        nv2a_gpu_set_texture_override(k_scopes[i].hash, image, SCOPE_WIDE, SCOPE_HIGH, 1);
+    }
+    free(image);
+}
+
 static void apply_setting(int setting)
 {
     switch (setting) {
     case SET_RESOLUTION: nv2a_gpu_set_render_scale(k_resolution_scales[s_values[SET_RESOLUTION]]); break;
-    case SET_ASPECT: apply_aspect(); xbox_FramebufferSetWindowAspect(aspect_ratio()); break;
+    case SET_ASPECT: apply_aspect(); apply_scopes(); xbox_FramebufferSetWindowAspect(aspect_ratio()); break;
     case SET_CUTSCENES:
     case SET_MENUS: apply_aspect(); break;
     case SET_DISPLAY: xbox_FramebufferSetFullscreen(s_values[SET_DISPLAY]); break;
@@ -4482,6 +4541,8 @@ void video_settings_start(const char *game_dir)
     load_pc_icons();
     load_pc_cursor();
     load_crosshairs(game_dir);
+    load_scopes(game_dir);
+    apply_scopes();
     apply_crosshair();
     apply_setting(SET_ANISOTROPY);
     apply_setting(SET_MSAA);

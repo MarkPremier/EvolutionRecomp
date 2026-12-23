@@ -27,6 +27,8 @@ void mcpx_apu_ram_copy(uint64_t address, void *destination, uint32_t bytes)
 static void setup(MCPXAPUState *d, uint16_t v, unsigned length, int looping)
 {
     memset(ram, 0, sizeof ram);
+    memset(d->vp.ends, 0, sizeof d->vp.ends);      /* nothing left of an earlier test's sounds */
+    memset(d->vp.tails, 0, sizeof d->vp.tails);
     d->regs[NV_PAPU_VPVADDR] = 0x1000;
     d->regs[NV_PAPU_FENADDR] = 0x20000;
     d->regs[NV_PAPU_VPSGEADDR] = 0x30000;
@@ -174,6 +176,76 @@ static void test_3d_placement(MCPXAPUState *d)
         exit(1);
     }
     puts("PASS: a sound at one side is louder in that ear, and filters read as the title wrote them");
+}
+
+/* The title turns a sound that is playing down to nothing: it goes there over
+ * a block, not in one step, which is a tick. One that starts is at its volume
+ * from its first block, and a steady one is left exactly as it is. */
+static void test_volume_change(MCPXAPUState *d, uint16_t v)
+{
+    float bins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME], last = 0, step = 0, steady;
+    setup(d, v, 4096, 1);
+    for (unsigned frame = 0; frame < 24; frame++) {
+        memset(bins, 0, sizeof bins);
+        mcpx_apu_vp_frame(d, bins);
+        if (!frame && d->vp.filters[v].gain[0] != 1.0f) { puts("FAIL: a sound did not start at its volume"); exit(1); }
+    }
+    steady = last = bins[0][NUM_SAMPLES_PER_FRAME - 1];
+    assert(steady > 0.2f);
+    voice_set_mask(d, v, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME0, 0xFFF);
+    for (unsigned frame = 0; frame < 2; frame++) {
+        memset(bins, 0, sizeof bins);
+        mcpx_apu_vp_frame(d, bins);
+        for (unsigned i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+            step = fmaxf(step, fabsf(bins[0][i] - last));
+            last = bins[0][i];
+        }
+    }
+    if (step > steady / 16 || last != 0.0f) {
+        printf("FAIL: a sound turned down steps by %.4f of %.4f, ending at %.4f\n", step, steady, last);
+        exit(1);
+    }
+    puts("PASS: a sound turned down while it plays goes there smoothly");
+}
+
+/* The title stops a sound mid-wave, starts it again from the top while it
+ * plays, or pauses it: what was heard dies away, it is not cut off. */
+static void test_stopped_sound(MCPXAPUState *d, uint16_t v)
+{
+    static const char *const how[] = {"stopped", "restarted", "paused"};
+    float bins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
+    for (int action = 0; action < 3; action++) {
+        float last = 0, step = 0, steady;
+        setup(d, v, 4096, 1);
+        for (unsigned frame = 0; frame < 24; frame++) {
+            memset(bins, 0, sizeof bins);
+            mcpx_apu_vp_frame(d, bins);
+        }
+        steady = last = bins[0][NUM_SAMPLES_PER_FRAME - 1];
+        if (fabsf(steady - 0.25f) > 1e-3f || d->vp.tails[0] != 0.0f) {
+            printf("FAIL: a sound that plays on is at %.4f, not 0.25\n", steady);
+            exit(1);
+        }
+        if (action == 0) fe_method(d, NV1BA0_PIO_VOICE_OFF, v);
+        else if (action == 1) {
+            memset(ram + 0x40000, 0, 4096 * 2);        /* and it begins with silence */
+            voice_set_mask(d, v, NV_PAVS_VOICE_PAR_OFFSET, NV_PAVS_VOICE_PAR_OFFSET_CBO, 0);
+            voice_reset_filters(d, v);
+        } else fe_method(d, NV1BA0_PIO_VOICE_PAUSE, v | NV1BA0_PIO_VOICE_PAUSE_ACTION);
+        for (unsigned frame = 0; frame < 40; frame++) {
+            memset(bins, 0, sizeof bins);
+            mcpx_apu_vp_frame(d, bins);
+            for (unsigned i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+                step = fmaxf(step, fabsf(bins[0][i] - last));
+                last = bins[0][i];
+            }
+        }
+        if (step > steady / 32 || last != 0.0f || d->vp.tails[0] != 0.0f) {
+            printf("FAIL: a sound that is %s steps by %.4f of %.4f, ending at %.6f\n", how[action], step, steady, last);
+            exit(1);
+        }
+    }
+    puts("PASS: a sound that is stopped, restarted or paused dies away without a click");
 }
 
 #define OVERLAP_SLICES 160
@@ -353,6 +425,8 @@ int main(void)
     assert(!voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE));
     puts("PASS: loops, pause/resume, explicit stop, and resampler restart remain functional");
     test_no_gap_while_locked(d, v);
+    test_volume_change(d, v);
+    test_stopped_sound(d, v);
     test_3d_placement(d);
     test_shot_impact_overlap(d);
     test_stale_idle(d);
