@@ -46,42 +46,201 @@ static const char *const k_names[WHEEL_MAX + 1] = {
 /* turokfont_regular.fnt: sections with a 24-byte header each; the second, at
  * 100, the 176 characters' widths and heights in pixels and the third, after
  * it, their corners in the texture (left, top, right, bottom, 0 to 1).
- * Codes are ASCII up to 127. */
+ * Codes are ASCII up to 127, then the accented letters (k_accented). */
 #define FNT_SIZES   100
 #define FNT_GLYPHS  176
 #define FNT_CORNERS (FNT_SIZES + FNT_GLYPHS * 8)
 #define FNT_LINE    32.0f               /* a character's height in pixels */
+#define PLAIN_LINE  18.0f               /* and in the plain font */
 
-typedef struct Glyph { float width, left, top, right, bottom; } Glyph;
-static Glyph s_glyphs[128];
-static int s_font;
+typedef struct Glyph { float width, height, left, top, right, bottom, drop; } Glyph;
+static Glyph s_glyphs[FNT_GLYPHS], s_plain[FNT_GLYPHS];
+static int s_font, s_plain_font;
 static uint32_t s_pictures;             /* by ID: shown by its picture */
 /* The part of its place that is drawn on, and its outline: the furthest pixels
  * in OUTLINE directions, from that part's middle (right, down). */
 #define OUTLINE 16
 static struct { int left, top, right, bottom; float outline[OUTLINE][2]; } s_drawn[WHEEL_MAX + 1];
 
-int weapon_wheel_font(uint32_t *atlas, const uint8_t *fnt, size_t size)
+/* A .fnt's characters, their corners in the atlas: the texture is there at
+ * (0, top), `width` x `height`. 0 if they are not as expected. */
+static int read_glyphs(Glyph *glyphs, const uint8_t *fnt, size_t size, float top, float width, float height)
 {
-    int c, x, y;
-    s_font = 0;
+    int c;
     if (size < FNT_CORNERS + FNT_GLYPHS * 16) return 0;
-    for (c = 32; c < 128; c++) {
+    for (c = 32; c < FNT_GLYPHS; c++) {
         float wide[2], corner[4];
         memcpy(wide, fnt + FNT_SIZES + c * 8, sizeof wide);
         memcpy(corner, fnt + FNT_CORNERS + c * 16, sizeof corner);
         if (!(wide[0] > 0.0f && wide[0] <= 64.0f && corner[0] >= 0.0f && corner[1] >= 0.0f &&
               corner[2] <= 1.0f && corner[3] <= 1.0f && corner[2] >= corner[0] && corner[3] >= corner[1])) return 0;
-        s_glyphs[c].width = wide[0];
-        s_glyphs[c].left = corner[0] * WHEEL_FONT_WIDTH / WHEEL_ATLAS_WIDTH;
-        s_glyphs[c].top = corner[1] * WHEEL_FONT_HEIGHT / WHEEL_ATLAS_HEIGHT;
-        s_glyphs[c].right = corner[2] * WHEEL_FONT_WIDTH / WHEEL_ATLAS_WIDTH;
-        s_glyphs[c].bottom = corner[3] * WHEEL_FONT_HEIGHT / WHEEL_ATLAS_HEIGHT;
+        glyphs[c].width = wide[0];
+        glyphs[c].height = wide[1];
+        glyphs[c].drop = 0;
+        glyphs[c].left = corner[0] * width / WHEEL_ATLAS_WIDTH;
+        glyphs[c].top = (top + corner[1] * height) / WHEEL_ATLAS_HEIGHT;
+        glyphs[c].right = corner[2] * width / WHEEL_ATLAS_WIDTH;
+        glyphs[c].bottom = (top + corner[3] * height) / WHEEL_ATLAS_HEIGHT;
     }
+    return 1;
+}
+
+int weapon_wheel_font(uint32_t *atlas, const uint8_t *fnt, size_t size)
+{
+    int x, y;
+    s_font = 0;
+    if (!read_glyphs(s_glyphs, fnt, size, 0, WHEEL_FONT_WIDTH, WHEEL_FONT_HEIGHT)) return 0;
     /* The texture's last corner is clear of characters. */
     for (y = WHEEL_FONT_HEIGHT - 8; y < WHEEL_FONT_HEIGHT; y++)
         for (x = WHEEL_FONT_WIDTH - 8; x < WHEEL_FONT_WIDTH; x++) atlas[y * WHEEL_ATLAS_WIDTH + x] = 0xFFFFFFFFu;
     s_font = 1;
+    return 1;
+}
+
+static float step_between(float from, float to, float x)
+{
+    x = (x - from) / (to - from);
+    x = x < 0 ? 0 : x > 1 ? 1 : x;
+    return x * x * (3 - 2 * x);
+}
+
+/* The font's codes for U+00A0 to U+00FF, 0 for what it lacks: a letter then
+ * goes without its accent (k_bare). Its own table is a changed CP437. The last
+ * few signs of ASCII, which no text has, are where join_letters puts letters
+ * the font lacks. */
+#define E_CIRCUMFLEX '#'
+#define C_CEDILLA    '@'
+#define E_DIAERESIS  '~'
+static const uint8_t k_accented[96] = {
+    [0xA1 - 0xA0] = 173, [0xBF - 0xA0] = 168,
+    [0xC0 - 0xA0] = 167, [0xC1 - 0xA0] = 166, [0xC4 - 0xA0] = 142, [0xC7 - 0xA0] = C_CEDILLA, [0xC8 - 0xA0] = 169,
+    [0xC9 - 0xA0] = 144, [0xCA - 0xA0] = E_CIRCUMFLEX, [0xCC - 0xA0] = 171, [0xCD - 0xA0] = 170, [0xD1 - 0xA0] = 165,
+    [0xD2 - 0xA0] = 158, [0xD3 - 0xA0] = 157, [0xD6 - 0xA0] = 153, [0xD9 - 0xA0] = 156, [0xDA - 0xA0] = 155,
+    [0xDC - 0xA0] = 154, [0xDF - 0xA0] = 175,
+    [0xE0 - 0xA0] = 133, [0xE1 - 0xA0] = 160, [0xE2 - 0xA0] = 131, [0xE4 - 0xA0] = 132, [0xE7 - 0xA0] = 135,
+    [0xE8 - 0xA0] = 138, [0xE9 - 0xA0] = 130, [0xEA - 0xA0] = 136, [0xEB - 0xA0] = E_DIAERESIS, [0xEC - 0xA0] = 141,
+    [0xED - 0xA0] = 161, [0xEE - 0xA0] = 140, [0xEF - 0xA0] = 139, [0xF1 - 0xA0] = 164, [0xF2 - 0xA0] = 149,
+    [0xF3 - 0xA0] = 162, [0xF4 - 0xA0] = 147, [0xF6 - 0xA0] = 148, [0xF9 - 0xA0] = 151, [0xFA - 0xA0] = 163,
+    [0xFB - 0xA0] = 150, [0xFC - 0xA0] = 129,
+};
+static const char k_bare[] = " !           -                 ?"
+                             "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYPsaaaaaaaceeeeiiiidnooooo/ouuuuypy";
+
+/* The code of the letter at `*at` in `text`, and `*at` past it. */
+static int next_letter(const char *text, size_t length, size_t *at)
+{
+    int c = (unsigned char)text[(*at)++], n;
+    if (c < 128) return c < 32 ? ' ' : c;
+    if (c < 0xC2 || *at >= length) return ' ';
+    n = (c & 31) << 6 | ((unsigned char)text[*at] & 63);
+    while (*at < length && ((unsigned char)text[*at] & 0xC0) == 0x80) ++*at;
+    if (c > 0xC3 || n < 0xA0) return ' ';
+    return k_accented[n - 0xA0] ? k_accented[n - 0xA0] : k_bare[n - 0xA0];
+}
+
+typedef struct Cell { int left, top, wide, high; } Cell;
+
+/* A character's pixels in the plain font's texture. */
+static Cell cell_of(const uint8_t *fnt, int code)
+{
+    float corner[4];
+    Cell cell;
+    memcpy(corner, fnt + FNT_CORNERS + code * 16, sizeof corner);
+    cell.left = (int)(corner[0] * WHEEL_PLAIN_WIDTH + 0.5f);
+    cell.top = (int)(corner[1] * WHEEL_PLAIN_HEIGHT + 0.5f);
+    cell.wide = (int)(corner[2] * WHEEL_PLAIN_WIDTH + 0.5f) - cell.left + 1;
+    cell.high = (int)(corner[3] * WHEEL_PLAIN_HEIGHT + 0.5f) - cell.top + 1;
+    if (cell.left + cell.wide > WHEEL_PLAIN_WIDTH) cell.wide = WHEEL_PLAIN_WIDTH - cell.left;
+    if (cell.top + cell.high > WHEEL_PLAIN_HEIGHT) cell.high = WHEEL_PLAIN_HEIGHT - cell.top;
+    return cell;
+}
+
+/* The outlines of the letters after and under a character reach into its last
+ * column and row: those pixels, apart from the rest of it, go. */
+static void clear_specks(uint32_t *letters, const uint8_t *fnt)
+{
+    int c, x, y;
+    for (c = 33; c < FNT_GLYPHS; c++) {
+        const Cell cell = cell_of(fnt, c);
+        uint32_t *at = letters + cell.top * WHEEL_PLAIN_WIDTH + cell.left;
+        if (cell.wide < 3 || cell.high < 3) continue;
+        for (x = 0, y = cell.high - 1; x < cell.wide; x++)
+            if (!(at[(y - 1) * WHEEL_PLAIN_WIDTH + x] >> 24)) at[y * WHEEL_PLAIN_WIDTH + x] = 0;
+        for (y = 0, x = cell.wide - 1; y < cell.high; y++)
+            if (!(at[y * WHEEL_PLAIN_WIDTH + x - 1] >> 24)) at[y * WHEEL_PLAIN_WIDTH + x] = 0;
+    }
+}
+
+/* The letters French has and the font lacks, from parts of those it has: `base`
+ * with rows `first` to `last` of `donor`, its columns moved right by `shift`,
+ * in the place of a sign no text has (150 is u with a circumflex, but
+ * drawn with another accent). */
+static void join_letters(uint32_t *letters, const uint8_t *fnt)
+{
+    static const struct { uint8_t to, base, donor, first, last; int8_t shift; } joins[] = {
+        {150, 'u', 136, 0, 3, 0}, {E_DIAERESIS, 'e', 132, 0, 3, 0}, {E_CIRCUMFLEX, 144, 136, 0, 3, 0},
+        {C_CEDILLA, 'C', 135, 14, 17, 2},
+    };
+    int i, x, y;
+    for (i = 0; i < (int)(sizeof joins / sizeof *joins); i++) {
+        const Cell to = cell_of(fnt, joins[i].to), base = cell_of(fnt, joins[i].base), donor = cell_of(fnt, joins[i].donor);
+        for (y = 0; y < to.high; y++)
+            for (x = 0; x < to.wide; x++) {
+                const int added = y >= joins[i].first && y <= joins[i].last, column = added ? x - joins[i].shift : x;
+                const Cell *from = added ? &donor : &base;
+                letters[(to.top + y) * WHEEL_PLAIN_WIDTH + to.left + x] =
+                    column >= 0 && column < from->wide && y < from->high
+                        ? letters[(from->top + y) * WHEEL_PLAIN_WIDTH + from->left + column] : 0;
+            }
+    }
+}
+
+int weapon_wheel_plain_font(uint32_t *atlas, uint32_t *letters, const uint8_t *fnt, size_t size)
+{
+    const int wide = WHEEL_PLAIN_WIDTH * WHEEL_PLAIN_SCALE, high = WHEEL_PLAIN_HEIGHT * WHEEL_PLAIN_SCALE;
+    int x, y, i, k;
+    s_plain_font = read_glyphs(s_plain, fnt, size, WHEEL_PLAIN_TOP, (float)wide, (float)high);
+    if (!s_plain_font) return 0;
+    clear_specks(letters, fnt);
+    join_letters(letters, fnt);
+    for (i = 32; i < FNT_GLYPHS; i++) {
+        /* The corners name a letter's last column and row, not the ones past
+         * them; and sentences are set closer than the prompts. */
+        s_plain[i].right += (float)WHEEL_PLAIN_SCALE / WHEEL_ATLAS_WIDTH;
+        s_plain[i].bottom += (float)WHEEL_PLAIN_SCALE / WHEEL_ATLAS_HEIGHT;
+        s_plain[i].width = i == ' ' ? 6.5f : s_plain[i].width - 1.75f;
+        /* The texture's last row of letters is cut two lines short, at the top. */
+        if (s_plain[i].height < PLAIN_LINE) s_plain[i].drop = PLAIN_LINE - s_plain[i].height;
+    }
+    for (y = 0; y < high; y++)
+        for (x = 0; x < wide; x++) {
+            /* Bicubic (Catmull-Rom) cover and brightness, then their edges
+             * drawn in: a white letter in its black outline. */
+            const float at[2] = {(x + 0.5f) / WHEEL_PLAIN_SCALE - 0.5f, (y + 0.5f) / WHEEL_PLAIN_SCALE - 0.5f};
+            float weight[2][4], cover = 0, light = 0;
+            int first[2];
+            for (k = 0; k < 2; k++) {
+                float t = at[k] - floorf(at[k]);
+                first[k] = (int)floorf(at[k]) - 1;
+                weight[k][0] = ((2 - t) * t - 1) * t / 2;
+                weight[k][1] = ((3 * t - 5) * t * t + 2) / 2;
+                weight[k][2] = ((4 - 3 * t) * t + 1) * t / 2;
+                weight[k][3] = (t - 1) * t * t / 2;
+            }
+            for (i = 0; i < 16; i++) {
+                int sx = first[0] + i % 4, sy = first[1] + i / 4, brightest = 0;
+                uint32_t p;
+                if (sx < 0 || sy < 0 || sx >= WHEEL_PLAIN_WIDTH || sy >= WHEEL_PLAIN_HEIGHT) continue;
+                p = letters[sy * WHEEL_PLAIN_WIDTH + sx];
+                for (k = 0; k < 24; k += 8) if ((int)(p >> k & 255) > brightest) brightest = (int)(p >> k & 255);
+                cover += weight[0][i % 4] * weight[1][i / 4] * (float)(p >> 24) / 255;
+                light += weight[0][i % 4] * weight[1][i / 4] * (float)(p >> 24) / 255 * (float)brightest / 255;
+            }
+            cover = step_between(0.25f, 0.75f, cover);
+            light = step_between(0.25f, 0.60f, light);
+            atlas[(WHEEL_PLAIN_TOP + y) * WHEEL_ATLAS_WIDTH + x] =
+                (uint32_t)(cover * 255 + 0.5f) << 24 | (uint32_t)(light * 255 + 0.5f) * 0x010101u;
+        }
     return 1;
 }
 
@@ -211,33 +370,70 @@ static void rule(Drawing *d, float y, float half, Colour c)
     }
 }
 
-static float text_width(const char *text, size_t length, float size)
+static float line_width(const Glyph *glyphs, float line, const char *text, size_t length, float size)
 {
     float width = 0;
     size_t i;
-    for (i = 0; i < length; i++) width += s_glyphs[text[i] & 127].width;
-    return width * size / FNT_LINE;
+    for (i = 0; i < length;) width += glyphs[next_letter(text, length, &i)].width;
+    return width * size / line;
+}
+
+static float text_width(const char *text, size_t length, float size)
+{
+    return line_width(s_glyphs, FNT_LINE, text, length, size);
 }
 
 /* `text` centred on (x, y), its lines `size` high. */
-static void draw_text(Drawing *d, const char *text, size_t length, float x, float y, float size, Colour c)
+static void draw_line(Drawing *d, const Glyph *glyphs, float line, float scale, const char *text, size_t length,
+                      float x, float y, float size, Colour c)
 {
     static const int order[6] = {0, 1, 2, 0, 2, 3};
     size_t i;
-    x -= text_width(text, length, size) / 2;
+    x -= line_width(glyphs, line, text, length, size) / 2;
     y -= size / 2;
-    for (i = 0; i < length; i++) {
-        const Glyph *g = &s_glyphs[text[i] & 127];
-        float wide = (g->right - g->left) * WHEEL_ATLAS_WIDTH * size / FNT_LINE;
-        float high = (g->bottom - g->top) * WHEEL_ATLAS_HEIGHT * size / FNT_LINE;
-        const float p[4][4] = {{x, y, g->left, g->top}, {x + wide, y, g->right, g->top},
-                               {x + wide, y + high, g->right, g->bottom}, {x, y + high, g->left, g->bottom}};
+    for (i = 0; i < length;) {
+        const int letter = next_letter(text, length, &i);
+        const Glyph *g = &glyphs[letter];
+        float wide = (g->right - g->left) * WHEEL_ATLAS_WIDTH / scale * size / line;
+        float high = (g->bottom - g->top) * WHEEL_ATLAS_HEIGHT / scale * size / line;
+        const float top = y + g->drop * size / line;
+        const float p[4][4] = {{x, top, g->left, g->top}, {x + wide, top, g->right, g->top},
+                               {x + wide, top + high, g->right, g->bottom}, {x, top + high, g->left, g->bottom}};
         int k;
         if (d->count + 6 > WHEEL_VERTICES) return;
-        for (k = 0; text[i] != ' ' && k < 6; k++)
+        for (k = 0; letter != ' ' && k < 6; k++)
             vertex(d, p[order[k]][0], p[order[k]][1], p[order[k]][2], p[order[k]][3], c, 1.0f);
-        x += g->width * size / FNT_LINE;
+        x += g->width * size / line;
     }
+}
+
+static void draw_text(Drawing *d, const char *text, size_t length, float x, float y, float size, Colour c)
+{
+    draw_line(d, s_glyphs, FNT_LINE, 1, text, length, x, y, size, c);
+}
+
+float weapon_wheel_text_width(const char *text, size_t length, float size)
+{
+    if (s_plain_font) return line_width(s_plain, PLAIN_LINE, text, length, size);
+    return s_font ? text_width(text, length, size) : 0.0f;
+}
+
+int weapon_wheel_text(const char *text, size_t length, float x, float y, float size, const float colour[4], float *out)
+{
+    Drawing d = {out, 0, 1, 1};
+    const Colour c = {colour[0], colour[1], colour[2], colour[3]};
+    if (s_plain_font) draw_line(&d, s_plain, PLAIN_LINE, WHEEL_PLAIN_SCALE, text, length, x, y, size, c);
+    else if (s_font) draw_text(&d, text, length, x, y, size, c);
+    return d.count;
+}
+
+int weapon_wheel_plate(float left, float top, float right, float bottom, const float colour[4], float *out)
+{
+    Drawing d = {out, 0, 1, 1};
+    const Colour c = {colour[0], colour[1], colour[2], colour[3]};
+    const float p[4][3] = {{left, top, 1}, {right, top, 1}, {right, bottom, 1}, {left, bottom, 1}};
+    if (s_font) quad(&d, p, c, c);
+    return d.count;
 }
 
 /* A weapon's picture centred on (x, y). */

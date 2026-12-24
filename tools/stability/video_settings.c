@@ -40,7 +40,14 @@ int main(void)
     assert(value_index(SET_EFFECT_ORDER, "original") == 0 && value_index(SET_EFFECT_ORDER, "Fixed") == 1);
     assert(strlen(k_settings[SET_EFFECT_ORDER].label) <= 15 && in_game_text(SET_EFFECT_ORDER));
     assert(text_label(SET_EFFECT_ORDER) == text_label(SET_RENDERER) + 1 + k_settings[SET_RENDERER].count);
-    assert(GAME_TEXT_RESTART == text_label(SET_WEAPON_WHEEL) + 1 + k_settings[SET_WEAPON_WHEEL].count &&
+    /* Subtitles (issue #39): off by default, on Sound Options. */
+    assert(k_settings[SET_SUBTITLES].count == 3 && k_settings[SET_SUBTITLES].fallback == 0);
+    assert(value_index(SET_SUBTITLES, "off") == 0 && value_index(SET_SUBTITLES, "Story") == 1 &&
+           value_index(SET_SUBTITLES, "all") == 2);
+    assert(SET_SUBTITLES >= SETTINGS_ROWS_END && strlen(k_settings[SET_SUBTITLES].label) <= 15);
+    assert(in_game_text(SET_SUBTITLES) &&
+           text_label(SET_SUBTITLES) == text_label(SET_WEAPON_WHEEL) + 1 + k_settings[SET_WEAPON_WHEEL].count);
+    assert(GAME_TEXT_RESTART == text_label(SET_SUBTITLES) + 1 + k_settings[SET_SUBTITLES].count &&
            GAME_TEXT_WHEEL_KEY == GAME_TEXT_BLANK + 1 && GAME_TEXT_WHEEL_KEY < 256);
     /* Video Options' rows: Renderer, then every setting before Mouse look once, Effect order after Heat haze. */
     {

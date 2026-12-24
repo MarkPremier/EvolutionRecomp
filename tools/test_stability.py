@@ -74,9 +74,16 @@ def game_functions(root, output):
     (output / "weapon_wheel.h").write_text((root / "src/weapon_wheel.h").read_text(encoding="utf-8"), encoding="utf-8")
     (output / "weapon_wheel_under_test.inc").write_text(
         (root / "src/weapon_wheel.c").read_text(encoding="utf-8"), encoding="utf-8")
+    for name in ("subtitles.h", "subtitles_text.inc", "subtitles_french.inc", "subtitles_german.inc", "subtitles_spanish.inc",
+                 "subtitles_italian.inc"):
+        (output / name).write_text((root / "src" / name).read_text(encoding="utf-8"), encoding="utf-8")
+    (output / "subtitles_under_test.inc").write_text(
+        (root / "src/subtitles.c").read_text(encoding="utf-8"), encoding="utf-8")
     (output / "weapon_pictures_under_test.inc").write_text(
         (root / "src/weapon_pictures.c").read_text(encoding="utf-8"), encoding="utf-8")
     source = (root / "src/recomp_manual.c").read_text(encoding="utf-8")
+    (output / "movie_subtitles_under_test.inc").write_text(
+        source[source.index("#define OVERLAY_KEEP_MS"):source.index("/* ── The weapon wheel (PC Settings")], encoding="utf-8")
     (output / "controller_aim_under_test.inc").write_text(
         function(source, "static float guest_float(") +
         source[source.index("extern void sub_00142280_gen(void);"):source.index("/* ── Native mouse look")],
@@ -191,6 +198,8 @@ def main():
         ("weapon_emission.c", []),
         ("shotgun_origin.c", []),
         ("weapon_wheel.c", []),
+        ("subtitles.c", []),
+        ("movie_subtitles.c", []),
         ("weapon_pictures.c", []),
         ("gpu_shader_cache.cpp", graphics),
         ("gpu_dlss.cpp", graphics),

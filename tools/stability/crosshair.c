@@ -52,6 +52,7 @@ void nv2a_gpu_set_texture_override(uint64_t hash, const uint32_t *bgra, uint32_t
 }
 /* The wheel's letters, read beside the crosshairs. */
 int weapon_wheel_font(uint32_t *atlas, const uint8_t *fnt, size_t size) { (void)atlas; (void)fnt; (void)size; return 0; }
+int weapon_wheel_plain_font(uint32_t *atlas, const uint32_t *letters, const uint8_t *fnt, size_t size) { (void)atlas; (void)letters; (void)fnt; (void)size; return 0; }
 uint32_t weapon_wheel_pictures(uint32_t *atlas, WheelRead read, void *context) { (void)atlas; (void)read; (void)context; return 0; }
 void weapon_wheel_use_pictures(const uint32_t *atlas, uint32_t ids) { (void)atlas; (void)ids; }
 void nv2a_gpu_overlay_image(const uint32_t *bgra, uint32_t width, uint32_t height) { (void)bgra; (void)width; (void)height; }

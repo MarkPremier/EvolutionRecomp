@@ -2918,10 +2918,13 @@ void sub_001642A0(void)
  * frame's mouse counts are taken (video_settings_mouse_look) for the turn
  * functions below, and the menu pointer runs. */
 extern void sub_0002F580_gen(void);
+static void subtitles(void);   /* below */
+
 void sub_0002F580(void)
 {
     sub_0002F580_gen();
     video_settings_mouse_look();
+    subtitles();
 }
 
 /* ── Draw distance (sub_0003C9E0) ──────────────────────────────
@@ -3815,6 +3818,221 @@ static void weapon_key(uint32_t inventory, int key)
     }
 }
 
+#include "weapon_wheel.h"
+#include "subtitles.h"
+#ifdef RECOMP_WEAPON_WHEEL
+extern void usb_gamepad_keep(int button, int stick, uint32_t milliseconds);
+extern int usb_gamepad_kept(int *x, int *y);
+extern void nv2a_gpu_overlay(const float *vertices, uint32_t count, uint32_t milliseconds, float backdrop);
+extern float nv2a_gpu_presented_aspect(void);
+
+/* The toolkit's overlay is one list of triangles: the wheel's first, then the
+ * subtitles', each kept here until its owner gives others. */
+#define OVERLAY_KEEP_MS 250
+static float s_overlay[(WHEEL_VERTICES + SUBTITLE_VERTICES) * WHEEL_FLOATS];
+static float s_subtitles[SUBTITLE_VERTICES * WHEEL_FLOATS];
+static uint32_t s_overlay_wheel, s_overlay_subtitles, s_overlay_wheel_at;
+static uint32_t s_movie_at;     /* a story video's subtitles last given */
+static int s_movie;             /* they are the video's, until it stops giving them */
+static float s_overlay_backdrop;
+
+static void overlay_send(void)
+{
+    if (s_overlay_subtitles)
+        memcpy(s_overlay + s_overlay_wheel * WHEEL_FLOATS, s_subtitles,
+               s_overlay_subtitles * WHEEL_FLOATS * sizeof(float));
+    nv2a_gpu_overlay(s_overlay, s_overlay_wheel + s_overlay_subtitles, OVERLAY_KEEP_MS,
+                     s_overlay_wheel ? s_overlay_backdrop : 0.0f);
+}
+
+/* The wheel's, already at the start of s_overlay; none: it goes. */
+static void overlay_wheel(uint32_t count, float backdrop)
+{
+    s_overlay_wheel = count;
+    s_overlay_backdrop = backdrop;
+    s_overlay_wheel_at = video_settings_ticks();
+    overlay_send();
+}
+
+static void overlay_subtitles(uint32_t count)
+{
+    if (!count && !s_overlay_subtitles) return;
+    if (s_overlay_wheel && video_settings_ticks() - s_overlay_wheel_at > OVERLAY_KEEP_MS) s_overlay_wheel = 0;
+    s_overlay_subtitles = count;
+    overlay_send();
+}
+
+/* ── Subtitles (Sound Options, off by default; issue #39) ──────────
+ *
+ * The disc has no text for what is said: subtitles_text.inc has it, by the
+ * recording's number (subtitles.c). The sound engine ([0x254530]) lists its
+ * loaded sounds at +0x213C, nodes {next, previous, sound}; a sound has its data
+ * at +8 (0xA once loaded, number +4, kind +0x18, group +0x24, flags +0x28,
+ * object +0x2C), its state at +0x48 (4 to 7 while it plays) and, if placed in
+ * the world, its place at +0x6C (position, velocity, near distance). Group 2 is
+ * speech. A line there is of a kind that plays others, its parts (+0x44): one
+ * recording for each language, or several to pick from. The part that plays is
+ * the recording, so each language's gets the text of what its actor says.
+ *
+ * Shown from its first word on, by a clock that stops with the game. */
+#define SOUND_ENGINE  0x00254530u
+#define SPEECH_GROUP  2u
+#define SPOKEN_MAX    8
+
+/* A method of a sound's object: thiscall, no arguments. */
+static uint32_t sound_method(uint32_t object, uint32_t offset)
+{
+    uint32_t va = TUROK_MEM32(TUROK_MEM32(object) + offset);
+    recomp_func_t method = recomp_lookup_manual(va);
+    if (!method) method = recomp_lookup(va);
+    if (!method) return 0;
+    g_esp -= 4; TUROK_MEM32(g_esp) = 0;      /* return address */
+    g_ecx = object;
+    method();
+    return g_eax;
+}
+
+/* The recording a sound is playing: itself, or the part of it that plays, its
+ * parts walked as the engine does (sub_000D8B00). 0: none. */
+static uint32_t recording_playing(uint32_t sound, int depth)
+{
+    uint32_t data = TUROK_MEM32(sound + 8u), kind, state = TUROK_MEM32(sound + 0x48u);
+    if (!data || TUROK_MEM32(data) != 0xAu) return 0;
+    kind = TUROK_MEM32(data + 0x18u);
+    if (kind == 0 || kind == 0x20u) return state >= 4u && state <= 7u ? TUROK_MEM32(data + 4u) : 0;
+    if ((kind >= 0x80u && kind <= 0x83u) || kind == 0x87u) {
+        uint32_t object = TUROK_MEM32(data + 0x2Cu), parts = TUROK_MEM32(sound + 0x44u), before, count, step, part;
+        if (!object || !parts || depth > 4) return 0;
+        before = sound_method(object, 0x98u);
+        count = sound_method(object, 0x90u);
+        if (count > 256u) return 0;
+        step = (before + 1u + (kind == 0x81u || kind == 0x82u || kind == 0x87u)) * 4u;
+        for (parts += before * 8u; count > 0; count--, parts += step)
+            if ((part = TUROK_MEM32(parts)) != 0 && (part = recording_playing(part, depth + 1)) != 0) return part;
+    }
+    return 0;
+}
+
+/* How well a line is heard, 0 to 1: one not placed in the world (a cutscene's,
+ * a pilot's) is; others by the nearest player's distance, the volume falling
+ * with it from the sound's near distance on. */
+static float line_heard(uint32_t sound)
+{
+    uint32_t place = TUROK_MEM32(sound + 0x6Cu), player = TUROK_MEM32(0x257E90u);
+    float nearest = 1e18f, gain, reach;
+    int k, guard;
+    if (!(TUROK_MEM32(TUROK_MEM32(sound + 8u) + 0x28u) & 0x20u) || !place || !player) return 1.0f;
+    for (guard = 0; player && guard < 4; player = TUROK_MEM32(player + 0x39Cu), guard++) {
+        float square = 0;
+        for (k = 0; k < 3; k++) {
+            float d = guest_float(place + 4u * k) - guest_float(player + 0x38u + 4u * k);
+            square += d * d;
+        }
+        if (square < nearest) nearest = square;
+    }
+    nearest = sqrtf(nearest);
+    reach = guest_float(place + 0x18u);
+    gain = nearest > reach && nearest > 0 ? reach / nearest : 1.0f;
+    gain = (gain - 0.1f) / 0.15f;                           /* -20 dB: not at all; -12 dB: fully */
+    return !(gain > 0) ? 0.0f : gain > 1.0f ? 1.0f : gain;
+}
+
+/* Once a frame (sub_0002F580). */
+static void subtitles(void)
+{
+    static struct { uint32_t sound, recording, age, quiet; } spoken[SPOKEN_MAX];
+    static int spoken_count, trace = -1;
+    static uint32_t last;
+    const int wanted = video_settings_subtitles();
+    uint32_t engine = TUROK_MEM32(SOUND_ENGINE), list, node, now = video_settings_ticks(), passed = now - last;
+    uint32_t eax = g_eax, ecx = g_ecx, edx = g_edx;
+    SubtitleLine lines[SPOKEN_MAX];
+    int i, k, guard, count = 0;
+
+    last = now;
+    if (trace < 0) trace = getenv("RECOMP_VOICE_TRACE") != NULL;
+    if (s_movie && now - s_movie_at < OVERLAY_KEEP_MS) return;           /* the game's frames go on under a video */
+    s_movie = 0;
+    if (!wanted || !engine) { spoken_count = 0; overlay_subtitles(0); return; }
+    if (!video_settings_playing()) { overlay_subtitles(0); return; }     /* a menu over it: the clock stops too */
+    if (passed > 1000u) passed = 0;
+    for (i = 0; i < spoken_count; i++) { spoken[i].age += passed; spoken[i].quiet += passed; }
+    list = engine + 0x213Cu;
+    for (node = TUROK_MEM32(list), guard = 0; node && node != list && guard < 4096; node = TUROK_MEM32(node), guard++) {
+        uint32_t sound = TUROK_MEM32(node + 8u), data = TUROK_MEM32(sound + 8u), state = TUROK_MEM32(sound + 0x48u), recording;
+        if (state < 4u || state > 7u || !data || TUROK_MEM32(data + 0x24u) != SPEECH_GROUP) continue;
+        recording = recording_playing(sound, 0);
+        if (!recording) continue;
+        if (!subtitles_wanted(recording, wanted)) {
+            static uint32_t told[64];
+            if (trace && told[recording % 64u] != recording) {
+                told[recording % 64u] = recording;
+                fprintf(stderr, "[VOICE] t %u line %u recording %u not shown: %s\n", now, TUROK_MEM32(data + 4u), recording,
+                        subtitles_wanted(recording, 2) ? "battle chatter" : "no text");
+            }
+            continue;
+        }
+        for (i = 0; i < spoken_count && (spoken[i].sound != sound || spoken[i].recording != recording); i++) {}
+        if (i < spoken_count && spoken[i].quiet > passed + 100u) spoken[i].age = 0;      /* said again */
+        if (i == spoken_count) {
+            float heard = line_heard(sound);
+            if (heard < 0.2f) continue;
+            if (spoken_count == SPOKEN_MAX) memmove(spoken, spoken + 1, sizeof *spoken * (size_t)--spoken_count);
+            i = spoken_count++;
+            spoken[i].sound = sound;
+            spoken[i].recording = recording;
+            spoken[i].age = 0;
+            if (trace) fprintf(stderr, "[VOICE] t %u line %u recording %u heard %.2f\n", now, TUROK_MEM32(data + 4u), recording, heard);
+        }
+        spoken[i].quiet = 0;
+    }
+    g_eax = eax; g_ecx = ecx; g_edx = edx;
+    for (i = k = 0; i < spoken_count; i++) {
+        if (!subtitles_line(spoken[i].recording, spoken[i].age, spoken[i].quiet, &lines[count])) continue;
+        count++;
+        spoken[k++] = spoken[i];
+    }
+    spoken_count = k;
+    overlay_subtitles(count ? (uint32_t)subtitles_build(lines, count, nv2a_gpu_presented_aspect(),
+                                                        /* in the bar, or clear of the wheel's weapons */
+                                                        video_settings_in_cutscene() || s_overlay_wheel, s_subtitles) : 0);
+}
+
+/* The four story videos run apart from all that, with sound of their own. The
+ * player's next-frame call (sub_000EB690, this-call: file at +0x1C, over at
+ * +0x138, the frame just had at +0x148) keeps the time, at their 30 frames a
+ * second; the text is under the same speech in the sound bank, which has it
+ * too, to the millisecond, in every language: the chosen one's shows, though
+ * the USA disc has only the English videos. */
+static void video_subtitles(uint32_t video, int next)
+{
+    static const struct { const char *name; uint32_t english, french, german, italian, spanish; } videos[] = {
+        {"\\gamestar", 11304, 11305, 11306, 11307, 11308}, {"\\tarkeen", 11310, 11311, 11312, 11313, 11314},
+        {"\\tyrannus", 11316, 11317, 11318, 11319, 11320}, {"\\end.", 11298, 11299, 11300, 11301, 11302},
+    };
+    const int language = video_settings_language();
+    static uint32_t frames, last;
+    const char *file = (const char *)((uintptr_t)(video + 0x1Cu) + g_xbox_mem_offset);
+    uint32_t now = video_settings_ticks(), i, recording = 0;
+    SubtitleLine line;
+    char name[256];
+    if (now - last > 1000u) frames = 0;                     /* another one */
+    last = now;
+    frames += next != 0;
+    if (!video_settings_subtitles()) return;
+    for (i = 0; i + 1 < sizeof name && file[i]; i++) name[i] = file[i] >= 'A' && file[i] <= 'Z' ? file[i] + 32 : file[i];
+    name[i] = 0;
+    for (i = 0; i < sizeof videos / sizeof *videos; i++)
+        if (strstr(name, videos[i].name))
+            recording = language == 3 ? videos[i].french : language == 4 ? videos[i].german :
+                        language == 6 ? videos[i].spanish : language == 7 ? videos[i].italian : videos[i].english;
+    s_movie = 1;
+    s_movie_at = now;
+    overlay_subtitles(recording && !TUROK_MEM32(video + 0x138u) &&
+                              subtitles_line(recording, (uint32_t)((uint64_t)frames * 1000u / 30u), 0, &line)
+                          ? (uint32_t)subtitles_build(&line, 1, nv2a_gpu_presented_aspect(), 1, s_subtitles) : 0);
+}
+
 /* ── The weapon wheel (PC Settings, off by default; issue #45) ────
  *
  * Holding the left bumper (Black, which Turok's default layout leaves free)
@@ -3836,11 +4054,6 @@ static void weapon_key(uint32_t inventory, int key)
  *
  * A switch asked for while the inventory is locked (mid-switch, a thrown
  * weapon) waits for it, as the game's own steps do, but not for long. */
-#include "weapon_wheel.h"
-#ifdef RECOMP_WEAPON_WHEEL
-extern void usb_gamepad_keep(int button, int stick, uint32_t milliseconds);
-extern int usb_gamepad_kept(int *x, int *y);
-extern void nv2a_gpu_overlay(const float *vertices, uint32_t count, uint32_t milliseconds, float backdrop);
 
 #define WHEEL_BUTTON 4                    /* Black */
 #define WHEEL_KEEP_MS 200                 /* past the last update */
@@ -3898,7 +4111,7 @@ static void wheel_drop(void)
 {
     float x, y;
     if (s_wheel.open) {
-        nv2a_gpu_overlay(NULL, 0, 0, 0);
+        overlay_wheel(0, 0);
         video_settings_wheel_mouse(0, &x, &y);
     }
     s_wheel.open = s_wheel.settling = 0;
@@ -3923,7 +4136,6 @@ static int wheel_turning(float x, float y, uint32_t now)
 
 static void weapon_wheel(uint32_t inventory, int alone)
 {
-    static float vertices[WHEEL_VERTICES * WHEEL_FLOATS];
     static int prepared;
     WheelWeapon weapons[WHEEL_MAX];
     uint32_t index[WHEEL_MAX], begin, end, total, current, now = video_settings_ticks(), i, before;
@@ -3936,7 +4148,7 @@ static void weapon_wheel(uint32_t inventory, int alone)
     }
     if (now - s_wheel.updated > WHEEL_LOST_MS) wheel_drop();
     s_wheel.updated = now;
-    if (!prepared) nv2a_gpu_overlay(NULL, 0, 0, 0);         /* what it needs is made now, not at the first look */
+    if (!prepared) overlay_wheel(0, 0);         /* what it needs is made now, not at the first look */
     prepared = 1;
     held = usb_gamepad_kept(&stick_x, &stick_y);
     held |= video_settings_wheel_key();
@@ -3984,11 +4196,10 @@ static void weapon_wheel(uint32_t inventory, int alone)
         s_wheel.chosen_id = chosen >= 0 ? weapons[chosen].id : 0;
         if ((uint32_t)s_wheel.chosen_id != before) s_wheel.lifted = now;
         shown = (float)(now - s_wheel.opened) / WHEEL_FADE_MS;
-        nv2a_gpu_overlay(vertices, (uint32_t)weapon_wheel_build(weapons, count, chosen, in_hand, shown,
-                                                                (float)(now - s_wheel.lifted) / WHEEL_LIFT_MS, vertices),
-                         WHEEL_KEEP_MS, shown);
+        overlay_wheel((uint32_t)weapon_wheel_build(weapons, count, chosen, in_hand, shown,
+                                                   (float)(now - s_wheel.lifted) / WHEEL_LIFT_MS, s_overlay), shown);
     } else if (s_wheel.open) {
-        nv2a_gpu_overlay(NULL, 0, 0, 0);
+        overlay_wheel(0, 0);
         video_settings_wheel_mouse(0, &mouse_x, &mouse_y);
         s_wheel.wanted = (uint32_t)s_wheel.chosen_id;
         s_wheel.wanted_since = s_wheel.closed = now;
@@ -4013,7 +4224,17 @@ static void weapon_wheel(uint32_t inventory, int alone)
 #else
 static void weapon_wheel(uint32_t inventory, int alone) { (void)inventory; (void)alone; }
 static void weapon_wheel_away(void) {}
+static void subtitles(void) {}
+static void video_subtitles(uint32_t video, int next) { (void)video; (void)next; }
 #endif
+
+extern void sub_000EB690_gen(void);
+void sub_000EB690(void)
+{
+    uint32_t video = g_ecx, had = TUROK_MEM32(video + 0x148u);
+    sub_000EB690_gen();
+    video_subtitles(video, TUROK_MEM32(video + 0x148u) != had);
+}
 
 void sub_00160760(void)
 {
