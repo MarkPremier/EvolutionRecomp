@@ -3807,7 +3807,7 @@ extern void nv2a_gpu_overlay(const float *vertices, uint32_t count, uint32_t mil
 #define WHEEL_WAIT_MS 1500
 #define WHEEL_FADE_MS 90
 #define WHEEL_LIFT_MS 70
-#define WHEEL_SETTLE_MS 600
+#define WHEEL_SETTLE_MS 150
 #define WHEEL_TURNING_MS 250
 #define WHEEL_AWAY_MS 300                 /* a menu coming up: updates still under way do not open it again */
 #define WHEEL_LOST_MS 1000                /* without an update: what was open or asked for is off */
