@@ -2578,6 +2578,8 @@ static int is_front_end_screen(const char *name)
     return strncmp(screens + 9, "ingame", 6) != 0;
 }
 
+static void weapon_wheel_away(void);   /* below: the weapon wheel closed, nothing chosen */
+
 static int s_level_loading;   /* a level, not a front end screen, is loading */
 
 /* The language Game Options' Language row asks for, made the game's with its
@@ -2608,6 +2610,7 @@ void sub_00054A60(void)
     uint32_t self = g_ecx;
     uint32_t name = self ? TUROK_MEM32(self + 0x20u) : 0;
     follow_language();
+    weapon_wheel_away();
     g_ecx = self;
     if (name) {
         const char *text = (const char *)((uintptr_t)name + g_xbox_mem_offset);
@@ -3782,9 +3785,14 @@ static void weapon_key(uint32_t inventory, int key)
  * reaches the title while the option is on. Weapons without ammunition are
  * faint and not switched to; ones not owned are left out. In play, one player.
  *
- * It all runs from the inventory's update, so it ends with it (a menu, a
- * level's end): the toolkit gives the button, the stick and the picture back
- * by itself soon after the last request.
+ * It all runs from the inventory's update, which stops with the game: a menu
+ * or a level coming up closes it with nothing chosen (weapon_wheel_away), and
+ * for anything else the toolkit gives the button, the stick and the picture
+ * back by itself soon after the last request.
+ *
+ * A stick already pushed as the wheel opens was turning the view: it points
+ * to nothing until it has moved, or has been held a moment, so a tap of the
+ * bumper while turning switches nothing.
  *
  * A switch asked for while the inventory is locked (mid-switch, a thrown
  * weapon) waits for it, as the game's own steps do, but not for long. */
@@ -3800,6 +3808,9 @@ extern void nv2a_gpu_overlay(const float *vertices, uint32_t count, uint32_t mil
 #define WHEEL_FADE_MS 90
 #define WHEEL_LIFT_MS 70
 #define WHEEL_SETTLE_MS 600
+#define WHEEL_TURNING_MS 250
+#define WHEEL_AWAY_MS 300                 /* a menu coming up: updates still under way do not open it again */
+#define WHEEL_LOST_MS 1000                /* without an update: what was open or asked for is off */
 
 static int inventory_locked(uint32_t inventory)
 {
@@ -3823,49 +3834,86 @@ static void wheel_ammo(uint32_t entry, uint32_t id, char *text, size_t size)
     }
 }
 
-/* Not at a turret, or while steering the spider (the player's states
- * UsingTurret, UsingRC and UsingGuidedDevice): those have the view and the
- * buttons to themselves. */
+/* Not at a turret or while steering the spider or a rocket, on the pteranodon,
+ * dead, or held still by the level (the player's states, 32 bytes each at
+ * 0x221468: UsingTurret 0x17 to PteranadonActorCollsion 0x29, Dead 0x2A,
+ * IdleNoControl 2 and RaptorRideIdleNoControl 0x2C): the view and the buttons
+ * are not the hands' there. */
 static int hands_free(uint32_t player)
 {
     uint32_t state = TUROK_MEM32(player + 0x12Cu), id = state ? TUROK_MEM32(state) : 0;
-    return id < 0x17u || id > 0x19u;
+    return (id < 0x17u || id > 0x2Au) && id != 2u && id != 0x2Cu;
+}
+
+static struct {
+    int open, chosen_id;                  /* the weapon pointed to, by ID: the list can change meanwhile */
+    int settling;                         /* closed with the stick still pushed */
+    int turning;                          /* opened with the stick already pushed, to (turn_x, turn_y) */
+    float turn_x, turn_y;
+    uint32_t opened, closed, wanted, wanted_since, lifted, updated, away;
+    int was_away;
+} s_wheel;
+
+static void wheel_drop(void)
+{
+    float x, y;
+    if (s_wheel.open) {
+        nv2a_gpu_overlay(NULL, 0, 0, 0);
+        video_settings_wheel_mouse(0, &x, &y);
+    }
+    s_wheel.open = s_wheel.settling = 0;
+    s_wheel.wanted = 0;
+}
+
+static void weapon_wheel_away(void)
+{
+    wheel_drop();
+    s_wheel.away = video_settings_ticks();
+    s_wheel.was_away = 1;
+}
+
+/* Whether the stick still turns the view it was turning as the wheel opened. */
+static int wheel_turning(float x, float y, uint32_t now)
+{
+    float along = x * s_wheel.turn_x + y * s_wheel.turn_y, across = x * s_wheel.turn_y - y * s_wheel.turn_x;
+    if (x * x + y * y < 0.25f || now - s_wheel.opened > WHEEL_TURNING_MS || along <= 0 ||
+            across * across > 0.33f * along * along) s_wheel.turning = 0;     /* let go, held, or 30 degrees on */
+    return s_wheel.turning;
 }
 
 static void weapon_wheel(uint32_t inventory, int alone)
 {
     static float vertices[WHEEL_VERTICES * WHEEL_FLOATS];
-    static int open, chosen_id;           /* the weapon pointed to, by ID: the list can change meanwhile */
-    static uint32_t opened, closed, wanted, wanted_since, lifted;
     static int prepared;
-    static int settling;                  /* closed with the stick still pushed */
     WheelWeapon weapons[WHEEL_MAX];
     uint32_t index[WHEEL_MAX], begin, end, total, current, now = video_settings_ticks(), i, before;
     int count = 0, chosen = -1, in_hand = -1, held, stick_x, stick_y, at;
     float mouse_x, mouse_y, x, y, shown;
 
     if (!alone || !video_settings_weapon_wheel() || !hands_free(TUROK_MEM32(inventory + 0x4Cu))) {
-        if (open) {
-            nv2a_gpu_overlay(NULL, 0, 0, 0);
-            video_settings_wheel_mouse(0, &mouse_x, &mouse_y);
-        }
-        open = settling = 0;
-        wanted = 0;
+        wheel_drop();
         return;
     }
+    if (now - s_wheel.updated > WHEEL_LOST_MS) wheel_drop();
+    s_wheel.updated = now;
     if (!prepared) nv2a_gpu_overlay(NULL, 0, 0, 0);         /* what it needs is made now, not at the first look */
     prepared = 1;
     held = usb_gamepad_kept(&stick_x, &stick_y);
     held |= video_settings_wheel_key();
+    if (s_wheel.was_away && now - s_wheel.away < WHEEL_AWAY_MS) held = 0;
+    else s_wheel.was_away = 0;
     begin = TUROK_MEM32(inventory + 4u);
     end = TUROK_MEM32(inventory + 8u);
     total = end > begin ? (end - begin) / 0x28u : 0;
     current = TUROK_MEM32(inventory + 0x5Cu);
     if (total > 32) total = 0;
-    if (held && !open) {
-        opened = now;
-        chosen_id = 0;
-        wanted = 0;
+    if (held && !s_wheel.open) {
+        s_wheel.opened = now;
+        s_wheel.chosen_id = 0;
+        s_wheel.wanted = 0;
+        s_wheel.turn_x = (float)stick_x / 32767.0f;
+        s_wheel.turn_y = (float)stick_y / 32767.0f;
+        s_wheel.turning = 1;
     }
     if (held) {
         for (i = 0; i < total; i++) {
@@ -3885,45 +3933,46 @@ static void weapon_wheel(uint32_t inventory, int alone)
         }
         for (at = 0; at < count; at++) {
             if (index[at] == current) in_hand = at;
-            if (weapons[at].id == chosen_id) chosen = at;
+            if (weapons[at].id == s_wheel.chosen_id) chosen = at;
         }
         video_settings_wheel_mouse(1, &mouse_x, &mouse_y);
         x = (float)stick_x / 32767.0f;
         y = (float)stick_y / 32767.0f;
-        if (x * x + y * y < 0.25f) { x = mouse_x; y = mouse_y; }
+        if (wheel_turning(x, y, now) || x * x + y * y < 0.25f) { x = mouse_x; y = mouse_y; }
         chosen = weapon_wheel_pick(count, chosen, x, y);
-        before = (uint32_t)chosen_id;
-        chosen_id = chosen >= 0 ? weapons[chosen].id : 0;
-        if ((uint32_t)chosen_id != before) lifted = now;
-        shown = (float)(now - opened) / WHEEL_FADE_MS;
+        before = (uint32_t)s_wheel.chosen_id;
+        s_wheel.chosen_id = chosen >= 0 ? weapons[chosen].id : 0;
+        if ((uint32_t)s_wheel.chosen_id != before) s_wheel.lifted = now;
+        shown = (float)(now - s_wheel.opened) / WHEEL_FADE_MS;
         nv2a_gpu_overlay(vertices, (uint32_t)weapon_wheel_build(weapons, count, chosen, in_hand, shown,
-                                                                (float)(now - lifted) / WHEEL_LIFT_MS, vertices),
+                                                                (float)(now - s_wheel.lifted) / WHEEL_LIFT_MS, vertices),
                          WHEEL_KEEP_MS, shown);
-    } else if (open) {
+    } else if (s_wheel.open) {
         nv2a_gpu_overlay(NULL, 0, 0, 0);
         video_settings_wheel_mouse(0, &mouse_x, &mouse_y);
-        wanted = (uint32_t)chosen_id;
-        wanted_since = closed = now;
-        settling = 1;
+        s_wheel.wanted = (uint32_t)s_wheel.chosen_id;
+        s_wheel.wanted_since = s_wheel.closed = now;
+        s_wheel.settling = 1;
     }
-    open = held;
+    s_wheel.open = held;
     /* The stick that chose is still pushed as the bumper is let go: the view
      * gets it back once it has been at rest, or after a moment. */
-    if (open || now - closed > WHEEL_SETTLE_MS ||
-            (float)stick_x * (float)stick_x + (float)stick_y * (float)stick_y < 8000.0f * 8000.0f) settling = 0;
-    usb_gamepad_keep(WHEEL_BUTTON, open || settling, WHEEL_KEEP_MS);
+    if (s_wheel.open || now - s_wheel.closed > WHEEL_SETTLE_MS ||
+            (float)stick_x * (float)stick_x + (float)stick_y * (float)stick_y < 8000.0f * 8000.0f) s_wheel.settling = 0;
+    usb_gamepad_keep(WHEEL_BUTTON, s_wheel.open || s_wheel.settling, WHEEL_KEEP_MS);
 
-    if (wanted && now - wanted_since > WHEEL_WAIT_MS) wanted = 0;
-    if (wanted && !inventory_locked(inventory)) {
-        at = find_weapon(inventory, wanted);
+    if (s_wheel.wanted && now - s_wheel.wanted_since > WHEEL_WAIT_MS) s_wheel.wanted = 0;
+    if (s_wheel.wanted && !inventory_locked(inventory)) {
+        at = find_weapon(inventory, s_wheel.wanted);
         if (at >= 0 && (uint32_t)at != current && inventory_call(sub_0015FDA0, inventory, (uint32_t)at) &&
                 inventory_call(sub_001605A0, inventory, (uint32_t)at))
             TUROK_MEM32(inventory + 0x2Cu) = 0;     /* a step queued before does not undo it */
-        wanted = 0;
+        s_wheel.wanted = 0;
     }
 }
 #else
 static void weapon_wheel(uint32_t inventory, int alone) { (void)inventory; (void)alone; }
+static void weapon_wheel_away(void) {}
 #endif
 
 void sub_00160760(void)

@@ -346,7 +346,7 @@ static const struct {
 static int s_binds[BIND_COUNT];       /* each a k_keys index */
 static char s_ini_path[MAX_PATH];
 static volatile int s_front_end = 1;     /* the title is in its 4:3 front end */
-static volatile int s_pause_menu;        /* on the pause menu's first screen */
+static volatile int s_pause_menu;        /* the last screen up was the pause menu's first */
 static volatile int s_cinema;            /* an in-engine cutscene is playing */
 static volatile int s_loading;           /* a level is loading: its loading screen is up */
 static volatile int s_in_menu = 1;       /* FrontEnd.hst's FE Flag: not in play */
@@ -3722,10 +3722,11 @@ int video_settings_keep_weapons(void)
 }
 
 /* The weapon wheel (recomp_manual.c). Offered: turned on, its letters read,
- * and the game in play on foot -- no menu, cutscene, loading or flying level. */
+ * and the game in play on foot -- no menu, cutscene, loading or flying level.
+ * (s_pause_menu is no sign of a menu: it stays set in play after one.) */
 int video_settings_weapon_wheel(void)
 {
-    return s_values[SET_WEAPON_WHEEL] && s_wheel_font && !s_in_menu && !s_front_end && !s_pause_menu && !s_cinema &&
+    return s_values[SET_WEAPON_WHEEL] && s_wheel_font && !s_in_menu && !s_front_end && !s_cinema &&
            !s_loading && !s_flying_level;
 }
 
@@ -3750,9 +3751,9 @@ static void apply_dlaa_scene(void)
 void video_settings_screen(int front_end, int pause_menu)
 {
     s_pause_menu = pause_menu;
-    if (front_end == s_front_end && !s_cinema) return;
+    if (front_end == s_front_end) return;      /* the pause menu's: a cutscene paused goes on after it */
     s_front_end = front_end;
-    s_cinema = 0;      /* a level or menu left mid-cutscene */
+    s_cinema = 0;      /* a level left mid-cutscene */
     apply_dlaa_scene();
     apply_aspect();
     apply_frames();
@@ -3769,6 +3770,7 @@ void video_settings_cinema(int on)
 
 void video_settings_loading(int on)
 {
+    if (on) s_cinema = 0;      /* a level left mid-cutscene for another */
     if (on == s_loading) return;
     s_loading = on;
     apply_dlaa_scene();
