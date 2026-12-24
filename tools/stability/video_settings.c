@@ -32,7 +32,7 @@ int main(void)
     assert(value_index(SET_LIGHTING, "all") < 0);
     assert(in_game_text(SET_LIGHTING) && text_label(SET_LIGHTING) == GAME_TEXT_LIGHTING);
     /* Resampling: xemu's by default, on Sound Options. */
-    assert(k_settings[SET_RENDERER].count == COUNT(k_renderer_names) && k_settings[SET_RENDERER].fallback == 0);
+    assert(k_settings[SET_RENDERER].count == COUNT(k_renderer_names) && k_settings[SET_RENDERER].fallback == 1);
     assert(value_index(SET_RENDERER, "dx11") == 0 && value_index(SET_RENDERER, "D3D12") == 1 && value_index(SET_RENDERER, "Vulkan") == 2);
     assert(value_index(SET_RENDERER, "opengl") < 0 && text_label(SET_RENDERER) + k_settings[SET_RENDERER].count < 256);
     /* Effect order: fixed by default, under Heat haze, its text after Renderer's. */

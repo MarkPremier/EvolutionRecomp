@@ -552,7 +552,7 @@ effect at once and are kept in `turok_settings.ini` beside the exe:
 
 | Row | Values | Same as |
 |-----|--------|---------|
-| Renderer | dx11, dx12, vulkan (dx11 by default: what the game is drawn through, Direct3D 11, Direct3D 12 or Vulkan; applies at the next start, and until then the page says "Restart the game to apply". The picture is meant to be the same on each; if the chosen one cannot start, the game starts on Direct3D 11. Should the game not show at all, set `renderer=dx11` in `turok_settings.ini`) | `RECOMP_RENDERER` (`d3d11`, `d3d12`, `vulkan`) |
+| Renderer | dx11, dx12, vulkan (dx12 by default, but a settings file from an earlier version keeps the renderer saved in it: what the game is drawn through, Direct3D 11, Direct3D 12 or Vulkan; applies at the next start, and until then the page says "Restart the game to apply". The picture is meant to be the same on each; if the chosen one cannot start, the game starts on Direct3D 11. Should the game not show at all, set `renderer=dx11` in `turok_settings.ini`) | `RECOMP_RENDERER` (`d3d11`, `d3d12`, `vulkan`) |
 | Resolution | auto, 480p, 720p, 960p, 1440p, 1920p, 2160p (lines; the width follows the aspect; auto is the monitor's own: 720 on a 720p laptop, 1080 on 1080p, 800 on a Steam Deck, 2160 on 4K) | `RECOMP_RENDER_SCALE` |
 | Aspect ratio | 4:3, 16:10, 16:9, 21:9, auto (the monitor's) | |
 | Cutscenes | original, wide (original by default: the in-engine cutscenes stay 4:3, as they were framed, with the game's own bars above and below. "wide" gives them the aspect ratio's wider view, as in play; the wider view can show what the camera was meant to leave out of shot) | |

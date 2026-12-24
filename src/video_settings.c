@@ -110,9 +110,11 @@ typedef struct VideoSetting {
 #ifdef _WIN32
 static const char *const k_renderers[] = {"dx11", "dx12", "vulkan"};
 static const char *const k_renderer_names[] = {"d3d11", "d3d12", "vulkan"};
+#define DEFAULT_RENDERER 1              /* Direct3D 12 */
 #else
 static const char *const k_renderers[] = {"vulkan"};
 static const char *const k_renderer_names[] = {"vulkan"};
+#define DEFAULT_RENDERER 0
 #endif
 /* "auto" is the monitor's own lines (the toolkit's automatic_render_scale).
  * 720p, a 720p laptop's own, without the shrinking 960p takes (issue #37). */
@@ -255,7 +257,7 @@ static const VideoSetting k_settings[SETTING_COUNT] = {
      * Game Options, at the end (add_game_rows). */
     {"menus", "menus", k_cutscenes, COUNT(k_cutscenes), 0},
     /* Video Options' first row (video_row_setting); applies at the next start. */
-    {"renderer", "renderer", k_renderers, COUNT(k_renderers), 0},
+    {"renderer", "renderer", k_renderers, COUNT(k_renderers), DEFAULT_RENDERER},
     /* On Video Options, under Heat haze (video_row_setting). Fixed: what is in
      * front covers what is behind -- fire over lamps, water and mist over blood,
      * gibs and dust (recomp_manual.c, "Fire over the lamps"). */
