@@ -2637,6 +2637,46 @@ void sub_00054A60(void)
     sub_00054A60_gen();
 }
 
+/* ── The menus' widescreen stage (sub_00034F40) ────────────────
+ *
+ * The file manager's this-call mounting an archive (path, whether to copy it,
+ * how much of its start to keep in memory; ret 12). It goes first in the list
+ * at +0x34, where files are looked for: {next, previous, path, index begin,
+ * index end}, an index entry {offset, size, key, CRC}, sorted by key. So a
+ * screen's preload archive (autolists\<name>0.tre) goes before patch0.tre,
+ * and the stage's model in the front end's would hide the widened one there
+ * (video_settings.c, "The menus' stage"). Its key is changed, the order kept,
+ * and the game finds patch0.tre's. */
+extern void sub_00034F40_gen(void);
+
+void sub_00034F40(void)
+{
+    static const char preload[] = "\\autolists\\frontendbackground0.tre";
+    uint32_t manager = g_ecx, path = TUROK_MEM32(g_esp + 4), archive, entry, end;
+    const char *text = (const char *)((uintptr_t)path + g_xbox_mem_offset);
+    char name[260];
+    size_t n = 0;
+    if (path)
+        while (n + 1 < sizeof name && (name[n] = text[n]) != 0) {
+            if (name[n] >= 'A' && name[n] <= 'Z') name[n] += 32;
+            n++;
+        }
+    name[n] = 0;
+    sub_00034F40_gen();
+    if (n < sizeof preload - 1 || strcmp(name + n - (sizeof preload - 1), preload) || !video_settings_stage()) return;
+    archive = TUROK_MEM32(manager + 0x34u);
+    if (archive == manager + 0x34u) return;
+    entry = TUROK_MEM32(archive + 0xCu);
+    end = TUROK_MEM32(archive + 0x10u);
+    for (; entry && entry + 16 <= end; entry += 16) {
+        if (TUROK_MEM32(entry + 8) != VIDEO_STAGE_KEY) continue;
+        if (entry + 32 <= end && TUROK_MEM32(entry + 24) == VIDEO_STAGE_KEY + 1) return;
+        TUROK_MEM32(entry + 8) = VIDEO_STAGE_KEY + 1;
+        fprintf(stderr, "[TUROK] menus' stage: patch0.tre's\n");
+        return;
+    }
+}
+
 /* ── The loading screen (game object vtable 0x209D60) ──────────
  *
  * The game object's this-calls at +0x2C (sub_000FFA00) put the loading

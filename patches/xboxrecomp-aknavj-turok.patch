@@ -31076,10 +31076,10 @@ index 0000000..bfb7176
 +}  /* namespace gfx */
 diff --git a/src/kernel/nv2a_gpu.cpp b/src/kernel/nv2a_gpu.cpp
 new file mode 100644
-index 0000000..bacd42d
+index 0000000..d9b5db3
 --- /dev/null
 +++ b/src/kernel/nv2a_gpu.cpp
-@@ -0,0 +1,8108 @@
+@@ -0,0 +1,8091 @@
 +#include "nv2a_gpu.h"
 +#include <d3d11.h>
 +#include <d3d11_1.h>
@@ -31810,12 +31810,6 @@ index 0000000..bacd42d
 +
 +static float wide_factor = 1.0f;
 +static std::atomic<float> pending_wide_factor{-1.0f};
-+/* Fill (nv2a_gpu_set_wide_fill): a 3D draw keeps its 4:3 view across the
-+ * wider target and has the y row of its projection multiplied by the factor
-+ * instead, so the view fills the width and loses some of its top and bottom
-+ * rather than showing more at the sides -- for a scene built to end just
-+ * past 4:3's edges, such as a menu's stage. */
-+static std::atomic<bool> wide_fill{false};
 +static bool wide_frames = true;             /* this frame's targets are wide */
 +static unsigned frames_without_3d, screen_3d_draws;
 +
@@ -34348,13 +34342,6 @@ index 0000000..bacd42d
 +extern "C" void nv2a_gpu_set_wide_factor(float factor)
 +{
 +    pending_wide_factor.store(factor >= 1.0f && factor <= 4.0f ? factor : 1.0f);
-+}
-+
-+/* 3D draws fill the wider screen by cropping their top and bottom (1) or
-+ * see more at the sides (0, Hor+). From the next draw; any thread. */
-+extern "C" void nv2a_gpu_set_wide_fill(int fill)
-+{
-+    wide_fill.store(fill != 0);
 +}
 +
 +static void readback_failed(const char *kind, HRESULT result, const char *operation = "map")
@@ -38374,11 +38361,7 @@ index 0000000..bacd42d
 +    }
 +    bool squeeze_2d = false;
 +    if (widened > 1.001f) {
-+        if (state->fixed_transform) {
-+            bool fill = wide_fill.load(std::memory_order_relaxed);
-+            scale_fixed_projection(constants.vertex_constants, fill ? 1 : 0, fill ? widened : 1.0f / widened, constants.viewport);
-+        } else if (projection >= 0 && wide_fill.load(std::memory_order_relaxed))
-+            for (int component = 0; component < 4; component++) constants.vertex_constants[projection + 1][component] *= widened;
++        if (state->fixed_transform) scale_fixed_projection(constants.vertex_constants, 0, 1.0f / widened, constants.viewport);
 +        else if (projection >= 0)
 +            for (int component = 0; component < 4; component++) constants.vertex_constants[projection][component] /= widened;
 +        else if (!nv2a_pb_exec_batch_spans(constants.viewport[0])) {
@@ -39189,10 +39172,10 @@ index 0000000..bacd42d
 +    return gpu != nullptr;
 +}
 diff --git a/src/kernel/nv2a_gpu.h b/src/kernel/nv2a_gpu.h
-index b8d804a..65ecb88 100644
+index b8d804a..bcd611e 100644
 --- a/src/kernel/nv2a_gpu.h
 +++ b/src/kernel/nv2a_gpu.h
-@@ -9,11 +9,85 @@ extern "C" {
+@@ -9,11 +9,82 @@ extern "C" {
  #endif
  
  int nv2a_gpu_available(void);
@@ -39227,9 +39210,6 @@ index b8d804a..65ecb88 100644
 + * registers (most specific first; D3D's c0, c[96], by default) and 2D draws
 + * kept at 4:3. From the next flip; any thread. */
 +void nv2a_gpu_set_wide_factor(float factor);
-+/* With a wide factor, 3D draws keep their 4:3 view and fill the width by
-+ * losing some of their top and bottom (1), not see more at the sides (0). */
-+void nv2a_gpu_set_wide_fill(int fill);
 +void nv2a_gpu_set_projection_registers(const int *registers, int count);
 +/* Draw `bgra` (width x height, B8G8R8A8) wherever the title binds a texture
 + * whose bytes in guest memory hash (FNV-1a 64) to `hash`. Before the title
@@ -39278,7 +39258,7 @@ index b8d804a..65ecb88 100644
  void nv2a_gpu_surface_modified(const void *addr, size_t bytes);
  void nv2a_gpu_surface_publish(const void *addr, size_t bytes);
  void nv2a_gpu_invalidate(void);
-@@ -42,6 +116,8 @@ typedef struct Nv2aGpuTexture {
+@@ -42,6 +113,8 @@ typedef struct Nv2aGpuTexture {
  	uint32_t color_key;
  	uint32_t mip_levels;
  	uint32_t disabled; /* sampled by the stage program but the texture unit is off */
@@ -39287,7 +39267,7 @@ index b8d804a..65ecb88 100644
  	float bump_matrix[4], bump_scale, bump_offset;
  	void *decode_context;
  	int (*decode)(void *, uint32_t, uint32_t, uint32_t *);
-@@ -96,6 +172,9 @@ typedef struct Nv2aGpuDraw {
+@@ -96,6 +169,9 @@ typedef struct Nv2aGpuDraw {
  	const uint32_t *vertex_valid;
  	const float (*vertex_constants)[4];
  	uint32_t vertex_start, fixed_transform, flat_shading;
@@ -39297,7 +39277,7 @@ index b8d804a..65ecb88 100644
  	const uint32_t *indices;
  	uint32_t index_count;
  	uint32_t topology, point_size;
-@@ -111,11 +190,33 @@ typedef struct Nv2aGpuDraw {
+@@ -111,11 +187,33 @@ typedef struct Nv2aGpuDraw {
  	float light_infinite_direction[8][4];
  	float light_infinite_half_vector[8][4];
  	float light_spot_direction[8][4];    /* xyz = direction, w = spot cone parameter */

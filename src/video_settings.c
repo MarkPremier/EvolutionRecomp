@@ -55,7 +55,6 @@ extern void xbox_FramebufferSetFullscreen(int on);
 extern int xbox_FramebufferFullscreen(void);
 extern void xbox_SetPresentInterval(int interval);
 extern void nv2a_gpu_set_wide_factor(float factor);
-extern void nv2a_gpu_set_wide_fill(int fill);
 extern void nv2a_gpu_set_projection_registers(const int *registers, int count);
 extern void xbox_Nv2aSetVblankRate(double hz);
 extern void xbox_SetFlipUnlimited(int on);
@@ -251,8 +250,9 @@ static const VideoSetting k_settings[SETTING_COUNT] = {
     /* On Sound Options, under Audio out. */
     {"audio_resampling", "resampling", k_resamplings, COUNT(k_resamplings), 0},
     {"skip_intro", "skip intro", k_switches, COUNT(k_switches), 0},
-    /* The front end's menus at 4:3, as the console's, or filling a wide
-     * screen (issue #38). On Game Options, at the end (add_game_rows). */
+    /* The front end's menus at 4:3, as the console's, or before a stage as wide
+     * as the screen, built at the next start ("The menus' stage"; issue #38). On
+     * Game Options, at the end (add_game_rows). */
     {"menus", "menus", k_cutscenes, COUNT(k_cutscenes), 0},
     /* Video Options' first row (video_row_setting); applies at the next start. */
     {"renderer", "renderer", k_renderers, COUNT(k_renderers), 0},
@@ -1977,7 +1977,8 @@ static void look_not_inverted(Buffer *history)
 static Node *s_multiplayer_screen;     /* multiplayer.ati, while the patch is made */
 
 /* Video Options' note, on BACK's line to its left: "Restart the game ..."
- * while Renderer is not the renderer the game started on, else blank. A
+ * while Renderer is not the renderer the game started on, else blank; and
+ * Game Options' the same for Menus. A
  * copy of BACK's text (TextBack: Proportional.fnt, faded in and out with it),
  * given its text by two links on the deity, copies of Multiplayer's "frag =
  * 0" and "frag != 0": a History cause (COMP 0 equal, 1 not equal) and a
@@ -1985,9 +1986,9 @@ static Node *s_multiplayer_screen;     /* multiplayer.ati, while the patch is ma
  * W_FSX). */
 #define NOTE_RIGHT 8.0f       /* BACK's B button starts at 8.33 */
 #define NOTE_WIDTH 26.0f
-static void add_restart_note(Node *screen)
+static void add_restart_note(Node *screen, int setting, const char *row, int started)
 {
-    static const char *const link_names[2] = {"renderer as started", "renderer changed"};
+    char link_names[2][48];
     static const char *const note_name[1] = {"restartnote"};
     Node *mp_deity = s_multiplayer_screen ? actor_named(s_multiplayer_screen, "DeityNoFade", NULL) : NULL;
     Node *patterns[2] = {link_named(mp_deity, "frag = 0"), link_named(mp_deity, "frag != 0")};
@@ -2001,7 +2002,7 @@ static void add_restart_note(Node *screen)
     if (!back || !deity || !patterns[0] || !patterns[1] || !get_vector(child(back, "POS"), position) ||
             !get_vector(child(back, "SCALE"), scale) || !(vars = child(back, "ACTOR_VARIABLES")) ||
             !child(vars, "W_TMF") || !child(vars, "W_TMN")) {
-        fprintf(stderr, "[VIDEO] video options: not as expected; no restart note\n");
+        fprintf(stderr, "[VIDEO] %s: not as expected; no restart note\n", row);
         return;
     }
     for (i = 0; i < screen->count; i++)
@@ -2023,17 +2024,19 @@ static void add_restart_note(Node *screen)
     node_insert(screen, at + 1, note);
     name_too(deity, "TextBack", note_name, &id, 1);   /* faded in and out with BACK */
 
+    snprintf(link_names[0], sizeof link_names[0], "%s as started", row);
+    snprintf(link_names[1], sizeof link_names[1], "%s changed", row);
     /* Before the row's "renderer > 2", which takes a step past vulkan back
      * (Hist) without these firing again: their texts first, then its. */
-    snprintf(range_name, sizeof range_name, "%s > %d", k_settings[SET_RENDERER].key, k_settings[SET_RENDERER].count - 1);
+    snprintf(range_name, sizeof range_name, "%s > %d", row, k_settings[setting].count - 1);
     range = link_named(deity, range_name);
     for (at = 0; at < deity->count && deity->children[at] != range; at++) {}
     for (k = 0; k < 2; k++) {
         Node *link = node_clone(patterns[k]), *cause = child(link, "CAUSE"), *events = child(link, "EVENTS");
         set_text(link, link_names[k]);
         set_text(child(cause, "HSTF"), VIDEO_HST);
-        set_byte(child(cause, "ITM"), SET_RENDERER + 1);
-        set_byte(child(cause, "VAL"), s_started_renderer);
+        set_byte(child(cause, "ITM"), setting + 1);
+        set_byte(child(cause, "VAL"), started);
         for (j = events ? events->count : 0; j-- > 0;) {
             Node *event = events->children[j];
             if (!is_event(event, "Wdgt.")) { node_remove(events, j); continue; }
@@ -2043,7 +2046,7 @@ static void add_restart_note(Node *screen)
             if (child(event, "W_FSX") && child(event, "W_FSX")->value_size == 4)
                 node_set(child(event, "W_FSX"), &squeeze, 4);   /* as the Italian menus fit their longer words */
             /* Back on the started renderer, the note blank again. */
-            if (!k && range && child(range, "EVENTS") && s_started_renderer == k_settings[SET_RENDERER].count - 1)
+            if (!k && range && child(range, "EVENTS") && started == k_settings[setting].count - 1)
                 node_insert(child(range, "EVENTS"), child(range, "EVENTS")->count, node_clone(event));
         }
         node_insert(deity, at++, link);
@@ -2066,10 +2069,8 @@ static int edit_video_screen(Node *screen, const char *unused)
         page.rows[s].item = setting + 1;
     }
     if (!make_page(screen, &page)) return 0;
-#ifdef _WIN32
-    add_restart_note(screen);
-#else
-    (void)add_restart_note;   /* Renderer's note: no such row */
+#ifdef _WIN32   /* (Linux has no Renderer row) */
+    add_restart_note(screen, SET_RENDERER, k_settings[SET_RENDERER].key, s_started_renderer);
 #endif
     return 1;
 }
@@ -2323,6 +2324,7 @@ static int add_game_rows(Node *screen)
         scale[1] *= TEXT_SCALE;
         set_vector(child(value, "SCALE"), scale);
     }
+    add_restart_note(screen, SET_MENUS, "menus", s_values[SET_MENUS]);
     fprintf(stderr, "[VIDEO] game options: Crosshair style, Crosshair size, Fall damage, Skip intro and Menus added\n");
     return 1;
 }
@@ -2354,6 +2356,148 @@ static int skip_press_start(Node *screen, const char *unused)
     (void)unused;
     if (!is_text(level, "$/Data/Levels/U_JCowlishaw\\Screens\\FirstInteractiveScreen\\FirstInteractiveScreen.atr")) return 0;
     set_text(level, "$/Data/Levels/U_JCowlishaw\\Screens\\InitialSpaceCheck\\InitialSpaceCheck.atr");
+    return 1;
+}
+
+/* ── The menus' stage ─────────────────────────────────────────────
+ *
+ * Behind the front end's menus is a 3D set, like a theatre's: a painted sky,
+ * two cliffs, four pillars, two big trees, plants, sheets of mist and a floor,
+ * built to end just past the edges of a 4:3 screen. With Menus wide it is
+ * rebuilt for the screen's shape in patch0.tre, from the player's own files:
+ * what frames the view at its sides moves out by as much as the view grows, in
+ * one piece; what stands within it is spread out; only the sky, the mist and
+ * the floor are widened. The animals walk on from outside the wider view.
+ *
+ * The set's camera is far off with a long lens (sub_00034F40 in
+ * recomp_manual.c has the game take the model from here). */
+#define STAGE "data\\levels\\u_jcowlishaw\\screens\\frontendbackground\\frontendbackground"
+#define STAGE_MODEL_CRC 0x3634E56Du
+static float s_stage_factor = 1.0f;     /* the width it is built for, over 4:3's */
+
+int video_settings_stage(void)
+{
+    return s_stage_factor > 1.0f;
+}
+
+/* Half the width a 4:3 view has at this depth. */
+static float stage_half(float z)
+{
+    return 0.0509f * (599.0f - z);
+}
+
+static float aspect_ratio(void);
+
+/* How far something at a side moves out. */
+static float stage_side(float x, float z, float factor)
+{
+    float out = (factor - 1) * stage_half(z);
+    return x > 0 ? out : -out;
+}
+
+static float stage_x(float x, float z, float factor)
+{
+    return fabsf(x) < stage_half(z) ? x * factor : x + stage_side(x, z, factor);
+}
+
+static void stage_point(uint8_t *at, float x)
+{
+    memcpy(at, &x, 4);
+}
+
+/* The one model file this is for (every USA disc's): 1116 vertices of 36 bytes
+ * -- leaves, trunks, floor, cliffs, sky -- then the pillars', 27 each of 72,
+ * and the mist's 18 triangles, each with its three corners and its middle. */
+static int widen_stage_model(Buffer *file, float factor)
+{
+    enum { VERTICES = 16351, VERTEX = 36, LEAVES = 0, FLOOR = 982, CLIFFS = 998, SKY = 1112, VERTICES_END = 1116,
+           PILLARS = 56539, PILLAR_VERTEX = 72, PILLAR_POINTS = 27, MIST = 12095, MIST_TRIANGLE = 156 };
+    int i, k;
+    if (file->size != 88855 || crc32_of(file->data, file->size) != STAGE_MODEL_CRC) return 0;
+    for (i = LEAVES; i < VERTICES_END; i++) {
+        uint8_t *at = file->data + VERTICES + i * VERTEX;
+        float x, z;
+        memcpy(&x, at, 4);
+        if (i < FLOOR) z = x < 0 ? 66.0f : 93.0f;       /* the two trees, each whole */
+        else if (i < CLIFFS || i >= SKY) { stage_point(at, x * factor); continue; }
+        else z = 0.0f;
+        stage_point(at, x + stage_side(x, z, factor));
+    }
+    for (i = 0; i < 4; i++) {
+        uint8_t *pillar = file->data + PILLARS + i * PILLAR_POINTS * PILLAR_VERTEX;
+        float low[2] = {1e9f, 1e9f}, high[2] = {-1e9f, -1e9f}, v[3], x, move;
+        for (k = 0; k < PILLAR_POINTS; k++) {
+            memcpy(v, pillar + k * PILLAR_VERTEX, 12);
+            if (v[0] < low[0]) low[0] = v[0];
+            if (v[0] > high[0]) high[0] = v[0];
+            if (v[2] < low[1]) low[1] = v[2];
+            if (v[2] > high[1]) high[1] = v[2];
+        }
+        x = (low[0] + high[0]) / 2;
+        move = stage_x(x, (low[1] + high[1]) / 2, factor) - x;
+        for (k = 0; k < PILLAR_POINTS; k++) {
+            memcpy(v, pillar + k * PILLAR_VERTEX, 4);
+            stage_point(pillar + k * PILLAR_VERTEX, v[0] + move);
+        }
+    }
+    for (i = 0; i < 18; i++) {
+        static const int corners[] = {4, 16, 28, 136};
+        for (k = 0; k < COUNT(corners); k++) {
+            uint8_t *at = file->data + MIST + i * MIST_TRIANGLE + corners[k];
+            float x;
+            memcpy(&x, at, 4);
+            stage_point(at, x * factor);
+        }
+    }
+    return 1;
+}
+
+static int actor_file_is(const Node *actor, const char *name)
+{
+    size_t n = strlen(name);
+    return actor->value_size > n && !_strnicmp((const char *)actor->value + actor->value_size - n, name, n) &&
+           actor->value[actor->value_size - n - 1] == '\\';
+}
+
+static void stage_move(Node *position, float factor)
+{
+    float at[3];
+    if (!get_vector(position, at)) return;
+    at[0] = stage_x(at[0], at[2], factor);
+    set_vector(position, at);
+}
+
+/* Its plants, animals and their paths, and the room the butterflies and the
+ * pteranodons fly in; not what is there only for its events, sound or light. */
+static void widen_stage_actors(Node *screen, float factor)
+{
+    static const char *const left_alone[] = {"screenproxy.atr", "deity.atr", "box.atr", "point.atr", "ambient.atr"};
+    uint32_t i, j;
+    int k;
+    for (i = 0; i < screen->count; i++) {
+        Node *node = screen->children[i];
+        if (!strcmp(node->name, "PATH")) {
+            Node *nodes = child(node, "NODES");
+            for (j = 0; nodes && j < nodes->count; j++) stage_move(child(nodes->children[j], "POS"), factor);
+        }
+        if (strcmp(node->name, "ACTOR")) continue;
+        for (k = 0; k < COUNT(left_alone) && !actor_file_is(node, left_alone[k]); k++) {}
+        if (k < COUNT(left_alone)) continue;
+        stage_move(child(node, "POS"), factor);
+        if (actor_file_is(node, "cylinder.atr")) {
+            float scale[3];
+            if (!get_vector(child(node, "SCALE"), scale)) continue;
+            scale[0] *= factor;
+            set_vector(child(node, "SCALE"), scale);
+        }
+    }
+}
+
+/* The menu background: Skip intro's change ("skip"), then the stage's. */
+static int background_screen(Node *screen, const char *skip)
+{
+    if (skip && !skip_press_start(screen, NULL)) return 0;
+    if (s_stage_factor > 1.0f) widen_stage_actors(screen, s_stage_factor);
     return 1;
 }
 
@@ -2601,7 +2745,7 @@ static int write_patch(const char *game_dir)
            SOUND_OPTIONS, PAUSE_SOUND_OPTIONS, GAME_OPTIONS, PAUSE_GAME_OPTIONS, BOOT_SCREEN, SPACE_CHECK_SCREEN,
            CONTROL_HISTORY, PC_CONTROLS_HISTORY, GAME_TEXT,
            MOVIE_SCREENS, LANGUAGE_TEXT = MOVIE_SCREENS + COUNT(k_movie_screens), EDITED_TEXT = LANGUAGE_TEXT + 2 * COUNT(k_text_languages),
-           FILE_COUNT = EDITED_TEXT + TEXT_EDIT_FILES + 2 };
+           FILE_COUNT = EDITED_TEXT + TEXT_EDIT_FILES + 3 };
     PatchFile files[FILE_COUNT];
     size_t options_text_size, game_text_size, used = EDITED_TEXT;
     Trees trees;
@@ -2746,14 +2890,31 @@ static int write_patch(const char *game_dir)
             buffer_put(&out->data, from_text->data.data + base, from_text->data.size - base);
         }
     used += edit_texts(&trees, &files[EDITED_TEXT], TEXT_EDIT_FILES);
-    if (s_values[SET_SKIP_INTRO]) {
-        const char *splash = SCREENS "splashsequence\\splashsequence.ati";
-        const char *background = SCREENS "frontendbackground\\frontendbackground.ati";
-        if (patch_screen(&trees, splash, splash, &files[used], skip_startup_splash, NULL) &&
-            patch_screen(&trees, background, background, &files[used + 1], skip_press_start, NULL))
-            used += 2;
-        else
+    {
+        const char *splash = SCREENS "splashsequence\\splashsequence.ati", *background = STAGE ".ati";
+        PatchFile *model = &files[used];
+        float factor = s_values[SET_MENUS] ? aspect_ratio() * 3 / 4 : 1.0f;
+        int skip = 0;
+        if (factor > 1.001f && trees_read(&trees, STAGE ".mtf", &model->data)) {
+            if (widen_stage_model(&model->data, factor)) {
+                model->key = VIDEO_STAGE_KEY;
+                s_stage_factor = factor;
+                used++;
+            } else
+                fprintf(stderr, "[VIDEO] menus: this disc's stage is another; it stays 4:3\n");
+        }
+        if (s_values[SET_SKIP_INTRO] && !(skip = patch_screen(&trees, splash, splash, &files[used], skip_startup_splash, NULL)))
             fprintf(stderr, "[VIDEO] Skip intro: startup screens could not be patched\n");
+        if (skip || s_stage_factor > 1.0f) {
+            if (patch_screen(&trees, background, background, &files[used + skip], background_screen, skip ? "skip" : NULL))
+                used += (size_t)skip + 1;
+            else {
+                fprintf(stderr, "[VIDEO] the menus' background could not be patched\n");
+                if (s_stage_factor > 1.0f) used--;
+                s_stage_factor = 1.0f;
+            }
+        }
+        if (s_stage_factor > 1.0f) fprintf(stderr, "[VIDEO] menus: stage built %.3f times as wide\n", s_stage_factor);
     }
     snprintf(path, sizeof path, "%s" HOST_SEP "patch0.tre", game_dir);
 
@@ -3081,10 +3242,12 @@ static DEVMODEA monitor_mode(void)
 
 /* Widescreen: the screen's width over 4:3's. The front end stays 4:3 (its
  * stage is a 3D set built to end just past the 4:3 edges) unless Menus is
- * set to wide, which fills the width with that 4:3 view, a little of its top
- * and bottom lost (nv2a_gpu_set_wide_fill); the menus themselves keep their
- * shape. The in-engine cutscenes stay 4:3, framed with their own bars,
- * unless Cutscenes is set to wide. */
+ * set to wide, which has the stage built as wide as the screen at start-up
+ * ("The menus' stage"); the menus themselves keep their shape. The view is
+ * never wider than the stage that was built: after a change of the setting or
+ * the shape, it has black at its sides until the next start. The in-engine
+ * cutscenes stay 4:3, framed with their own bars, unless Cutscenes is set to
+ * wide. */
 static float aspect_ratio(void)
 {
     static const float ratios[] = {4.0f / 3, 16.0f / 10, 16.0f / 9, 64.0f / 27, 0};
@@ -3097,24 +3260,22 @@ static float aspect_ratio(void)
 }
 
 static float s_wide_factor = 1.0f;
-static int s_wide_fill;   /* the front end's 4:3 view filling the width */
 
 static void apply_aspect(void)
 {
     int cutscene_4_3 = s_cinema && !s_values[SET_CUTSCENES];
     int menus_4_3 = s_front_end && !s_values[SET_MENUS];
     s_wide_factor = menus_4_3 || cutscene_4_3 || s_loading ? 1.0f : aspect_ratio() * 3 / 4;
-    s_wide_fill = s_front_end && s_values[SET_MENUS];
-    nv2a_gpu_set_wide_fill(s_wide_fill);
+    if (s_front_end && s_wide_factor > s_stage_factor) s_wide_factor = s_stage_factor;
     nv2a_gpu_set_wide_factor(s_wide_factor);
 }
 
-/* How much wider than 4:3 the view now is (1 in the front end, filled or
- * not, and in 4:3 cutscenes): the game's culling is widened by it
+/* How much wider than 4:3 the view now is (1 in 4:3 menus and cutscenes): the
+ * game's culling is widened by it
  * (recomp_manual.c). */
 float video_settings_wide_factor(void)
 {
-    return s_wide_fill ? 1.0f : s_wide_factor;
+    return s_wide_factor;
 }
 
 /* The frame limit is the emulated vertical blank's rate (each flip waits for

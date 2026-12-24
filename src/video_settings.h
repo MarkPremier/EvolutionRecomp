@@ -15,6 +15,9 @@ void video_settings_start(const char *game_dir);
 /* The title entered a screen: the front end (shown 4:3 and at the console's
  * frame rate), the pause menu's first screen, or else the game. */
 void video_settings_screen(int front_end, int pause_menu);
+/* Whether patch0.tre has the menus' stage widened, and its model's key there. */
+#define VIDEO_STAGE_KEY 0xD5E3523Fu
+int video_settings_stage(void);
 
 /* The screen loader's object and the file it is loading: a menu screen's
  * entries take the mouse (the menu pointer). */
