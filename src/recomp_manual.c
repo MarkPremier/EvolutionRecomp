@@ -427,7 +427,7 @@ void sub_0017D5C0(void)
         TUROK_MEM32(self + 0x404u) = map;
     }
     fprintf(stderr, "[SHADOW] shadow manager: %ux%u map, %s shadows\n", TUROK_MEM32(self + 0x400u),
-            TUROK_MEM32(self + 0x404u), video_settings_enhanced_shadows() ? "enhanced" : "xbox");
+            TUROK_MEM32(self + 0x404u), video_settings_enhanced_shadows() ? "enhanced" : "original");
 }
 
 /* ── Shadow area around the player (sub_0017DAF0) ──────────────
@@ -496,6 +496,41 @@ void sub_0001FD20(void)
         }
     }
     sub_0001FD20_gen();
+}
+
+/* ── The shadow light's near plane (sub_0001FD60) ──────────────
+ *
+ * The next thing the fit sets is the light camera's near and far planes: 0.1
+ * and 400 units past the target, with the light 256 to 1005 units away
+ * (seen in five levels). Nearly all of the map's depth goes to the first few
+ * units from the light, where nothing is: at the creatures one 16-bit step
+ * is 10 to 150 units deep, and even as floats, which the enhanced maps are,
+ * the farthest lights left half a unit between two depths. The renderer's
+ * tests of what lies behind what were only as good as that. With enhanced
+ * shadows the near plane is a quarter of the way to the target
+ * (RECOMP_SHADOW_NEAR: another part of it, 0 the game's own), still 190
+ * units or more above it: two hundred times finer and better. */
+extern void sub_0001FD60_gen(void);
+
+void sub_0001FD60(void)
+{
+    static float part = -1.0f;
+    uint32_t self = s_shadow_fit;
+
+    if (part < 0) {
+        const char *text = getenv("RECOMP_SHADOW_NEAR");
+        part = text ? (float)atof(text) : 0.25f;
+        if (!(part >= 0 && part <= 0.9f)) part = 0.25f;
+    }
+    if (self && g_ecx == self + 0x10u && part > 0 && video_settings_enhanced_shadows()) {
+        float range = guest_float(g_esp + 8) - 400.0f, near_plane = range * part;
+        if (near_plane > guest_float(g_esp + 4) && near_plane < 10000.0f) {
+            uint32_t bits;
+            memcpy(&bits, &near_plane, 4);
+            TUROK_MEM32(g_esp + 4) = bits;
+        }
+    }
+    sub_0001FD60_gen();
 }
 
 /* ── Shadows of models out of view (sub_000F21B0) ──────────────
@@ -2181,9 +2216,12 @@ static void hurt_frame(void);   /* RECOMP_FALL_TRACE, below */
 static void put_guest_float(uint32_t va, float value);   /* below */
 extern float video_settings_look_limit(void);
 
+extern void shadow_level_frame(uint32_t level);   /* shadow_level.h */
+
 void sub_00104600(void)
 {
     s_particle_frame++;
+    shadow_level_frame(g_ecx);
     sub_00104600_gen();
     keep_decals_frame();
     hurt_frame();

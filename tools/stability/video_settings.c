@@ -88,10 +88,10 @@ int main(void)
     assert(value_index(SET_HEAT_HAZE, "sharp") == 2);
     assert(value_index(SET_HEAT_HAZE, "invalid") == -1);
     puts("PASS: Off/Xbox/Enhanced/GameCube modes retain the correct rendering paths and migrate saved legacy names");
-    assert(k_settings[SET_SHADOWS].count == 3 && k_settings[SET_SHADOWS].fallback == 1);
-    assert(value_index(SET_SHADOWS, "Xbox") == 0);
+    assert(k_settings[SET_SHADOWS].count == 2 && k_settings[SET_SHADOWS].fallback == 1);
+    assert(value_index(SET_SHADOWS, "Original") == 0 && value_index(SET_SHADOWS, "xbox") == 0);   /* as saved to v0.7.54 */
     assert(value_index(SET_SHADOWS, "Enhanced") == 1);
-    assert(value_index(SET_SHADOWS, "Enhanced+") == 2);
+    assert(value_index(SET_SHADOWS, "enhanced+") == 1);
     for (int setting = 0; setting < SETTING_COUNT; setting++) {
         if (!in_game_text(setting)) continue;
         /* Clear of the weapon rows' labels, and every key below 188. */
@@ -115,7 +115,7 @@ int main(void)
     assert(shadow_indoor && !video_settings_indoor_level());   /* the fade, with outdoor reach */
     video_settings_level("D:\\Data\\Levels\\Pod-01-Through-The-Jungle\\pod01_03_ttjungle.atr");
     assert(!shadow_indoor);
-    puts("PASS: Enhanced+ has a distinct saved value and menu text, and indoor state follows level changes");
+    puts("PASS: Shadows is original or enhanced, older saved values carry over, and indoor state follows level changes");
     assert(k_settings[SET_CONTROLLER_AIM].fallback == 0);
     assert(k_settings[SET_CONTROLLER_AIM].count == 2);
     assert(value_index(SET_CONTROLLER_AIM, "original") == 0);

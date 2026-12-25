@@ -143,7 +143,7 @@ static const char *const k_distances[] = {"normal", "2x", "4x", "8x"};
 static const char *const k_hazes[] = {"off", "xbox", "enhanced", "gamecube"};
 /* The renderer's API retains its older mode numbers. */
 static const int k_haze_modes[] = {3, 0, 2, 4};
-static const char *const k_shadow_modes[] = {"xbox", "enhanced", "enhanced+"};
+static const char *const k_shadow_modes[] = {"original", "enhanced"};
 /* PPL, per-pixel lighting: the game lights its models per vertex, so a
  * low-polygon character's arms and head share a few values that jump
  * together as it moves or a light comes into range (issue #34). "on"
@@ -438,6 +438,10 @@ static int value_index(int setting, const char *text)
         if (!_stricmp(text, "original")) return 1;
         if (!_stricmp(text, "smooth") || !_stricmp(text, "sharp")) return 2;
     }
+    if (setting == SET_SHADOWS && text) {    /* to v0.7.54, Enhanced+ apart from Enhanced */
+        if (!_stricmp(text, "xbox")) return 0;
+        if (!_stricmp(text, "enhanced+")) return 1;
+    }
     if (setting == SET_LIGHTING && text) {   /* Beta v0.7.42's values */
         if (!_stricmp(text, "original")) return 0;
         if (!_stricmp(text, "per pixel")) return 1;
@@ -479,7 +483,7 @@ void video_settings_load(void)
 #endif
 
     /* A Steam Deck (Steam sets SteamDeck=1 in a game's environment): settings
-     * not yet saved start lighter there -- Xbox shadows, the normal draw
+     * not yet saved start lighter there -- original shadows, the normal draw
      * distance and 4x anisotropy -- for its smaller GPU. Resolution stays
      * auto, the Deck's own 800 lines. */
     env = getenv("SteamDeck");
@@ -3859,9 +3863,9 @@ static int s_flying_level;
  * under a roof is all in shadow, so the shadow map's edge beside the player
  * shows there (recomp_manual.c, sub_0001FD20), and the shadow reaches 32
  * units around the player, not 12. Pod 05, the infiltration, is outdoors
- * but has walkways above the ground, so Enhanced+ fades shadow spill below
- * them there too (nv2a_gpu_set_shadow_indoor: the balcony fade) while the
- * reach stays outdoor. */
+ * but has walkways above the ground, so where the level's surfaces are not
+ * known shadow spill below them fades there too (nv2a_gpu_set_shadow_indoor:
+ * the balcony fade) while the reach stays outdoor. */
 static int s_indoor_level;
 
 void video_settings_level(const char *path)
@@ -3882,11 +3886,11 @@ int video_settings_indoor_level(void)
     return s_indoor_level;
 }
 
-/* Both Enhanced modes use the expanded shadow map and caster range
- * (recomp_manual.c, the toolkit): a 2048 map instead of the game's 512, drawn
+/* Enhanced uses the expanded shadow map and caster range (recomp_manual.c,
+ * the toolkit) and ends shadows at the level's surfaces (shadow_level.c): a 2048 map instead of the game's 512, drawn
  * four times finer again on the GPU, exact depth, four times the reach, a
  * wider area around the player, models out of view casting, high ambient
- * birds not. Xbox: the game's own shadows, none of them. */
+ * birds not. Original: the game's own shadows, none of them. */
 int video_settings_enhanced_shadows(void)
 {
     return s_values[SET_SHADOWS] != 0;

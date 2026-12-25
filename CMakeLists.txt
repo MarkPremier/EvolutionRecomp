@@ -80,7 +80,7 @@ set(GAME_SOURCES
 # The enhanced Options menu drives the fork's D3D11 renderer: Windows, and the
 # Linux GPU build (Vulkan). The CPU renderer keeps the console's menus.
 if(WIN32 OR XBOXRECOMP_GPU_NATIVE)
-    list(APPEND GAME_SOURCES src/video_settings.c src/weapon_wheel.c src/weapon_pictures.c src/subtitles.c)
+    list(APPEND GAME_SOURCES src/video_settings.c src/weapon_wheel.c src/weapon_pictures.c src/subtitles.c src/shadow_level.c)
     if(MSVC)
         set_source_files_properties(src/subtitles.c PROPERTIES COMPILE_OPTIONS /utf-8)    # its text's letters
     endif()

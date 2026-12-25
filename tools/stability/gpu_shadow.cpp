@@ -129,12 +129,10 @@ Pixel test_vertex(uint id:SV_VertexID) {
     };
 
     nv2a_gpu_set_shadow_indoor(1);
-    for (int mode : {0, 1}) {
-        nv2a_gpu_set_shadow_mode(mode);
-        assert(!balcony_shadow_fade(true, 3, 0x30));
-        assert(sample(283.0f, 275.1f) < 0.01f);
-    }
-    nv2a_gpu_set_shadow_mode(2);
+    nv2a_gpu_set_shadow_mode(0);
+    assert(!balcony_shadow_fade(true, 3, 0x30));
+    assert(sample(283.0f, 275.1f) < 0.01f);
+    nv2a_gpu_set_shadow_mode(1);
     assert(!balcony_shadow_fade(false, 3, 0x30));
     assert(!balcony_shadow_fade(true, 2, 0x30));
     assert(!balcony_shadow_fade(true, 3, 0x31));
@@ -147,5 +145,5 @@ Pixel test_vertex(uint id:SV_VertexID) {
     assert(sample(283.0f, 277.5f, 0.15f) > 0.99f);
     nv2a_gpu_set_shadow_indoor(0);
     assert(sample(283.0f, 275.1f) < 0.01f);
-    std::puts("PASS: Enhanced+ keeps same-floor shadows solid and fades spill onto the floor below");
+    std::puts("PASS: The balcony fade keeps same-floor shadows solid and fades spill onto the floor below");
 }

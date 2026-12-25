@@ -87,10 +87,10 @@ index 103d9e1..daa9c28 100644
  The waveOut fallback also waits before reusing an in-flight buffer. Submission
  failures and two-second queue stalls are reported and stop host output,
 diff --git a/src/apu/apu.h b/src/apu/apu.h
-index daaac64..0839e21 100644
+index daaac64..aa96883 100644
 --- a/src/apu/apu.h
 +++ b/src/apu/apu.h
-@@ -34,6 +34,12 @@ void mcpx_apu_mmio_write(MCPXAPUState *d, uint64_t addr, uint64_t val, unsigned
+@@ -34,6 +34,17 @@ void mcpx_apu_mmio_write(MCPXAPUState *d, uint64_t addr, uint64_t val, unsigned
  
  int mcpx_apu_irq_pending(void);
  
@@ -100,10 +100,15 @@ index daaac64..0839e21 100644
 + * overrides it. A voice takes the change when it next starts. */
 +void mcpx_apu_set_resample_quality(int high);
 +
++/* Voices the title wants from the centre, 256 bits (NULL: none): the centre
++ * speaker, or both sides alike with a stereo output, as loud as they were. A
++ * voice that starts anew has no mark until this is called again. */
++void mcpx_apu_mark_voices(const uint32_t centre[8]);
++
  /* Play a 440Hz test tone through the APU pipeline to verify audio output.
   * Directly programs a voice without going through DirectSound. */
  void mcpx_apu_play_test_tone(MCPXAPUState *d);
-@@ -48,6 +54,12 @@ void mcpx_apu_play_test_tone(MCPXAPUState *d);
+@@ -48,6 +59,12 @@ void mcpx_apu_play_test_tone(MCPXAPUState *d);
  
  #define APU_MIXER_MAX_VOICES 64
  
@@ -117,7 +122,7 @@ index daaac64..0839e21 100644
      volatile int     active;       /* 1 = playing, 0 = stopped */
      volatile int     looping;      /* 1 = loop, 0 = one-shot */
 diff --git a/src/apu/apu_core.c b/src/apu/apu_core.c
-index c5c8a86..6beb572 100644
+index c5c8a86..ee8ab47 100644
 --- a/src/apu/apu_core.c
 +++ b/src/apu/apu_core.c
 @@ -85,9 +85,22 @@ uint8_t *mcpx_apu_ram_address(uint64_t addr, uint32_t bytes)
@@ -280,7 +285,7 @@ index c5c8a86..6beb572 100644
          qatomic_set(&d->regs[addr], (uint32_t)val);
          break;
      default:
-@@ -346,9 +438,14 @@ void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
+@@ -346,9 +438,15 @@ void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
  
      /* Try XAudio2 first (lower latency) */
      if (xa2_init()) {
@@ -292,10 +297,11 @@ index c5c8a86..6beb572 100644
 +#ifndef _WIN32
 +    return;
 +#endif
++    if (getenv("RECOMP_AUDIO_SILENT")) return;
      fprintf(stderr, "[APU] XAudio2 unavailable, falling back to waveOut\n");
  
      WAVEFORMATEX wfx = { 0 };
-@@ -405,8 +502,9 @@ void mcpx_apu_monitor_finalize(MCPXAPUState *d)
+@@ -405,8 +503,9 @@ void mcpx_apu_monitor_finalize(MCPXAPUState *d)
  /* Optional raw PCM capture for offline analysis (RECOMP_APU_WAV=<base>):
   * <base>.emu.raw = EP/DSP mixdown before the software mixer,
   * <base>.mix.raw = what is actually submitted to the audio backend. */
@@ -306,7 +312,7 @@ index c5c8a86..6beb572 100644
  
  static void apu_wav_capture(const int16_t (*buf)[2], int n, int mix)
  {
-@@ -419,12 +517,19 @@ static void apu_wav_capture(const int16_t (*buf)[2], int n, int mix)
+@@ -419,12 +518,19 @@ static void apu_wav_capture(const int16_t (*buf)[2], int n, int mix)
              g_wav_emu = fopen(path, "wb");
              snprintf(path, sizeof(path), "%s.mix.raw", base);
              g_wav_mix = fopen(path, "wb");
@@ -326,7 +332,7 @@ index c5c8a86..6beb572 100644
  }
  
  /* Declick: a sound that is cut off abruptly makes the mix step from a large
-@@ -499,6 +604,32 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
+@@ -499,6 +605,32 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
          apu_wav_capture((const int16_t (*)[2])d->monitor.frame_buf,
                          num_samples, 1);
  
@@ -359,7 +365,7 @@ index c5c8a86..6beb572 100644
          xa2_submit_samples((const int16_t *)d->monitor.frame_buf, num_samples);
          return;
      }
-@@ -569,11 +700,38 @@ static void throttle(MCPXAPUState *d)
+@@ -569,11 +701,38 @@ static void throttle(MCPXAPUState *d)
  
      int64_t now_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
  
@@ -399,7 +405,7 @@ index c5c8a86..6beb572 100644
      while (!d->pause_requested) {
          now_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
          int64_t remaining_ms = (d->next_frame_time_us - now_us) / 1000;
-@@ -592,6 +750,79 @@ static void throttle(MCPXAPUState *d)
+@@ -592,6 +751,79 @@ static void throttle(MCPXAPUState *d)
   * se_frame - Process one audio frame (VP -> GP -> EP pipeline)
   * ============================================================ */
  
@@ -479,7 +485,7 @@ index c5c8a86..6beb572 100644
  static void se_frame(MCPXAPUState *d)
  {
      mcpx_apu_update_dsp_preference(d);
-@@ -614,9 +845,31 @@ static void se_frame(MCPXAPUState *d)
+@@ -614,9 +846,31 @@ static void se_frame(MCPXAPUState *d)
      float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
      memset(mixbins, 0, sizeof(mixbins));
  
@@ -514,7 +520,7 @@ index c5c8a86..6beb572 100644
  
      d->ep_frame_div++;
  
-@@ -630,6 +883,9 @@ static void se_frame(MCPXAPUState *d)
+@@ -630,6 +884,9 @@ static void se_frame(MCPXAPUState *d)
  static void *mcpx_apu_frame_thread(void *arg)
  {
      MCPXAPUState *d = MCPX_APU_DEVICE(arg);
@@ -524,7 +530,7 @@ index c5c8a86..6beb572 100644
      qemu_mutex_lock(&d->lock);
  
      while (!qatomic_read(&d->exiting)) {
-@@ -695,9 +951,16 @@ static void *mcpx_apu_frame_thread(void *arg)
+@@ -695,9 +952,16 @@ static void *mcpx_apu_frame_thread(void *arg)
           * thread starved there indefinitely: Burnout 3 froze on its vehicle
           * select, blocked in voice_lock at raised IRQL, which in turn held
           * off every USB interrupt. */
@@ -544,7 +550,7 @@ index c5c8a86..6beb572 100644
      }
  
      qemu_mutex_unlock(&d->lock);
-@@ -845,27 +1108,27 @@ void mcpx_apu_dispatch_mmio(MCPXAPUState *d, hwaddr addr, uint64_t val,
+@@ -845,27 +1109,27 @@ void mcpx_apu_dispatch_mmio(MCPXAPUState *d, hwaddr addr, uint64_t val,
          /* VP region */
          hwaddr vp_addr = addr - 0x20000;
          if (is_write) {
@@ -1232,7 +1238,7 @@ index 1d1cbf9..6ebb52e 100644
  /* Little-endian physical memory reads */
  static inline uint32_t ldl_le_phys(void *as, hwaddr addr) {
 diff --git a/src/apu/apu_state.h b/src/apu/apu_state.h
-index 342f1f8..2cc3e90 100644
+index 342f1f8..9b5249d 100644
 --- a/src/apu/apu_state.h
 +++ b/src/apu/apu_state.h
 @@ -100,6 +100,13 @@ static inline float run_svf(sv_filter *sv, float in) {
@@ -1273,14 +1279,14 @@ index 342f1f8..2cc3e90 100644
 +    int resampler_type;            /* its SRC_SINC_* converter */
      sv_filter svf[2];
      HrtfFilter hrtf;
-+    float gain[8];                 /* what each of the voice's volumes has reached */
++    float gain[9];                 /* what each of the voice's volumes has reached; the last: the centre */
 +    bool gain_set;                 /* false until its first block */
  } MCPXAPUVoiceFilter;
  
 +/* Where a voice's sound stood at the end of the last block it was played in. */
 +typedef struct MCPXAPUVoiceEnd {
-+    float level[8];
-+    uint8_t bin[8];
++    float level[9];
++    uint8_t bin[9];
 +    uint8_t list;
 +    bool heard, now;               /* heard and not yet let go of; played in this block */
 +} MCPXAPUVoiceEnd;
@@ -1308,7 +1314,7 @@ index 342f1f8..2cc3e90 100644
      struct {
          int current_entry;
 diff --git a/src/apu/apu_vp.c b/src/apu/apu_vp.c
-index 7c36737..7cc0505 100644
+index 7c36737..d4d7ccb 100644
 --- a/src/apu/apu_vp.c
 +++ b/src/apu/apu_vp.c
 @@ -21,6 +21,7 @@
@@ -1425,7 +1431,7 @@ index 7c36737..7cc0505 100644
             ctz32(mask);
  }
  
-@@ -115,17 +176,43 @@ static void voice_set_mask(MCPXAPUState *d, uint16_t voice_handle,
+@@ -115,17 +176,58 @@ static void voice_set_mask(MCPXAPUState *d, uint16_t voice_handle,
                             hwaddr offset, uint32_t mask, uint32_t val)
  {
      hwaddr voice = d->regs[NV_PAPU_VPVADDR] + voice_handle * NV_PAVS_SIZE;
@@ -1465,6 +1471,21 @@ index 7c36737..7cc0505 100644
 +            voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, 0xFFFFFFFFu), voice_trace_pending[v]);
 +}
 +
++/* mcpx_apu_mark_voices: those from the centre. */
++static volatile LONG g_marks[8];
++
++void mcpx_apu_mark_voices(const uint32_t centre[8])
++{
++    for (int i = 0; i < 8; i++) InterlockedExchange(&g_marks[i], centre ? (LONG)centre[i] : 0);
++}
++
++static bool voice_marked(uint16_t v) { return ((uint32_t)g_marks[v / 32] >> (v % 32) & 1u) != 0; }
++
++static void voice_unmark(uint16_t v)
++{
++    if (voice_marked(v)) qatomic_and(&g_marks[v / 32], ~(1u << (v % 32)));
++}
++
  static void voice_off(MCPXAPUState *d, uint16_t v)
  {
 +    if (out_of_range("voice", v, MCPX_HW_MAX_VOICES)) return;
@@ -1472,7 +1493,7 @@ index 7c36737..7cc0505 100644
      voice_set_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
                     NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE, 0);
  
-@@ -133,45 +220,75 @@ static void voice_off(MCPXAPUState *d, uint16_t v)
+@@ -133,45 +235,75 @@ static void voice_off(MCPXAPUState *d, uint16_t v)
                                   NV_PAVS_VOICE_CFG_FMT_DATA_TYPE) != 0;
      int notifier = MCPX_HW_NOTIFIER_SSLA_DONE;
      if (stream) {
@@ -1562,7 +1583,7 @@ index 7c36737..7cc0505 100644
  }
  
  /* ============================================================
-@@ -181,9 +298,32 @@ static void set_hrir_coeff_tar(MCPXAPUState *d, int channel, int coeff_idx,
+@@ -181,9 +313,32 @@ static void set_hrir_coeff_tar(MCPXAPUState *d, int channel, int coeff_idx,
  static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
  {
      unsigned int slot;
@@ -1598,7 +1619,7 @@ index 7c36737..7cc0505 100644
      unsigned int selected_handle, list;
  
      switch (method) {
-@@ -197,10 +337,15 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -197,10 +352,16 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
  
      case NV1BA0_PIO_VOICE_ON: {
          selected_handle = argument & NV1BA0_PIO_VOICE_ON_HANDLE;
@@ -1606,6 +1627,7 @@ index 7c36737..7cc0505 100644
  
          bool locked = is_voice_locked(d, (uint16_t)selected_handle);
          if (!locked) voice_lock(d, (uint16_t)selected_handle, true);
++        voice_unmark((uint16_t)selected_handle);
  
 +        if (voice_event_trace()) {
 +            voice_trace_pending[selected_handle] = true;
@@ -1614,7 +1636,7 @@ index 7c36737..7cc0505 100644
          list = GET_MASK(d->regs[NV_PAPU_FEAV], NV_PAPU_FEAV_LST);
          if (list != NV1BA0_PIO_SET_ANTECEDENT_VOICE_LIST_INHERIT) {
              unsigned int top_reg = voice_list_regs[list - 1].top;
-@@ -282,6 +427,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -282,6 +443,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
  
      case NV1BA0_PIO_VOICE_RELEASE: {
          selected_handle = argument & NV1BA0_PIO_VOICE_ON_HANDLE;
@@ -1622,7 +1644,7 @@ index 7c36737..7cc0505 100644
  
          bool locked = is_voice_locked(d, (uint16_t)selected_handle);
          if (!locked) voice_lock(d, (uint16_t)selected_handle, true);
-@@ -308,13 +454,22 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -308,13 +470,22 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
      }
  
      case NV1BA0_PIO_VOICE_OFF:
@@ -1647,7 +1669,7 @@ index 7c36737..7cc0505 100644
          break;
  
      case NV1BA0_PIO_SET_CURRENT_HRTF_ENTRY:
-@@ -362,8 +517,8 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -362,8 +533,8 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
                         NV_PAVS_VOICE_CFG_HRTF_TARGET,
                         NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE, handle);
          if (current_voice < MCPX_HW_MAX_3D_VOICES &&
@@ -1658,7 +1680,7 @@ index 7c36737..7cc0505 100644
              hrtf_filter_set_target_params(&d->vp.filters[current_voice].hrtf,
                                            d->vp.hrtf.entries[handle].hrir,
                                            d->vp.hrtf.entries[handle].itd);
-@@ -374,6 +529,26 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -374,6 +545,26 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
      case NV1BA0_PIO_SET_VOICE_TAR_VOLA:
          voice_set_mask(d, (uint16_t)d->regs[NV_PAPU_FECV],
                         NV_PAVS_VOICE_TAR_VOLA, 0xFFFFFFFF, argument);
@@ -1685,7 +1707,7 @@ index 7c36737..7cc0505 100644
          break;
      case NV1BA0_PIO_SET_VOICE_TAR_VOLB:
          voice_set_mask(d, (uint16_t)d->regs[NV_PAPU_FECV],
-@@ -429,7 +604,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -429,7 +620,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
      case NV1BA0_PIO_SET_CURRENT_INBUF_SGE_OFFSET: {
          hwaddr sge_address =
              d->regs[NV_PAPU_VPSGEADDR] + d->vp.inbuf_sge_handle * 8;
@@ -1694,7 +1716,7 @@ index 7c36737..7cc0505 100644
                      argument & NV1BA0_PIO_SET_CURRENT_INBUF_SGE_OFFSET_PARAMETER);
          break;
      }
-@@ -442,7 +617,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -442,7 +633,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
      case NV1BA0_PIO_SET_CURRENT_OUTBUF_SGE_OFFSET: {
          hwaddr sge_address =
              d->regs[NV_PAPU_VPSGEADDR] + d->vp.outbuf_sge_handle * 8;
@@ -1703,7 +1725,7 @@ index 7c36737..7cc0505 100644
                      argument & NV1BA0_PIO_SET_CURRENT_OUTBUF_SGE_OFFSET_PARAMETER);
          break;
      }
-@@ -450,7 +625,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -450,7 +641,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
      case NV1BA0_PIO_SET_VOICE_SSL_A: {
          int ssl = 0;
          int current_voice = d->regs[NV_PAPU_FECV];
@@ -1712,7 +1734,7 @@ index 7c36737..7cc0505 100644
          d->vp.ssl[current_voice].base[ssl] =
              GET_MASK(argument, NV1BA0_PIO_SET_VOICE_SSL_A_BASE);
          d->vp.ssl[current_voice].count[ssl] =
-@@ -460,7 +635,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -460,7 +651,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
      case NV1BA0_PIO_SET_VOICE_SSL_B: {
          int ssl = 1;
          int current_voice = d->regs[NV_PAPU_FECV];
@@ -1721,7 +1743,7 @@ index 7c36737..7cc0505 100644
          d->vp.ssl[current_voice].base[ssl] =
              GET_MASK(argument, NV1BA0_PIO_SET_VOICE_SSL_A_BASE);
          d->vp.ssl[current_voice].count[ssl] =
-@@ -488,10 +663,15 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -488,10 +679,15 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
  
      case SE2FE_IDLE_VOICE:
          if (d->regs[NV_PAPU_FETFORCE1] & NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE) {
@@ -1741,7 +1763,7 @@ index 7c36737..7cc0505 100644
              d->set_irq = true;
          }
          break;
-@@ -499,21 +679,20 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -499,21 +695,20 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
      default:
          /* Handle range-based cases that can't use case ranges in MSVC */
          if (method >= NV1BA0_PIO_SET_HRIR && method < NV1BA0_PIO_SET_HRIR_X) {
@@ -1771,7 +1793,7 @@ index 7c36737..7cc0505 100644
              int16_t itd = (int16_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_ITD);
              set_hrir_coeff_tar(d, 0, 30, left30);
              set_hrir_coeff_tar(d, 1, 30, right30);
-@@ -524,7 +703,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -524,7 +719,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
              hwaddr addr = d->regs[NV_PAPU_VPSSLADDR]
                            + (d->vp.ssl_base_page * 8)
                            + (method - NV1BA0_PIO_SET_SSL_SEGMENT_OFFSET);
@@ -1780,7 +1802,7 @@ index 7c36737..7cc0505 100644
          } else if (method >= NV1BA0_PIO_SET_SUBMIX_HEADROOM &&
                     method <= NV1BA0_PIO_SET_SUBMIX_HEADROOM + 4 * (NUM_MIXBINS - 1)) {
              assert((method & 3) == 0);
-@@ -580,7 +759,7 @@ static hwaddr get_data_ptr(hwaddr sge_base, unsigned int max_sge, uint32_t addr)
+@@ -580,7 +775,7 @@ static hwaddr get_data_ptr(hwaddr sge_base, unsigned int max_sge, uint32_t addr)
      unsigned int entry = addr / TARGET_PAGE_SIZE;
      assert(entry <= max_sge);
      uint32_t prd_address =
@@ -1789,7 +1811,7 @@ index 7c36737..7cc0505 100644
      return prd_address + addr % TARGET_PAGE_SIZE;
  }
  
-@@ -730,7 +909,7 @@ static float voice_step_envelope(MCPXAPUState *d, uint16_t v, uint32_t reg_0,
+@@ -730,7 +925,7 @@ static float voice_step_envelope(MCPXAPUState *d, uint16_t v, uint32_t reg_0,
  static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                         int num_samples_requested)
  {
@@ -1798,7 +1820,7 @@ index 7c36737..7cc0505 100644
      bool stereo = voice_get_mask(d, (uint16_t)v, NV_PAVS_VOICE_CFG_FMT,
                                   NV_PAVS_VOICE_CFG_FMT_STEREO) != 0;
      unsigned int channels = stereo ? 2 : 1;
-@@ -807,8 +986,29 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+@@ -807,8 +1002,29 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
          }
  
          hwaddr addr = d->regs[NV_PAPU_VPSSLADDR] + page * 8;
@@ -1830,7 +1852,7 @@ index 7c36737..7cc0505 100644
          assert(segment_offset != 0);
          assert(segment_length != 0);
          seg_len = (segment_length >> 0) & 0xffff;
-@@ -831,6 +1031,10 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+@@ -831,6 +1047,10 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
      } else {
          block_size = container_size;
      }
@@ -1841,7 +1863,7 @@ index 7c36737..7cc0505 100644
      block_size *= samples_per_block;
  
      int sample_count = 0;
-@@ -843,8 +1047,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+@@ -843,8 +1063,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                  uint32_t linear_addr = block_index * (uint32_t)block_size;
                  if (stream) {
                      hwaddr addr = segment_offset + linear_addr;
@@ -1851,7 +1873,7 @@ index 7c36737..7cc0505 100644
                  } else {
                      linear_addr += ba;
                      for (unsigned int word_index = 0;
-@@ -911,7 +1114,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+@@ -911,7 +1130,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
          }
      }
  
@@ -1860,7 +1882,7 @@ index 7c36737..7cc0505 100644
          if (stream) {
              d->vp.ssl[v].ssl_seg += 1;
              cbo = 0;
-@@ -929,7 +1132,9 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+@@ -929,7 +1148,9 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                  cbo = lbo;
              } else {
                  cbo = ebo;
@@ -1871,7 +1893,7 @@ index 7c36737..7cc0505 100644
              }
          }
      }
-@@ -951,11 +1156,10 @@ static long voice_resample_callback(void *cb_data, float **data)
+@@ -951,11 +1172,10 @@ static long voice_resample_callback(void *cb_data, float **data)
  {
      MCPXAPUVoiceFilter *filter = cb_data;
      uint16_t v = filter->voice;
@@ -1884,7 +1906,7 @@ index 7c36737..7cc0505 100644
          int active = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
                                      NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
          if (!active) {
-@@ -964,13 +1168,13 @@ static long voice_resample_callback(void *cb_data, float **data)
+@@ -964,13 +1184,13 @@ static long voice_resample_callback(void *cb_data, float **data)
          int count = voice_get_samples(
              d, v, &filter->resample_buf[sample_count],
              NUM_SAMPLES_PER_FRAME - sample_count);
@@ -1900,7 +1922,7 @@ index 7c36737..7cc0505 100644
          /* Starvation causes SRC to hang on repeated calls. Provide silence. */
          memset(&filter->resample_buf[sample_count], 0,
                 2 * (NUM_SAMPLES_PER_FRAME - sample_count) * sizeof(float));
-@@ -984,14 +1188,15 @@ static long voice_resample_callback(void *cb_data, float **data)
+@@ -984,14 +1204,15 @@ static long voice_resample_callback(void *cb_data, float **data)
  static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
                            int requested_num, float rate)
  {
@@ -1918,7 +1940,7 @@ index 7c36737..7cc0505 100644
          if (filter->resampler == NULL) {
              fprintf(stderr, "src error: %s\n", src_strerror(err));
              assert(0);
-@@ -1005,7 +1210,7 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
+@@ -1005,7 +1226,7 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
      }
      if (count != requested_num) {
          DPRINTF("resample returned fewer than expected: %d\n", count);
@@ -1927,7 +1949,7 @@ index 7c36737..7cc0505 100644
              return -1;
          }
      }
-@@ -1017,12 +1222,74 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
+@@ -1017,12 +1238,74 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
   * Voice processing (main per-voice function)
   * ============================================================ */
  
@@ -1973,7 +1995,7 @@ index 7c36737..7cc0505 100644
 +    if (!end->heard) return;
 +    end->heard = false;
 +    if (!volume_ramp_enabled()) return;
-+    for (int b = 0; b < 8; b++) {
++    for (int b = 0; b < 9; b++) {
 +        float level = end->level[b];
 +        if (level == 0.0f) continue;
 +        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) mixbins[end->bin[b]][i] += level *= TAIL_KEEP;
@@ -2003,7 +2025,7 @@ index 7c36737..7cc0505 100644
      bool stereo = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
                                   NV_PAVS_VOICE_CFG_FMT_STEREO) != 0;
      unsigned int channels = stereo ? 2 : 1;
-@@ -1067,6 +1334,7 @@ static void voice_process(MCPXAPUState *d,
+@@ -1067,6 +1350,7 @@ static void voice_process(MCPXAPUState *d,
      bool multipass = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
                                      NV_PAVS_VOICE_CFG_FMT_MULTIPASS) != 0;
      dbg->multipass = multipass;
@@ -2011,7 +2033,7 @@ index 7c36737..7cc0505 100644
  
      if (multipass) {
          /* Read from multipass bin */
-@@ -1097,6 +1365,10 @@ static void voice_process(MCPXAPUState *d,
+@@ -1097,6 +1381,10 @@ static void voice_process(MCPXAPUState *d,
               * sat here indefinitely while the title waited in voice_lock. */
              if (count == 0 && ++empty > 4) break;
              sample_count += count;
@@ -2022,7 +2044,7 @@ index 7c36737..7cc0505 100644
          }
      }
  
-@@ -1141,7 +1413,10 @@ static void voice_process(MCPXAPUState *d,
+@@ -1141,7 +1429,10 @@ static void voice_process(MCPXAPUState *d,
          dbg->vol[i] = vol[i];
      }
  
@@ -2034,12 +2056,19 @@ index 7c36737..7cc0505 100644
  
      /* Low-pass filter */
      int fmode = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_MISC,
-@@ -1171,17 +1446,24 @@ static void voice_process(MCPXAPUState *d,
+@@ -1171,17 +1462,38 @@ static void voice_process(MCPXAPUState *d,
          }
      }
  
 -    /* HRTF processing for 3D voices */
 -    if (v < MCPX_HW_MAX_3D_VOICES && g_config.audio.hrtf) {
++    /* From the centre (mcpx_apu_mark_voices): the sound as it is before it is
++     * placed, in the centre's bin, as loud as all the bins it leaves. */
++    const bool centred = channels == 1 && voice_marked(v);
++    float plain[NUM_SAMPLES_PER_FRAME];
++    if (centred || d->vp.filters[v].gain[8] != 0.0f)
++        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) plain[i] = samples[i][0];
++
 +    /* HRTF processing for 3D voices: one sound in, an ear's each out */
 +    bool placed = false;
 +    if (v < MCPX_HW_MAX_3D_VOICES && apu_hrtf_enabled()) {
@@ -2058,13 +2087,24 @@ index 7c36737..7cc0505 100644
 +    MCPXAPUVoiceFilter *state = &d->vp.filters[v];
 +    MCPXAPUVoiceEnd *end = &d->vp.ends[v];
 +    if (!state->gain_set) voice_tail_begin(d, mixbins, v);   /* restarted while it played */
++    float centre = 0.0f, ear[2] = {1.0f, 1.0f};
++    if (centred && placed)         /* what its filters make of it, by power */
++        for (int e = 0; e < 2; e++) {
++            const float *c = state->hrtf.ch[e].hrir_coeff_cur;
++            ear[e] = 0.0f;
++            for (int k = 0; k < HRTF_NUM_TAPS; k++) ear[e] += c[k] * c[k];
++        }
      for (int b = 0; b < 8; b++) {
          float g = ea_value;
          float hr;
-@@ -1191,9 +1473,33 @@ static void voice_process(MCPXAPUState *d,
+@@ -1191,9 +1503,46 @@ static void voice_process(MCPXAPUState *d,
              hr = (float)(1 << d->vp.submix_headroom[bin[b]]);
          }
          g *= attenuate(vol[b]) / hr;
++        if (centred && (bin[b] < 2 || (bin[b] > 3 && bin[b] < 10))) {   /* a speaker's, or its submix's */
++            centre += g * g * ear[b < 4 && b > 1];
++            g = 0.0f;
++        }
 +        /* A placed voice's first four volumes go to the submixes DirectSound
 +         * sets as front left, back left, front right, back right (6 8 7 9):
 +         * two for the left ear, two for the right. All four used to get the
@@ -2087,6 +2127,15 @@ index 7c36737..7cc0505 100644
          }
 +        end->bin[b] = (uint8_t)bin[b];
 +    }
++    end->level[8] = 0.0f;
++    end->bin[8] = 2;
++    if (centred || (state->gain_set && state->gain[8] != 0.0f)) {
++        float g = fminf(sqrtf(centre), 1.0f);
++        float from = state->gain_set && volume_ramp_enabled() ? state->gain[8] : g;
++        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
++            mixbins[2][i] += end->level[8] = (from + (g - from) * (float)(i + 1) / NUM_SAMPLES_PER_FRAME) * plain[i];
++        state->gain[8] = g;
++    } else state->gain[8] = 0.0f;
 +    state->gain_set = true;
 +    end->heard = end->now = true;
 +    end->list = (uint8_t)voice_list;
@@ -2096,7 +2145,7 @@ index 7c36737..7cc0505 100644
      }
  
      /* VP monitor mix */
-@@ -1211,9 +1517,94 @@ static void voice_process(MCPXAPUState *d,
+@@ -1211,9 +1560,94 @@ static void voice_process(MCPXAPUState *d,
          }
      }
  
@@ -2191,7 +2240,7 @@ index 7c36737..7cc0505 100644
  /* ============================================================
   * VP Frame - Process all voice lists
   *
-@@ -1223,7 +1614,15 @@ static void voice_process(MCPXAPUState *d,
+@@ -1223,7 +1657,15 @@ static void voice_process(MCPXAPUState *d,
  void mcpx_apu_vp_frame(MCPXAPUState *d,
                          float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
  {
@@ -2207,7 +2256,7 @@ index 7c36737..7cc0505 100644
  
      for (int list = 0; list < 3; list++) {
          hwaddr top, current, next;
-@@ -1231,6 +1630,14 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+@@ -1231,6 +1673,14 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
          current = voice_list_regs[list].current;
          next = voice_list_regs[list].next;
  
@@ -2222,7 +2271,7 @@ index 7c36737..7cc0505 100644
          d->regs[current] = d->regs[top];
  
          for (int i = 0; d->regs[current] != 0xFFFF; i++) {
-@@ -1240,20 +1647,186 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+@@ -1240,20 +1690,186 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
              }
  
              uint16_t v = (uint16_t)d->regs[current];
@@ -2411,7 +2460,7 @@ index 7c36737..7cc0505 100644
      /* VP monitor output */
      if (d->monitor.point == MCPX_APU_DEBUG_MON_VP) {
          int16_t isamp[NUM_SAMPLES_PER_FRAME * 2];
-@@ -1275,13 +1848,12 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+@@ -1275,13 +1891,12 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
  
  void mcpx_apu_vp_init(MCPXAPUState *d)
  {
@@ -2427,7 +2476,7 @@ index 7c36737..7cc0505 100644
  }
  
  void mcpx_apu_vp_reset(MCPXAPUState *d)
-@@ -1292,6 +1864,8 @@ void mcpx_apu_vp_reset(MCPXAPUState *d)
+@@ -1292,6 +1907,8 @@ void mcpx_apu_vp_reset(MCPXAPUState *d)
      memset(d->vp.hrtf_submix, 0, sizeof(d->vp.hrtf_submix));
      memset(d->vp.submix_headroom, 0, sizeof(d->vp.submix_headroom));
      memset(d->vp.voice_locked, 0, sizeof(d->vp.voice_locked));
@@ -2437,7 +2486,7 @@ index 7c36737..7cc0505 100644
          hrtf_filter_init(&d->vp.filters[v].hrtf);
      }
 diff --git a/src/apu/apu_xaudio2.c b/src/apu/apu_xaudio2.c
-index bc29ee9..0b4d393 100644
+index bc29ee9..2312d28 100644
 --- a/src/apu/apu_xaudio2.c
 +++ b/src/apu/apu_xaudio2.c
 @@ -4,6 +4,17 @@
@@ -2495,7 +2544,7 @@ index bc29ee9..0b4d393 100644
  static int                     g_xa2_next_buf = 0;
  static int                     g_xa2_initialized = 0;
  static int                     g_xa2_frames_written = 0;
-@@ -41,88 +66,343 @@ static DWORD                   g_xa2_last_report;
+@@ -41,88 +66,356 @@ static DWORD                   g_xa2_last_report;
  static int                     g_xa2_started;
  static int                     g_xa2_diagnostic;
  
@@ -2753,6 +2802,19 @@ index bc29ee9..0b4d393 100644
 +        return 0;
      }
 -
++    /* RECOMP_AUDIO_SILENT=1: everything runs and nothing is heard, for test
++     * runs. Before a sample is queued; without it there is no output at all. */
++    if (getenv("RECOMP_AUDIO_SILENT")) {
++        float volume = 1.0f;
++        hr = IXAudio2MasteringVoice_SetVolume(g_xa2_master, 0.0f, XAUDIO2_COMMIT_NOW);
++        IXAudio2MasteringVoice_GetVolume(g_xa2_master, &volume);
++        if (FAILED(hr) || volume != 0.0f || FAILED(IXAudio2SourceVoice_SetVolume(g_xa2_source, 0.0f, XAUDIO2_COMMIT_NOW))) {
++            fprintf(stderr, "[XA2] could not be silenced: no output\n");
++            close_device();
++            return 0;
++        }
++        fprintf(stderr, "[XA2] silent (RECOMP_AUDIO_SILENT)\n");
++    }
 +    apply_matrix();
      g_xa2_next_buf = 0;
 +    g_xa2_started = 0;
@@ -2888,7 +2950,7 @@ index bc29ee9..0b4d393 100644
  }
  
  int xa2_is_active(void)
-@@ -130,6 +410,43 @@ int xa2_is_active(void)
+@@ -130,6 +423,43 @@ int xa2_is_active(void)
      return g_xa2_initialized;
  }
  
@@ -2932,7 +2994,7 @@ index bc29ee9..0b4d393 100644
  /* Submit a buffer of mixed samples to XAudio2.
   * Called from APU frame thread. Returns 1 if buffer was submitted. */
  int xa2_submit_samples(const int16_t *samples, int num_samples)
-@@ -139,11 +456,11 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
+@@ -139,11 +469,11 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
      int idx;
      HRESULT hr;
  
@@ -2946,7 +3008,7 @@ index bc29ee9..0b4d393 100644
  
      IXAudio2SourceVoice_GetState(g_xa2_source, &state, XAUDIO2_VOICE_NOSAMPLESPLAYED);
      if ((int)state.BuffersQueued >= XA2_NUM_BUFS) return 0;
-@@ -163,16 +480,19 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
+@@ -163,16 +493,19 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
      }
  
      idx = g_xa2_next_buf;
@@ -2970,7 +3032,7 @@ index bc29ee9..0b4d393 100644
      }
  
      g_xa2_next_buf = (idx + 1) % XA2_NUM_BUFS;
-@@ -180,8 +500,9 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
+@@ -180,8 +513,9 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
      if (!g_xa2_started) {
          hr = IXAudio2SourceVoice_Start(g_xa2_source, 0, XAUDIO2_COMMIT_NOW);
          if (FAILED(hr)) {
@@ -2982,7 +3044,7 @@ index bc29ee9..0b4d393 100644
          }
          g_xa2_started = 1;
      }
-@@ -193,12 +514,29 @@ int xa2_get_buffer_size(void)
+@@ -193,12 +527,29 @@ int xa2_get_buffer_size(void)
      return XA2_BUF_SAMPLES;
  }
  
@@ -22452,7 +22514,7 @@ index a1d3ccb..f9ec483 100644
      target_compile_options(xbox_kernel PRIVATE -Wall -Wextra -Wno-unused-parameter -O2)
 diff --git a/src/kernel/d3d12/nv2a_d3d12_engine.cpp b/src/kernel/d3d12/nv2a_d3d12_engine.cpp
 new file mode 100644
-index 0000000..25ebcd5
+index 0000000..92a1cd6
 --- /dev/null
 +++ b/src/kernel/d3d12/nv2a_d3d12_engine.cpp
 @@ -0,0 +1,407 @@
@@ -22562,11 +22624,11 @@ index 0000000..25ebcd5
 +            !cpu_depths.Init(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1024) ||
 +            !cpu_samplers.Init(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2048))
 +        return false;
-+    for (int slot = 0; slot < 12; slot++) {
++    for (int slot = 0; slot < 14; slot++) {
 +        D3D12_SHADER_RESOURCE_VIEW_DESC null_desc = {};
 +        null_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
 +        null_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-+        if (slot < 4) { null_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; null_desc.Texture2D.MipLevels = 1; }
++        if (slot < 4 || slot >= 12) { null_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; null_desc.Texture2D.MipLevels = 1; }
 +        else if (slot < 8) { null_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE; null_desc.TextureCube.MipLevels = 1; }
 +        else { null_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D; null_desc.Texture3D.MipLevels = 1; }
 +        null_views[slot] = cpu_views.Allocate();
@@ -22865,7 +22927,7 @@ index 0000000..25ebcd5
 +}  // namespace d12
 diff --git a/src/kernel/d3d12/nv2a_d3d12_engine.h b/src/kernel/d3d12/nv2a_d3d12_engine.h
 new file mode 100644
-index 0000000..a230a8d
+index 0000000..e86fd75
 --- /dev/null
 +++ b/src/kernel/d3d12/nv2a_d3d12_engine.h
 @@ -0,0 +1,150 @@
@@ -22975,7 +23037,7 @@ index 0000000..a230a8d
 +    /* Null shader resource views for unbound slots, of the slot's kind in
 +     * the renderer's shader (t0-3 2D, t4-7 cube, t8-11 3D): Direct3D 12
 +     * leaves a null view of the wrong kind undefined. */
-+    D3D12_CPU_DESCRIPTOR_HANDLE null_views[12] = {};
++    D3D12_CPU_DESCRIPTOR_HANDLE null_views[14] = {};
 +
 +private:
 +    void Begin();
@@ -24437,10 +24499,10 @@ index 6f8b112..3add01b 100644
          }
 diff --git a/src/kernel/nv2a_gfx.h b/src/kernel/nv2a_gfx.h
 new file mode 100644
-index 0000000..99d5ad0
+index 0000000..5bdfa0c
 --- /dev/null
 +++ b/src/kernel/nv2a_gfx.h
-@@ -0,0 +1,408 @@
+@@ -0,0 +1,413 @@
 +/* nv2a_gfx.h -- the renderer's GPU interface.
 + *
 + * The NV2A renderer (nv2a_gpu.cpp) draws through this, not through a
@@ -24691,6 +24753,11 @@ index 0000000..99d5ad0
 +    uint32_t row_pitch = 0, depth_pitch = 0;
 +};
 +
++/* Pixel-shader texture slots: the title's four stages as 2D, cube and volume
++ * textures, and two of the renderer's own (the shadow limit and, for a level
++ * surface with no stage left for it, the shadow map). */
++constexpr uint32_t kTextureSlots = 14;
++
 +class Context {
 +public:
 +    virtual ~Context() = default;
@@ -24717,7 +24784,7 @@ index 0000000..99d5ad0
 +    virtual void set_raster(const RasterDesc &raster) = 0;
 +    virtual void set_depth(const DepthDesc &depth, uint32_t stencil_reference) = 0;
 +
-+    /* Pixel-shader textures and samplers, t0.. and s0..; null unbinds.
++    /* Pixel-shader textures and samplers, t0..t13 and s0..s3; null unbinds.
 +     * A depth texture is read as its colour twin, a multisampled one as a
 +     * Texture2DMS. */
 +    virtual void set_textures(uint32_t first, uint32_t count, Texture *const *textures) = 0;
@@ -25985,7 +26052,7 @@ index 0000000..7c2ce54
 +}  /* namespace gfx */
 diff --git a/src/kernel/nv2a_gfx_d3d12.cpp b/src/kernel/nv2a_gfx_d3d12.cpp
 new file mode 100644
-index 0000000..5174348
+index 0000000..014e903
 --- /dev/null
 +++ b/src/kernel/nv2a_gfx_d3d12.cpp
 @@ -0,0 +1,2107 @@
@@ -26003,7 +26070,7 @@ index 0000000..5174348
 + * used are made ahead (nv2a_gfx_pipelines.h). Resource states are
 + * tracked per resource and changed by barriers before the work that needs
 + * them. One root signature serves every draw: vertex b0-b2, pixel b0-b2 and
-+ * geometry b0 as root constant buffers, the pixel shader's t0-t11 and s0-s3
++ * geometry b0 as root constant buffers, the pixel shader's t0-t13 and s0-s3
 + * as tables; compute has b0-b1 and u0 at the root. */
 +#include "nv2a_gfx_d3d12.h"
 +#include "nv2a_gfx_pipelines.h"
@@ -26419,7 +26486,7 @@ index 0000000..5174348
 +
 +    void set_textures(uint32_t first, uint32_t count, Texture *const *textures) override
 +    {
-+        for (uint32_t i = 0; i < count && first + i < 12; i++) {
++        for (uint32_t i = 0; i < count && first + i < kTextureSlots; i++) {
 +            D12Texture *texture = textures && textures[i] ? of(textures[i]) : nullptr;
 +            if (texture && bound_as_target(texture)) texture = nullptr;   /* a target now: not readable */
 +            if (textures_[first + i].get() != texture) { textures_[first + i] = texture; views_dirty_ = true; }
@@ -27336,23 +27403,23 @@ index 0000000..5174348
 +            samplers_dirty_ = false;
 +        }
 +        if (views_dirty_) {
-+            uint64_t ids[12];
-+            for (int i = 0; i < 12; i++) ids[i] = textures_[i] ? textures_[i]->id : 0;
++            uint64_t ids[kTextureSlots];
++            for (uint32_t i = 0; i < kTextureSlots; i++) ids[i] = textures_[i] ? textures_[i]->id : 0;
 +            uint64_t hash = d12::HashBytes(ids, sizeof ids);
 +            auto found = view_tables_.find(hash);
 +            if (found != view_tables_.end()) view_table_ = found->second;
 +            else {
 +                counts.view_tables++;
-+                uint32_t at = engine_.AllocateViews(12);   /* may begin a new list, which forgets the tables */
-+                D3D12_CPU_DESCRIPTOR_HANDLE sources[12];
-+                UINT ones[12];
-+                for (int i = 0; i < 12; i++) {
++                uint32_t at = engine_.AllocateViews(kTextureSlots);   /* may begin a new list, which forgets the tables */
++                D3D12_CPU_DESCRIPTOR_HANDLE sources[kTextureSlots];
++                UINT ones[kTextureSlots];
++                for (uint32_t i = 0; i < kTextureSlots; i++) {
 +                    sources[i] = textures_[i] && textures_[i]->srv.ptr ? textures_[i]->srv : engine_.null_views[i];
 +                    ones[i] = 1;
 +                }
 +                D3D12_CPU_DESCRIPTOR_HANDLE target = engine_.ViewCpu(at);
-+                UINT twelve = 12;
-+                engine_.device()->CopyDescriptors(1, &target, &twelve, 12, sources, ones, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++                UINT all = kTextureSlots;
++                engine_.device()->CopyDescriptors(1, &target, &all, kTextureSlots, sources, ones, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 +                view_table_ = engine_.ViewGpu(at);
 +                view_tables_[hash] = view_table_;
 +            }
@@ -27444,7 +27511,7 @@ index 0000000..5174348
 +    uint64_t blend_hash_ = hash_of(blend_key_), raster_hash_ = hash_of(raster_key_), depth_hash_ = hash_of(depth_key_);
 +    float blend_factor_[4] = {1, 1, 1, 1};
 +    uint32_t stencil_ref_ = 0;
-+    Ref<D12Texture> textures_[12];
++    Ref<D12Texture> textures_[kTextureSlots];
 +    Ref<D12Sampler> samplers_[4];
 +    ConstantSlot vertex_constants_[3], pixel_constants_[3], geometry_constants_[1], compute_constants_[2];
 +    Ref<D12Buffer> vertex_buffer_, index_buffer_, storage_;
@@ -27870,8 +27937,8 @@ index 0000000..5174348
 +    bool make_root_signatures()
 +    {
 +        /* Graphics: vertex b0-b2, pixel b0-b2, geometry b0 as root constant
-+         * buffers; the pixel shader's t0-t11 and s0-s3 as tables. */
-+        D3D12_DESCRIPTOR_RANGE views = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 12, 0, 0, 0};
++         * buffers; the pixel shader's t0-t13 and s0-s3 as tables. */
++        D3D12_DESCRIPTOR_RANGE views = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kTextureSlots, 0, 0, 0};
 +        D3D12_DESCRIPTOR_RANGE samplers = {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 4, 0, 0, 0};
 +        D3D12_ROOT_PARAMETER parameters[9] = {};
 +        const D3D12_SHADER_VISIBILITY stages[] = {D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_VERTEX,
@@ -28464,7 +28531,7 @@ index 0000000..95c3d4c
 +#endif
 diff --git a/src/kernel/nv2a_gfx_vulkan.cpp b/src/kernel/nv2a_gfx_vulkan.cpp
 new file mode 100644
-index 0000000..4218ddb
+index 0000000..f4d8b7f
 --- /dev/null
 +++ b/src/kernel/nv2a_gfx_vulkan.cpp
 @@ -0,0 +1,2549 @@
@@ -28481,8 +28548,8 @@ index 0000000..4218ddb
 + * last use and issued before the next command that needs it. Draws go in
 + * dynamic rendering instances, begun when the targets change and ended before
 + * any copy, clear of something else, dispatch or barrier. Descriptors are
-+ * pushed (one set: vertex b0-b2, pixel b0-b2, geometry b0 at 0-6, t0-t11 at
-+ * 7-18, s0-s3 at 19-22; compute b0-b1 at 0-1, u0 at 2). Pipelines are cached
++ * pushed (one set: vertex b0-b2, pixel b0-b2, geometry b0 at 0-6, t0-t13 at
++ * 7-20, s0-s3 at 21-24; compute b0-b1 at 0-1, u0 at 2). Pipelines are cached
 + * by key and made on worker threads while the renderer asks for that. */
 +#include "nv2a_gfx_vulkan.h"
 +#include "nv2a_gfx_pipelines.h"
@@ -28946,7 +29013,7 @@ index 0000000..4218ddb
 +
 +    void set_textures(uint32_t first, uint32_t count, gfx::Texture *const *textures) override
 +    {
-+        for (uint32_t i = 0; i < count && first + i < 12; i++) {
++        for (uint32_t i = 0; i < count && first + i < gfx::kTextureSlots; i++) {
 +            VTexture *texture = textures && textures[i] ? of(textures[i]) : nullptr;
 +            if (textures_[first + i].get() == texture) continue;
 +            if (texture && bound_as_target(texture)) texture = nullptr;   /* a target now: not readable */
@@ -30080,7 +30147,7 @@ index 0000000..4218ddb
 +        buffers[6] = constants_info(geometry_constants_[0]);
 +        bool changed = !pushed_valid_ || views_dirty_ || samplers_dirty_;
 +        if (views_dirty_) {
-+            for (int i = 0; i < 12; i++) {
++            for (uint32_t i = 0; i < gfx::kTextureSlots; i++) {
 +                VTexture *t = textures_[i].get();
 +                images_[i] = {VK_NULL_HANDLE, t && t->srv ? t->srv : engine_.null_views[i], VK_IMAGE_LAYOUT_GENERAL};
 +            }
@@ -30102,10 +30169,10 @@ index 0000000..4218ddb
 +        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 +        writes[0].pBufferInfo = buffers;
 +        writes[1].dstBinding = 7;
-+        writes[1].descriptorCount = 12;
++        writes[1].descriptorCount = gfx::kTextureSlots;
 +        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
 +        writes[1].pImageInfo = images_;
-+        writes[2].dstBinding = 19;
++        writes[2].dstBinding = 7 + gfx::kTextureSlots;
 +        writes[2].descriptorCount = 4;
 +        writes[2].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
 +        writes[2].pImageInfo = sampler_infos_;
@@ -30235,7 +30302,7 @@ index 0000000..4218ddb
 +    uint64_t blend_hash_ = hash_of(blend_key_), raster_hash_ = hash_of(raster_key_), depth_hash_ = hash_of(depth_key_);
 +    float blend_factor_[4] = {1, 1, 1, 1};
 +    uint32_t stencil_ref_ = 0;
-+    gfx::Ref<VTexture> textures_[12];
++    gfx::Ref<VTexture> textures_[gfx::kTextureSlots];
 +    gfx::Ref<VSampler> samplers_[4];
 +    ConstantSlot vertex_constants_[3], pixel_constants_[3], geometry_constants_[1], compute_constants_[2];
 +    gfx::Ref<VBuffer> vertex_buffer_, index_buffer_, storage_;
@@ -30255,7 +30322,7 @@ index 0000000..4218ddb
 +    bool pipeline_dirty_ = true;
 +    VkPipeline current_pipeline_ = VK_NULL_HANDLE;
 +    bool views_dirty_ = true, samplers_dirty_ = true, pushed_valid_ = false;
-+    VkDescriptorImageInfo images_[12] = {}, sampler_infos_[4] = {};
++    VkDescriptorImageInfo images_[gfx::kTextureSlots] = {}, sampler_infos_[4] = {};
 +    VkDescriptorBufferInfo pushed_buffers_[7] = {};
 +    struct Sent {
 +        bool valid = false;
@@ -30758,17 +30825,17 @@ index 0000000..4218ddb
 +private:
 +    bool make_layouts()
 +    {
-+        VkDescriptorSetLayoutBinding bindings[23] = {};
-+        for (uint32_t i = 0; i < 23; i++) {
++        VkDescriptorSetLayoutBinding bindings[25] = {};
++        for (uint32_t i = 0; i < 25; i++) {
 +            bindings[i].binding = i;
 +            bindings[i].descriptorCount = 1;
 +            bindings[i].stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS;
 +            bindings[i].descriptorType = i < 7 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
-+                                       : i < 19 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER;
++                                       : i < 7 + gfx::kTextureSlots ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER;
 +        }
 +        VkDescriptorSetLayoutCreateInfo set = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
 +        set.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
-+        set.bindingCount = 23;
++        set.bindingCount = 25;
 +        set.pBindings = bindings;
 +        if (vkCreateDescriptorSetLayout(engine_.device, &set, nullptr, &graphics_set_) != VK_SUCCESS) return false;
 +        VkDescriptorSetLayoutBinding compute[3] = {};
@@ -31076,10 +31143,10 @@ index 0000000..bfb7176
 +}  /* namespace gfx */
 diff --git a/src/kernel/nv2a_gpu.cpp b/src/kernel/nv2a_gpu.cpp
 new file mode 100644
-index 0000000..d9b5db3
+index 0000000..4388ecf
 --- /dev/null
 +++ b/src/kernel/nv2a_gpu.cpp
-@@ -0,0 +1,8091 @@
+@@ -0,0 +1,8465 @@
 +#include "nv2a_gpu.h"
 +#include <d3d11.h>
 +#include <d3d11_1.h>
@@ -31734,7 +31801,9 @@ index 0000000..d9b5db3
 +    gfx::Ref<gfx::Texture> ms_texture;         /* as Surface */
 +    bool ms_newer, ms_stale;
 +    bool exact;   /* a shadow map kept as float depth (see exact_shadow_depth) */
++    uint64_t drawn;   /* when it was last a target (depth_drawn_serial) */
 +};
++static uint64_t depth_drawn_serial;
 +
 +/* RECOMP_RENDER_SCALE=<n> (1 to 8, may be fractional): colour targets, and
 + * the depth targets drawn with them, are n times the title's size on each
@@ -31926,6 +31995,32 @@ index 0000000..d9b5db3
 +    shadow_indoor.store(indoor != 0, std::memory_order_relaxed);
 +}
 +
++/* The level's own surfaces (nv2a_gpu_set_shadow_level), as triangles in the
++ * world: kept until the title hands over others. */
++static std::mutex shadow_level_lock;
++static std::vector<float> shadow_level_positions;
++static std::atomic<uint32_t> shadow_level_serial{0};
++
++extern "C" void nv2a_gpu_set_shadow_level(const float *positions, uint32_t vertices)
++{
++    std::lock_guard<std::mutex> hold(shadow_level_lock);
++    if (positions && vertices) shadow_level_positions.assign(positions, positions + (size_t)vertices * 3);
++    else shadow_level_positions.clear();
++    shadow_level_serial.fetch_add(1, std::memory_order_relaxed);
++}
++
++/* The level is asked for with enhanced shadows; RECOMP_SHADOW_LEVEL=0: never. */
++static bool shadow_limit_wanted()
++{
++    static const bool off = []() {
++        const char *value = std::getenv("RECOMP_SHADOW_LEVEL");
++        return value && *value == '0';
++    }();
++    return !off && shadow_mode.load(std::memory_order_relaxed) != 0;
++}
++
++extern "C" int nv2a_gpu_shadow_level_wanted(void) { return shadow_limit_wanted(); }
++
 +static bool exact_shadow_depth()
 +{
 +    static const int forced = []() {
@@ -31937,7 +32032,7 @@ index 0000000..d9b5db3
 +
 +static bool balcony_shadow_fade(bool exact, uint32_t stage, uint32_t format)
 +{
-+    return exact && stage == 3 && format == 0x30 && shadow_mode.load(std::memory_order_relaxed) == 2 &&
++    return exact && stage == 3 && format == 0x30 && shadow_mode.load(std::memory_order_relaxed) != 0 &&
 +           shadow_indoor.load(std::memory_order_relaxed);
 +}
 +
@@ -32013,6 +32108,8 @@ index 0000000..d9b5db3
 +    uint32_t window_clip_control[4], window_clip_rects[8][4];
 +    float heat_transform[4][4];
 +    float taa[4];   /* temporal AA: jitter in clip units, previous constants valid */
++    float shadow_light[4];   /* shadow_light_of, for the shadow map a stage reads */
++    float level_shadow[3][4];   /* level_shadow_rows */
 +};
 +
 +static_assert(sizeof(Constants) % 16 == 0 && sizeof(Constants) <= 65536, "D3D11 constant-buffer extent");
@@ -32681,6 +32778,9 @@ index 0000000..d9b5db3
 +        std::string text;
 +        const char *depth = std::getenv("RECOMP_DEPTH_INTERP");
 +        if (depth && !std::strcmp(depth, "screen")) text += "#define NV_DEPTH_SCREEN 1\n";
++        /* RECOMP_SHADOW_LEVEL=show: a hole where the shadow limit ended a shadow. */
++        const char *limit = std::getenv("RECOMP_SHADOW_LEVEL");
++        if (limit && !std::strcmp(limit, "show")) text += "#define NV_SHADOW_LIMIT_SHOW 1\n";
 +        return text;
 +    }();
 +    std::string prefixed;
@@ -32696,6 +32796,10 @@ index 0000000..d9b5db3
 +        if (vulkan_shaders && nv2a_specialize::wanted(defines)) {
 +            static const char written_out[] = "written-out-v1";   /* nv2a_shader_specialize.h */
 +            shader_key_mix(key, written_out, sizeof written_out);
++        }
++        if (vulkan_shaders) {   /* where a slot's binding is (nv2a_vulkan_shader.h) */
++            static const char bindings[] = "t7-s21";
++            shader_key_mix(key, bindings, sizeof bindings);
 +        }
 +        shader_key_mix(key, entry, std::strlen(entry));
 +        shader_key_mix(key, profile, std::strlen(profile));
@@ -32856,24 +32960,23 @@ index 0000000..d9b5db3
 +    return enabled;
 +}
 +
-+/* RECOMP_SHADOW_TOLERANCE=<16-bit steps>: the exact shadow map's touching
-+ * tolerance (NV_SHADOW_TOLERANCE in the shader; 0.05 when unset). A
-+ * diagnostic, for characters' own shadows flickering on them (issue #34). */
++/* RECOMP_SHADOW_TOLERANCE=<units>: the exact shadow map's touching tolerance
++ * (NV_SHADOW_TOLERANCE in the shader; 0.25 when unset). A diagnostic. */
 +static const char *shadow_tolerance()
 +{
 +    static std::string value = []() {
 +        const char *setting = std::getenv("RECOMP_SHADOW_TOLERANCE");
-+        double steps = setting && *setting ? std::atof(setting) : 0.05;
-+        if (!(steps >= 0.0 && steps <= 64.0)) steps = 0.05;
++        double units = setting && *setting ? std::atof(setting) : 0.25;
++        if (!(units >= 0.0 && units <= 64.0)) units = 0.25;
 +        char text[32];
-+        std::snprintf(text, sizeof text, "%.6g", steps);
-+        if (setting && *setting) std::fprintf(stderr, "[GPU] shadow tolerance %s steps\n", text);
++        std::snprintf(text, sizeof text, "%.6g", units);
++        if (setting && *setting) std::fprintf(stderr, "[GPU] shadow tolerance %s units\n", text);
 +        return std::string(text);
 +    }();
 +    return value.c_str();
 +}
 +
-+/* RECOMP_SHADOW_GROUNDED=0: Enhanced+ fades every shadow from more than a
++/* RECOMP_SHADOW_GROUNDED=0: the balcony fade takes every shadow from more than a
 + * guard's height above, as before its grounded-caster check (a diagnostic,
 + * to weigh that check's cost; NV_SHADOW_GROUNDED in the shader). */
 +static const char *shadow_grounded()
@@ -32881,7 +32984,7 @@ index 0000000..d9b5db3
 +    static const char *value = []() {
 +        const char *setting = std::getenv("RECOMP_SHADOW_GROUNDED");
 +        bool off = setting && *setting == '0';
-+        if (off) std::fprintf(stderr, "[GPU] Enhanced+ grounded-caster check off\n");
++        if (off) std::fprintf(stderr, "[GPU] balcony fade: grounded-caster check off\n");
 +        return off ? "0" : "1";
 +    }();
 +    return value;
@@ -32900,6 +33003,10 @@ index 0000000..d9b5db3
 +    return on;
 +}
 +
++/* In a pixel variant's key[42], above the see-through mode: the draw takes
++ * the shadow its stages have no room for (level_shadow). */
++static constexpr uint32_t kLevelShadowKey = 0x1000u;
++
 +static HRESULT compile_pixel_variant(const PixelCompileJob &job, ComPtr<ID3DBlob> &code, ComPtr<ID3DBlob> &errors,
 +                                     bool compile = true)
 +{
@@ -32909,7 +33016,7 @@ index 0000000..d9b5db3
 +                                     "ps_main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS,
 +                                     code, errors, compile);
 +    const auto &values = job.values;
-+    const D3D_SHADER_MACRO definitions[] = {
++    D3D_SHADER_MACRO definitions[] = {
 +        {"NV_COMPILED","1"}, {"NV_STAGE_COUNT",values[0].c_str()}, {"NV_COMBINER_CONTROL",values[1].c_str()},
 +        {"NV_STAGE_PROGRAM",values[2].c_str()}, {"NV_FINAL0",values[3].c_str()}, {"NV_FINAL1",values[4].c_str()},
 +        {"NV_STAGE_WORDS",values[5].c_str()}, {"NV_W_DEPTH",job.key[36] ? "1" : "0"},
@@ -32920,9 +33027,14 @@ index 0000000..d9b5db3
 +        {"NV_SHADOW_TOLERANCE",shadow_tolerance()}, {"NV_SHADOW_GROUNDED",shadow_grounded()},
 +        /* key[42] above the window clip: the see-through mode (see_through_mode), only when set, so
 +         * every other variant keeps its cached code */
-+        {(job.key[42] >> 8) ? "NV_SEE_THROUGH" : nullptr, see_through_digits[(job.key[42] >> 8) & 15u]},
-+        {(job.key[42] >> 8) && see_through_debug() ? "NV_SEE_DEBUG" : nullptr, "1"}, {nullptr,nullptr}
++        {nullptr,nullptr}, {nullptr,nullptr}, {nullptr,nullptr}, {nullptr,nullptr}
 +    };
++    size_t extra = sizeof definitions / sizeof *definitions - 4;
++    if ((job.key[42] >> 8) & 15u) {
++        definitions[extra++] = {"NV_SEE_THROUGH", see_through_digits[(job.key[42] >> 8) & 15u]};
++        if (see_through_debug()) definitions[extra++] = {"NV_SEE_DEBUG", "1"};
++    }
++    if (job.key[42] & kLevelShadowKey) definitions[extra++] = {"NV_LEVEL_SHADOW", "1"};
 +    if (job.key[44]) {
 +        if (job.light_source.empty()) return E_FAIL;
 +        std::string source = std::string("#define NV_PIXEL_LIGHTING 1\n") + nv2a_gpu_shader_source + job.light_source;
@@ -33157,6 +33269,17 @@ index 0000000..d9b5db3
 +    values[7] = std::to_string(key[42] & 255u) + "u";
 +}
 +
++static const uint32_t *shader_seed;
++static uint32_t shader_seed_words;
++
++extern "C" void nv2a_gpu_set_shader_seed(const uint32_t *pixel_shaders, uint32_t words)
++{
++    const char *setting = std::getenv("RECOMP_SHADER_SEED");
++    if (setting && *setting == '0') return;
++    shader_seed = pixel_shaders;
++    shader_seed_words = words;
++}
++
 +static void preload_shader_variants()
 +{
 +    const std::wstring &path = manifest_path();
@@ -33206,6 +33329,21 @@ index 0000000..d9b5db3
 +    }
 +    const char *setting = std::getenv("RECOMP_SHADER_PRELOAD");
 +    if (setting && *setting == '0') return;
++    /* The title's own list goes in front of the machine's, as if used before
++     * all of it: made last, and not written to the file. */
++    std::set<std::vector<uint32_t>> listed;
++    for (const auto &note : notes) {
++        if (note.tag != MANIFEST_PIXEL) continue;
++        auto words = note.words;
++        words.resize(std::tuple_size<decltype(PixelCompileJob::key)>::value);   /* an older list's are a word short */
++        listed.insert(std::move(words));
++    }
++    std::vector<Note> seeds;
++    for (uint32_t at = 0; at < shader_seed_words && shader_seed[at] < shader_seed_words - at; at += 1 + shader_seed[at]) {
++        std::vector<uint32_t> words(shader_seed + at + 1, shader_seed + at + 1 + shader_seed[at]);
++        if (listed.insert(words).second) seeds.push_back({MANIFEST_PIXEL, std::move(words)});
++    }
++    notes.insert(notes.begin(), std::make_move_iterator(seeds.begin()), std::make_move_iterator(seeds.end()));
 +    std::vector<std::shared_ptr<PixelCompileJob>> jobs;
 +    size_t pixels = 0, vertices = 0;
 +    for (size_t index = notes.size(); index-- > 0;) {   /* newest first */
@@ -33426,7 +33564,7 @@ index 0000000..d9b5db3
 +{
 +    const uint32_t mask = state.attribute_mask | (lit ? kLitVertexMask : 0u);
 +    *pending = false;
-+    start_shader_preload();
++    if (!shader_variants.empty()) start_shader_preload();
 +    uint32_t words = vertex_program_word_count(state);
 +    if (!words) return nullptr;
 +    /* Finished compiles are installed by get_pixel_shader, which runs first:
@@ -33508,7 +33646,7 @@ index 0000000..d9b5db3
 +        variant.key[4+stage*4] = state.combiners.rgb_input[stage]; variant.key[5+stage*4] = state.combiners.alpha_input[stage];
 +        variant.key[6+stage*4] = state.combiners.rgb_output[stage]; variant.key[7+stage*4] = state.combiners.alpha_output[stage];
 +    }
-+    start_shader_preload();
++    if (!shader_variants.empty()) start_shader_preload();   /* not while the first draw waits for its own */
 +    install_compiled_pixel_shaders();
 +    /* RECOMP_SHADER_GENERIC=1: every draw with the generic shader, to check it
 +     * against the compiled variants. */
@@ -34155,6 +34293,7 @@ index 0000000..d9b5db3
 +            surface.texture_width == texture_width && surface.texture_height == texture_height) {
 +            surface.last_used = ++surface_use_serial;
 +            surface.used_frame = surface_frame_serial;
++            surface.drawn = ++depth_drawn_serial;
 +            if (surface.exact != exact) {
 +                /* Now known as a shadow map (or no longer): its texture
 +                 * changes kind, what it holds carries over. */
@@ -34176,6 +34315,7 @@ index 0000000..d9b5db3
 +    surface.texture_width = texture_width; surface.texture_height = texture_height;
 +    surface.last_used = ++surface_use_serial;
 +    surface.used_frame = surface_frame_serial;
++    surface.drawn = ++depth_drawn_serial;
 +    surface.exact = exact;
 +    if (!create_depth_textures(surface) || !create_ms_depth(surface)) return nullptr;
 +    gfx::TextureDesc description;
@@ -36173,8 +36313,250 @@ index 0000000..d9b5db3
 +    return forced >= 0 ? forced != 0 : shadow_mode.load(std::memory_order_relaxed) != 0;
 +}
 +
-+/* Whether the shadow map get_texture last returned is exact (float depth). */
++/* Whether the shadow map get_texture last returned is exact (float depth),
++ * its texture's size, and when it was last drawn to. */
 +static bool shadow_view_exact;
++static uint64_t shadow_view_drawn;
++
++/* The light a shadow map is drawn from, out of rows: its s, t, r and q for a
++ * point in the world, as the title's terrain programs take them from
++ * c144..c147. r/q, the map's 16-bit depth, is a - b/q for near and far planes
++ * between b/a and b/(a - 65535), q the distance from the light in units. */
++static bool shadow_light_of(const float (*rows)[4], float light[2])
++{
++    const float *r = rows[2], *q = rows[3];
++    float length = q[0] * q[0] + q[1] * q[1] + q[2] * q[2];
++    if (!(length > 0.9f && length < 1.1f)) return false;
++    light[0] = (r[0] * q[0] + r[1] * q[1] + r[2] * q[2]) / length;
++    light[1] = light[0] * q[3] - r[3];
++    return light[0] > 65535.0f && light[0] < 6.5e6f && light[1] > 0 && light[1] < 1e12f;
++}
++static float shadow_light[2];   /* the last such light drawn with, or 0 */
++
++/* The shadow limit (enhanced shadows). The title's shadow map holds only its
++ * creatures, so a shadow went on through every floor, balcony and wall behind
++ * them. Given the level's own surfaces (nv2a_gpu_set_shadow_level), they are
++ * drawn from the light after the creatures, into a map of their own: at each
++ * texel the first surface beyond the creature there -- the one its shadow
++ * falls on -- put kShadowReach further from the light. A receiver deeper than
++ * that has a floor or a wall between, and is lit (nv2a_gpu_shader.h). What
++ * lies before the creature, such as the roof the title's light shines
++ * through, is passed over.
++ *
++ * A texel covers a block of the finer shadow map's, each of which the compare
++ * holds against its own block's limit. The caster's depth is the farthest in
++ * the block, so a surface between two creatures' parts there never ends the
++ * lower one's shadow, and what counts as beyond it starts a little before
++ * (kShadowTouch), for feet a little in the ground. The blocks are gathered
++ * first, once each. The reach is a floor's thickness, more where a surface
++ * runs along the light and a texel covers a longer stretch of it. Both allow
++ * for the step the map's floats have at that depth: half a unit where a light
++ * is a thousand away with its near plane at a tenth. */
++static constexpr uint32_t kShadowLimitSize = 2048;
++static constexpr float kShadowReach = 1.0f, kShadowTouch = 0.25f;   /* world units */
++
++static struct {
++    gfx::Ref<gfx::VertexInput> vertex;
++    gfx::Ref<gfx::VertexInput> gather_vertex;
++    gfx::Ref<gfx::Shader> pixel, gather;
++    gfx::Ref<gfx::Buffer> level;
++    gfx::Ref<gfx::Texture> texture, casters;   /* casters: the farthest in each block, 1 none */
++    uint32_t vertices, level_serial;
++    uint64_t drawn;             /* the shadow map's (DepthSurface::drawn) it was made for */
++    float rows[4][4];
++    bool failed, valid;
++} shadow_limit;
++
++static gfx::Texture *shadow_limit_map(gfx::Texture *casters, uint64_t drawn, const float (*rows)[4], float width, float height)
++{
++    struct Constants { float rows[4][4]; float size[4]; float light[4]; } constants = {};
++    float light[2];
++    if (shadow_limit.failed || !casters || casters->desc().width % kShadowLimitSize || casters->desc().height != casters->desc().width ||
++            !rows || !shadow_limit_wanted()) return nullptr;
++    uint32_t serial = shadow_level_serial.load(std::memory_order_relaxed);
++    if (serial != shadow_limit.level_serial) {
++        std::lock_guard<std::mutex> hold(shadow_level_lock);
++        shadow_limit.level_serial = shadow_level_serial.load(std::memory_order_relaxed);
++        shadow_limit.vertices = (uint32_t)(shadow_level_positions.size() / 3);
++        shadow_limit.level.reset();
++        shadow_limit.valid = false;
++        if (shadow_limit.vertices) {
++            gfx::BufferDesc description;
++            description.bytes = shadow_limit.vertices * 12u;
++            description.usage = gfx::VertexBuffer;
++            shadow_limit.level = gpu->create_buffer(description, shadow_level_positions.data());
++        }
++    }
++    if (!shadow_limit.level) return nullptr;
++    if (shadow_limit.valid && shadow_limit.drawn == drawn && !std::memcmp(shadow_limit.rows, rows, sizeof shadow_limit.rows))
++        return shadow_limit.texture.get();
++    if (!shadow_light_of(rows, light)) return nullptr;
++    if (!shadow_limit.pixel) {
++        static const char text[] =
++            "cbuffer C:register(b0){float4 s,t,r,q;float4 size;float4 light;};"
++            "Texture2D<float> casters:register(t0);"
++            "float4 gather_vs(uint id:SV_VertexID):SV_Position{"
++            "float2 t=float2((id<<1)&2,id&2);return float4(t*float2(2,-2)+float2(-1,1),0,1);}"
++            "float gather_ps(float4 position:SV_Position):SV_Target{float farthest=-1;int block=(int)size.z;"
++            "[loop]for(int i=0;i<block*block;i++){"
++            "float d=casters.Load(int3(int2(position.xy)*block+int2(i%block,i/block),0));if(d<1)farthest=max(farthest,d);}"
++            "return farthest<0?1:farthest;}"
++            "struct V{float4 position:SV_Position;float along:TEXCOORD0;};"
++            "V vs(float3 p:POSITION){float4 w=float4(p,1);V v;float d=dot(q,w);"
++            "v.position=float4(2*dot(s,w)/size.x-d,d-2*dot(t,w)/size.y,dot(r,w)/65535,d);v.along=d;return v;}"
++            "float ps(V v):SV_Depth{"
++            "float slope=min(fwidth(v.along),3),caster=casters.Load(int3(v.position.xy,0));"
++            "if(caster>=1)discard;"
++            "float at=light.y/(light.x-caster*65535),step=at*at/light.y/256;"
++            "if(v.along<at-light.w-step)discard;"
++            "return min((light.x-light.y/(v.along+light.z+slope+step))/65535,1);}";
++        static const gfx::VertexAttribute position = {"POSITION", 0, 0, 3};
++        shadow_limit.vertex = make_vertex_input(text, sizeof text - 1, "NV2A shadow limit", "vs", D3DCOMPILE_OPTIMIZATION_LEVEL3,
++                                                &position, 1, 12);
++        shadow_limit.pixel = make_shader(gfx::Stage::Pixel, text, sizeof text - 1, "NV2A shadow limit", "ps");
++        shadow_limit.gather_vertex = make_vertex_input(text, sizeof text - 1, "NV2A shadow limit", "gather_vs");
++        shadow_limit.gather = make_shader(gfx::Stage::Pixel, text, sizeof text - 1, "NV2A shadow limit", "gather_ps");
++        gfx::TextureDesc description;
++        description.width = description.height = kShadowLimitSize;
++        description.format = gfx::Format::D32F;
++        description.usage = gfx::DepthStencil | gfx::Sampled;
++        shadow_limit.texture = gpu->create_texture(description);
++        description.format = gfx::Format::R32F;
++        description.usage = gfx::RenderTarget | gfx::Sampled;
++        shadow_limit.casters = gpu->create_texture(description);
++        if (!shadow_limit.vertex || !shadow_limit.pixel || !shadow_limit.texture || !shadow_limit.gather_vertex ||
++                !shadow_limit.gather || !shadow_limit.casters) {
++            std::fprintf(stderr, "[GPU] shadow limit unavailable\n");
++            shadow_limit.failed = true;
++            return nullptr;
++        }
++        std::fprintf(stderr, "[GPU] shadow limit: %u level vertices, light %g %g\n", shadow_limit.vertices, light[0], light[1]);
++    }
++    std::memcpy(constants.rows, rows, sizeof constants.rows);
++    constants.size[0] = width; constants.size[1] = height;
++    constants.size[2] = (float)std::max(casters->desc().width / kShadowLimitSize, 1u);
++    constants.light[0] = light[0]; constants.light[1] = light[1]; constants.light[2] = kShadowReach; constants.light[3] = kShadowTouch;
++    gfx::Texture *none[gfx::kTextureSlots] = {};
++    gctx->set_textures(0, gfx::kTextureSlots, none);
++    gfx::Upload memory = gctx->upload(gfx::UploadKind::Constants, sizeof constants, 256);
++    if (!memory) return nullptr;
++    std::memcpy(memory.cpu, &constants, sizeof constants);
++    gctx->set_constants(gfx::VertexStage | gfx::PixelStage, 0, memory);
++    gctx->set_targets(shadow_limit.casters.get(), nullptr);
++    gctx->set_blend(gfx::BlendDesc{});
++    gctx->set_depth(gfx::DepthDesc{}, 0);
++    gctx->set_input(shadow_limit.gather_vertex.get());
++    gctx->set_topology(gfx::Topology::Triangles);
++    gctx->set_shader(gfx::Stage::Geometry, nullptr);
++    gctx->set_shader(gfx::Stage::Pixel, shadow_limit.gather.get());
++    gctx->set_textures(0, 1, &casters);
++    gctx->set_raster(gfx::RasterDesc{});
++    gctx->set_viewport({0, 0, (float)kShadowLimitSize, (float)kShadowLimitSize, 0, 1});
++    gctx->set_scissor({0, 0, (int32_t)kShadowLimitSize, (int32_t)kShadowLimitSize});
++    gctx->draw(3, 0);
++    gctx->set_textures(0, 1, none);
++    gctx->clear_depth(shadow_limit.texture.get(), gfx::ClearDepth, 1.0f, 0);
++    gctx->set_targets(nullptr, shadow_limit.texture.get());
++    gfx::DepthDesc nearest;
++    nearest.depth_enable = nearest.depth_write = true; nearest.depth_compare = gfx::Compare::Less;
++    gctx->set_depth(nearest, 0);
++    gctx->set_input(shadow_limit.vertex.get());
++    gctx->set_shader(gfx::Stage::Pixel, shadow_limit.pixel.get());
++    gfx::Texture *gathered = shadow_limit.casters.get();
++    gctx->set_textures(0, 1, &gathered);
++    gctx->set_vertices(shadow_limit.level.get(), 12, 0);
++    gctx->set_indices(nullptr, 0);
++    gctx->draw(shadow_limit.vertices, 0);
++    gctx->set_textures(0, 1, none);
++    gctx->set_targets(nullptr, nullptr);
++    shadow_limit.drawn = drawn;
++    std::memcpy(shadow_limit.rows, rows, sizeof shadow_limit.rows);
++    shadow_limit.valid = true;
++    return shadow_limit.texture.get();
++}
++
++/* Level surfaces with no room for a shadow. The title draws its level with
++ * the shadow map in stage 3, but a shiny floor (Halls of Battle's) has its
++ * picture, a shine of two more and its light map: all four stages, so
++ * creatures there cast none on it, on the console too. With enhanced shadows
++ * the renderer looks the shadow up itself, in the map and with the light the
++ * frame's other level draws had, and takes half the light as they do. */
++static struct {
++    gfx::Ref<gfx::Texture> map;
++    float rows[4][4], size[2];
++    uint64_t drawn, frame;
++} level_receiver;
++
++static bool level_screen_rows(const Nv2aGpuDraw &state, const Constants &constants, float rows[3][4]);
++
++/* Such a draw's levelShadow rows, or false where it is not one. */
++static bool level_shadow_rows(const Nv2aGpuDraw &state, const Constants &constants, float rows[3][4])
++{
++    if (state.stage_program != 0x8421u || !level_receiver.map || level_receiver.frame != surface_frame_serial ||
++            !shadow_limit_wanted() || !shadow_limit.valid || shadow_limit.drawn != level_receiver.drawn ||
++            !state.vertex_program || !state.vertex_constants || !state.color || state.blend_enable ||
++            !state.depth_enable || !state.depth_mask) return false;
++    /* The light map (t3) plus the vertex light (v0, twice less one): r1. */
++    bool lit = false;
++    for (uint32_t stage = 0; stage < (state.combiners.control & 255u); stage++)
++        lit = lit || (state.combiners.rgb_input[stage] == 0xCB204420u && (state.combiners.rgb_output[stage] & 0xFFFu) == 0xD00u);
++    for (uint32_t stage = 0; lit && stage < 4; stage++) lit = !state.textures[stage].shadow && !state.textures[stage].disabled;
++    return lit && level_screen_rows(state, constants, rows);
++}
++
++/* The rows for a level surface: its place in the world comes back from the
++ * screen: c96, c97 and c99 are the world's x, y and w there (c96 as uploaded,
++ * so with the widescreen factor), c58 and c59 the console screen's scale and
++ * centre. */
++static bool level_screen_rows(const Nv2aGpuDraw &state, const Constants &constants, float rows[3][4])
++{
++    if (projection_register(state) != 96) return false;
++    const float (*c)[4] = constants.vertex_constants;
++    for (int row = 0; row < 3; row++)   /* a piece at the world's own place */
++        for (int column = 0; column < 4; column++)
++            if (c[100 + row][column] != (row == column ? 1.0f : 0.0f)) return false;
++    double width = constants.viewport[0], height = constants.viewport[1], a[3][4], inverse[3][3];
++    if (!(width > 0) || !(height > 0) || c[58][0] == 0 || c[58][1] == 0) return false;
++    for (int column = 0; column < 4; column++) { a[0][column] = c[96][column]; a[1][column] = c[97][column]; a[2][column] = c[99][column]; }
++    double determinant = 0;
++    for (int row = 0; row < 3; row++)
++        for (int column = 0; column < 3; column++) {
++            int r1 = (column + 1) % 3, r2 = (column + 2) % 3, c1 = (row + 1) % 3, c2 = (row + 2) % 3;
++            inverse[row][column] = a[r1][c1] * a[r2][c2] - a[r1][c2] * a[r2][c1];
++        }
++    for (int column = 0; column < 3; column++) determinant += a[0][column] * inverse[column][0];
++    if (!(std::fabs(determinant) > 1e-9)) return false;
++    double x_scale = width / (2 * (double)c[58][0]), x_offset = (width / 2 - c[59][0]) / c[58][0];
++    double y_scale = -height / (2 * (double)c[58][1]), y_offset = (height / 2 - c[59][1]) / c[58][1];
++    static const int from[3] = {0, 1, 3};   /* s, t, q */
++    for (int row = 0; row < 3; row++) {
++        const float *light = level_receiver.rows[from[row]];
++        double scale = row < 2 ? 1.0 / level_receiver.size[row] : 1.0, g[3] = {};
++        for (int column = 0; column < 3; column++)
++            for (int axis = 0; axis < 3; axis++) g[column] += scale * light[axis] * inverse[axis][column] / determinant;
++        rows[row][0] = (float)(g[0] * x_scale);
++        rows[row][1] = (float)(g[1] * y_scale);
++        rows[row][2] = (float)(g[0] * x_offset + g[1] * y_offset + g[2]);
++        rows[row][3] = (float)(scale * light[3] - g[0] * a[0][3] - g[1] * a[1][3] - g[2] * a[2][3]);
++    }
++    return true;
++}
++
++/* The level's surfaces that do have the shadow map in stage 3. Their vertex
++ * programs give a corner turned from the light a place in the map of 0, 0, 0,
++ * 0. On a face with such a corner and one turned to the light the place then
++ * hardly moves from the lit corner to the other (all four numbers shrink
++ * together), so the bit of shadow at the lit one was drawn out into a spike
++ * across the whole wall. With enhanced shadows each pixel's place is worked
++ * out from the screen's, like a shiny floor's, and what is left of q says how
++ * much of the face there is turned to the light (262144 in textureInfo). */
++static bool level_shadow_placed(const Nv2aGpuDraw &state, const Constants &constants, const gfx::Texture *map, float rows[3][4])
++{
++    return map && level_receiver.map.get() == map && level_receiver.frame == surface_frame_serial &&
++           state.vertex_program && state.vertex_constants &&
++           !std::memcmp(level_receiver.rows, state.vertex_constants + 144, sizeof level_receiver.rows) &&
++           level_screen_rows(state, constants, rows);
++}
 +
 +static gfx::Texture *get_texture(const Nv2aGpuTexture &binding, const Surface &destination)
 +{
@@ -36220,6 +36602,7 @@ index 0000000..d9b5db3
 +            }
 +        }
 +        shadow_view_exact = shadow->exact;
++        shadow_view_drawn = shadow->drawn;
 +        return shadow->texture.get();
 +    }
 +    static const bool mirror_aliases = []() {
@@ -38100,6 +38483,8 @@ index 0000000..d9b5db3
 +        (!depth_only && (state->pitch < state->width * 4 || state->bytes_per_pixel != 4)) ||
 +        (state->combiners.control & 255u) > 8 || !initialize_pipeline()) return 0;
 +    uint32_t haze_stages = heat_haze_stages(*state);
++    gfx::Texture *shadow_stage_limit = nullptr;   /* shadow_limit_map, for the stage in shadow_limited */
++    uint32_t shadow_limited = 0;
 +    static const bool heat_trace = std::getenv("RECOMP_HEAT_TRACE") != nullptr;
 +    if (heat_trace && haze_stages) {
 +        static unsigned shown;
@@ -38563,7 +38948,32 @@ index 0000000..d9b5db3
 +            views[stage] = default_white_view();   /* nothing drawn there yet: lit */
 +            shadow_func = 7;                       /* ALWAYS */
 +        }
++        else if (binding.shadow && !shadow_stage_limit && shadow_view_exact && binding.format == 0x30) {
++            /* The level's draws (stage 3) have the light for the world and
++             * make the map; a placed thing's have it for their own place, and
++             * look at the same map with it. */
++            shadow_stage_limit = stage == 3 && state->vertex_program && state->vertex_constants
++                ? shadow_limit_map(views[stage].get(), shadow_view_drawn, state->vertex_constants + 144,
++                                   (float)binding.width, (float)binding.height)
++                : shadow_limit_wanted() && shadow_limit.valid && shadow_limit.drawn == shadow_view_drawn ? shadow_limit.texture.get()
++                                                                                                         : nullptr;
++            if (shadow_stage_limit) shadow_limited = 1u << stage;
++            if (shadow_stage_limit && stage == 3 && !std::memcmp(shadow_limit.rows, state->vertex_constants + 144, sizeof shadow_limit.rows)) {
++                level_receiver.map = views[stage];
++                std::memcpy(level_receiver.rows, shadow_limit.rows, sizeof level_receiver.rows);
++                level_receiver.size[0] = (float)binding.width; level_receiver.size[1] = (float)binding.height;
++                level_receiver.drawn = shadow_view_drawn;
++                level_receiver.frame = surface_frame_serial;
++            }
++        }
 +        if (!views[stage]) return reject("texture upload or resource alias");
++        if (binding.shadow && shadow_view_exact) {
++            /* A placed thing's rows are for its own place; the light is the same. */
++            float light[2];
++            if (stage == 3 && state->vertex_program && state->vertex_constants && shadow_light_of(state->vertex_constants + 144, light))
++                std::memcpy(shadow_light, light, sizeof shadow_light);
++            std::memcpy(constants.shadow_light, shadow_light, sizeof shadow_light);
++        }
 +        Nv2aGpuTexture smoothed;
 +        if (bump_source_smoothing(state, stage, binding, smoothed) ? !make_sampler(smoothed, samplers[stage])
 +                                                                    : !make_sampler(binding, samplers[stage])) {
@@ -38594,13 +39004,22 @@ index 0000000..d9b5db3
 +            (mapped_haze ? 8192u : 0u) |
 +            (sharp_haze && heat_haze_mode() == 4 ? 65536u : 0u) |
 +            (binding.shadow && shadow_far_lit() ? 16384u : 0u) |
-+            (binding.shadow && balcony_shadow_fade(shadow_view_exact, stage, binding.format) ? 32768u : 0u));
++            (shadow_limited & (1u << stage) ? 131072u :
++             binding.shadow && balcony_shadow_fade(shadow_view_exact, stage, binding.format) ? 32768u : 0u));
 +        if (sign_mask) signed_texture_stages++;
 +        switch (binding.format) {
 +        case 0x01: case 0x16: case 0x17: case 0x1A: case 0x1B: case 0x20: case 0x28: case 0x29:
 +        case 0x3A: case 0x3B: case 0x3C: packed_texture_stages++; break;
 +        default: break;
 +        }
++    }
++    if ((shadow_limited & 8u) && level_shadow_placed(*state, constants, views[3].get(), constants.level_shadow))
++        constants.texture_info[3][3] += 262144.0f;
++    gfx::Ref<gfx::Texture> level_shadow_map;
++    if (level_shadow_rows(*state, constants, constants.level_shadow)) {
++        level_shadow_map = level_receiver.map;
++        shadow_stage_limit = shadow_limit.texture.get();
++        std::memcpy(constants.shadow_light, shadow_light, sizeof shadow_light);
 +    }
 +    phase_timer.next_phase(gpu_timing.draw_streams);
 +    /* A vertex program reads only the sixteen attributes, so only that block
@@ -38750,7 +39169,8 @@ index 0000000..d9b5db3
 +        }
 +    }
 +    gfx::Shader *program = uncombined ? uncombined_shader.get()
-+                                      : get_pixel_shader(*state, constants.window_clip_control[0], conservative_depth,
++                                      : get_pixel_shader(*state, constants.window_clip_control[0] |
++                                                                     (level_shadow_map ? kLevelShadowKey : 0u), conservative_depth,
 +                                                               light_slot);
 +    /* The title draws its see-through world twice, for its water (rippled by a
 +     * bump map, stage modes 6 and 7) to come before the falls and mist over it. */
@@ -38856,6 +39276,11 @@ index 0000000..d9b5db3
 +    gctx->set_shader(gfx::Stage::Pixel, program);
 +    gctx->set_constants(gfx::VertexStage | gfx::PixelStage | gfx::GeometryStage, 0, uploaded_memory);
 +    gctx->set_textures(0, 12, resources);
++    if (shadow_stage_limit) gctx->set_textures(12, 1, &shadow_stage_limit);
++    if (level_shadow_map) {
++        gfx::Texture *map = level_shadow_map.get();
++        gctx->set_textures(13, 1, &map);
++    }
 +    gctx->set_samplers(0, 4, sampler_states);
 +    gfx::Viewport viewport = {0, 0, (float)scale_edge((LONG)state->width, guest_width, target_width),
 +                              (float)scale_edge((LONG)state->height, guest_height, target_height), 0, 1};
@@ -38959,8 +39384,8 @@ index 0000000..d9b5db3
 +     * refuse alike without a word (Context::ForgetShaderResource), and leaving
 +     * the views bound lets the next draw's same views cost nothing there. */
 +    if (gpu->api() == gfx::Api::D3D11) {
-+        gfx::Texture *empty[12] = {};
-+        gctx->set_textures(0, 12, empty);
++        gfx::Texture *empty[gfx::kTextureSlots] = {};
++        gctx->set_textures(0, gfx::kTextureSlots, empty);
 +    }
 +    return 1;
 +}
@@ -38969,9 +39394,30 @@ index 0000000..d9b5db3
 +{
 +    if (fixed_vertex && uncombined_shader && geometry_shader && line_geometry_shader && point_geometry_shader) return 1;
 +    if (!nv2a_gpu_available()) return 0;
-+    ComPtr<ID3DBlob> pixel_code, errors;
-+    HRESULT result = compile_shader_cached(nv2a_gpu_shader_source, sizeof nv2a_gpu_shader_source - 1, "NV2A", nullptr,
-+                               "vs_main", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS, vertex_code, errors);
++    /* All of them at once, each on its own thread: at a first start they are
++     * compiled, and one after another that held the picture for a second. */
++    static const D3D_SHADER_MACRO lit[] = {{"NV_PIXEL_LIGHTING", "1"}, {nullptr, nullptr}};
++    struct Base {
++        const char *entry, *profile;
++        const D3D_SHADER_MACRO *defines;
++        ComPtr<ID3DBlob> code, errors;
++        HRESULT result = E_FAIL;
++    } base[] = {{"vs_main", "vs_5_0", nullptr}, {"ps_uncombined", "ps_5_0", nullptr}, {"gs_main", "gs_5_0", lit},
++                {"gs_main", "gs_5_0", nullptr}, {"gs_lines_main", "gs_5_0", nullptr}, {"gs_points_main", "gs_5_0", nullptr}};
++    {
++        std::vector<std::thread> threads;
++        for (Base &shader : base)
++            threads.emplace_back([&shader] {
++                shader.result = compile_shader_cached(nv2a_gpu_shader_source, sizeof nv2a_gpu_shader_source - 1,
++                    shader.defines ? "NV2A-lit" : "NV2A", shader.defines, shader.entry, shader.profile,
++                    (shader.profile[0] == 'v' ? D3DCOMPILE_OPTIMIZATION_LEVEL3 : 0) | D3DCOMPILE_IEEE_STRICTNESS,
++                    shader.code, shader.errors);
++            });
++        for (std::thread &thread : threads) thread.join();
++    }
++    ComPtr<ID3DBlob> pixel_code, errors = base[0].errors;
++    HRESULT result = base[0].result;
++    vertex_code = base[0].code;
 +    if (FAILED(result)) {
 +        std::fprintf(stderr, "[GPU] shader compile: %s\n", errors ? (const char *)errors->GetBufferPointer() : "failed");
 +        return 0;
@@ -38991,20 +39437,16 @@ index 0000000..d9b5db3
 +        std::fprintf(stderr, "[GPU] base vertex shader creation failed%s\n", gpu->lost() ? "; device removed" : "");
 +        return 0;
 +    }
-+    pixel_code.Reset(); errors.Reset();
-+    result = compile_shader_cached(nv2a_gpu_shader_source, sizeof nv2a_gpu_shader_source - 1, "NV2A", nullptr,
-+                       "ps_uncombined", "ps_5_0", D3DCOMPILE_IEEE_STRICTNESS, pixel_code, errors);
-+    if (FAILED(result)) return 0;
++    pixel_code = base[1].code;
++    if (FAILED(base[1].result)) return 0;
 +    uncombined_shader = gpu->create_shader(gfx::Stage::Pixel, pixel_code->GetBufferPointer(), pixel_code->GetBufferSize());
 +    if (!uncombined_shader) return 0;
 +    const struct { const char *entry; gfx::Ref<gfx::Shader> *shader; } geometries[] = {
 +        {"gs_main", std::addressof(geometry_shader)}, {"gs_lines_main", std::addressof(line_geometry_shader)}, {"gs_points_main", std::addressof(point_geometry_shader)}
 +    };
 +    {
-+        const D3D_SHADER_MACRO lit[] = {{"NV_PIXEL_LIGHTING", "1"}, {nullptr, nullptr}};
-+        pixel_code.Reset(); errors.Reset();
-+        if (SUCCEEDED(compile_shader_cached(nv2a_gpu_shader_source, sizeof nv2a_gpu_shader_source - 1, "NV2A-lit", lit,
-+                                            "gs_main", "gs_5_0", D3DCOMPILE_IEEE_STRICTNESS, pixel_code, errors)))
++        pixel_code = base[2].code; errors = base[2].errors;
++        if (SUCCEEDED(base[2].result))
 +            lit_geometry_shader = gpu->create_shader(gfx::Stage::Geometry, pixel_code->GetBufferPointer(),
 +                                                     pixel_code->GetBufferSize());
 +        else lit_geometry_shader.reset();
@@ -39013,9 +39455,8 @@ index 0000000..d9b5db3
 +                         errors ? (const char *)errors->GetBufferPointer() : "geometry shader creation failed");
 +    }
 +    for (const auto &geometry : geometries) {
-+        pixel_code.Reset(); errors.Reset();
-+        result = compile_shader_cached(nv2a_gpu_shader_source, sizeof nv2a_gpu_shader_source - 1, "NV2A", nullptr,
-+                           geometry.entry, "gs_5_0", D3DCOMPILE_IEEE_STRICTNESS, pixel_code, errors);
++        const Base &made = base[3 + (&geometry - geometries)];
++        pixel_code = made.code; errors = made.errors; result = made.result;
 +        if (SUCCEEDED(result))
 +            *geometry.shader = gpu->create_shader(gfx::Stage::Geometry, pixel_code->GetBufferPointer(), pixel_code->GetBufferSize());
 +        if (FAILED(result) || !*geometry.shader) {
@@ -39172,7 +39613,7 @@ index 0000000..d9b5db3
 +    return gpu != nullptr;
 +}
 diff --git a/src/kernel/nv2a_gpu.h b/src/kernel/nv2a_gpu.h
-index b8d804a..bcd611e 100644
+index b8d804a..9f24cf2 100644
 --- a/src/kernel/nv2a_gpu.h
 +++ b/src/kernel/nv2a_gpu.h
 @@ -9,11 +9,82 @@ extern "C" {
@@ -39277,7 +39718,7 @@ index b8d804a..bcd611e 100644
  	const uint32_t *indices;
  	uint32_t index_count;
  	uint32_t topology, point_size;
-@@ -111,11 +187,33 @@ typedef struct Nv2aGpuDraw {
+@@ -111,11 +187,44 @@ typedef struct Nv2aGpuDraw {
  	float light_infinite_direction[8][4];
  	float light_infinite_half_vector[8][4];
  	float light_spot_direction[8][4];    /* xyz = direction, w = spot cone parameter */
@@ -39304,10 +39745,21 @@ index b8d804a..bcd611e 100644
 +int nv2a_pb_exec_batch_spans(float width);
  /* 1 = queued, 0 = use CPU clear, -1 = native resource failure. */
  int nv2a_gpu_clear(const Nv2aGpuDraw *state, uint32_t flags, uint32_t color, uint32_t depth);
-+/* Shadows: 0 Xbox, 1 Enhanced (exact float depth), 2 Enhanced+ (also fades
-+ * spill across indoor floors). The level and mode can change independently. */
++/* Shadows: 0 as the console, 1 enhanced (exact float depth, ending at the
++ * level's surfaces; where those are not known, fading below indoor floors).
++ * The level and mode can change independently. */
 +void nv2a_gpu_set_shadow_mode(int mode);
 +void nv2a_gpu_set_shadow_indoor(int indoor);
++/* The level's own surfaces, a triangle list in the world (three floats a
++ * vertex, copied): with enhanced shadows one stops at the first of them
++ * beyond its caster. None: shadows go on through them, as on the console. */
++void nv2a_gpu_set_shadow_level(const float *positions, uint32_t vertices);
++int nv2a_gpu_shadow_level_wanted(void);
++/* Pixel shaders to compile in the background at the first draw, besides those
++ * this machine is known to use: for each its word count, then the words, as
++ * in the <executable>.variants list. The memory stays the caller's and must
++ * stay. Before the title starts drawing. RECOMP_SHADER_SEED=0: not used. */
++void nv2a_gpu_set_shader_seed(const uint32_t *pixel_shaders, uint32_t words);
  int nv2a_gpu_execute_state(const uint32_t program[136][4], const uint32_t valid[136], uint32_t start,
  						  const float attributes[16][4], float constants[192][4]);
  
@@ -42846,10 +43298,10 @@ index 0000000..5aa75f1
 +HRESULT nv2a_native_blob(size_t size, ID3DBlob **blob);
 +#define D3DCreateBlob nv2a_native_blob
 diff --git a/src/kernel/nv2a_gpu_shader.h b/src/kernel/nv2a_gpu_shader.h
-index e27083f..b026a65 100644
+index e27083f..0dae6cb 100644
 --- a/src/kernel/nv2a_gpu_shader.h
 +++ b/src/kernel/nv2a_gpu_shader.h
-@@ -30,7 +30,12 @@ cbuffer State : register(b0) {
+@@ -30,7 +30,17 @@ cbuffer State : register(b0) {
   float4 lightSpotDirection[8];    /* xyz=direction, w=spot parameter */
   uint4 texgen[4]; uint4 textureMatrixEnable;
   uint4 windowClipControl; uint4 windowClipRects[8];
@@ -42857,12 +43309,17 @@ index e27083f..b026a65 100644
 + /* Temporal AA (nv2a_gpu_set_taa): xy the frame's jitter in clip units, z 1
 +    when previousConstants hold this draw's constants of the frame before. */
 + float4 taa;
++ /* The shadow map's light: r/q = x-y/q, q the distance from it (y 0: not known). */
++ float4 shadowLight;
++ /* level_shadow: the place in the shadow map (s/q, t/q) and the distance from
++    the light (q), for a clip position's x, y and w. */
++ float4 levelShadow[3];
  };
 +cbuffer Previous : register(b2) { float4 previousConstants[192]; };
  #ifndef NV_WINDOW_CLIP_MODE
  #define NV_WINDOW_CLIP_MODE windowClipControl.x
  #endif
-@@ -55,9 +60,34 @@ static const uint4 compiledTextureSigns=NV_TEXTURE_SIGNS;
+@@ -55,9 +65,39 @@ static const uint4 compiledTextureSigns=NV_TEXTURE_SIGNS;
  Texture2D image0 : register(t0); Texture2D image1 : register(t1);
  Texture2D image2 : register(t2); Texture2D image3 : register(t3);
  TextureCube cube0 : register(t4); TextureCube cube1 : register(t5);
@@ -42896,10 +43353,15 @@ index e27083f..b026a65 100644
 +TextureCube cube3 : register(t7);
 +#endif
 +Texture3D volume3 : register(t11);
++/* The shadow limit (shadow_limit_map, nv2a_gpu.cpp): how deep, from the
++   light, the shadow of what is at a place in the shadow map goes -- to the
++   first of the level's surfaces beyond it, and its thickness more. */
++Texture2D<float> shadowLimit : register(t12);
++Texture2D<float> shadowMap : register(t13);   /* the shadow map itself, for level_shadow */
  SamplerState sampler0 : register(s0); SamplerState sampler1 : register(s1);
  SamplerState sampler2 : register(s2); SamplerState sampler3 : register(s3);
  struct Vertex {
-@@ -74,6 +104,14 @@ struct Pixel {
+@@ -74,6 +114,14 @@ struct Pixel {
   noperspective float depthZ:TEXCOORD5;
   float fog:TEXCOORD6;
   nointerpolation float depthSlope:TEXCOORD7;
@@ -42914,7 +43376,7 @@ index e27083f..b026a65 100644
  };
  float fog_factor(float distance) {
   if(textureControl.z==0)return 1;
-@@ -93,6 +131,74 @@ float4 guest_multiply(float4 left,float4 right) {
+@@ -93,6 +141,74 @@ float4 guest_multiply(float4 left,float4 right) {
   return float4(left.x==0||right.x==0?0:left.x*right.x,left.y==0||right.y==0?0:left.y*right.y,
                 left.z==0||right.z==0?0:left.z*right.z,left.w==0||right.w==0?0:left.w*right.w);
  }
@@ -42925,7 +43387,7 @@ index e27083f..b026a65 100644
 +float3 guest_project(float4 coordinate) {
 + return guest_multiply(float4(coordinate.xyz,0),(1/coordinate.w).xxxx).xyz;
 +}
-+/* Enhanced+ fades shadows that travel far enough downward to reach the
++/* Without the level's surfaces: fades shadows that travel far enough downward to reach the
 +   next floor. The full-strength range includes the height of a standing
 +   guard, so its torso and legs can both cast a solid floor shadow. */
 +float2 balcony_shadow_gap(float3 projected) {
@@ -42943,13 +43405,13 @@ index e27083f..b026a65 100644
 +    projective coordinates together when interpolating across a face. */
 + float a=dot(r.xyz,q.xyz)/dot(q.xyz,q.xyz);
 + float b=a*q.w-r.w;
-+ if(!(a>65535 && a<65635 && b>5900 && b<7300))return 0;
++ if(!(a>65535 && b>0))return 0;
 + float lightDepth=b/(a-projected.z);
 + float2 distance=min(float2(3.1,3.65)/down,float2(3.9,4.5));
 + if(!(lightDepth>distance.y+0.01))return 0;
 + return b*distance/(lightDepth*(lightDepth-distance));
 +}
-+/* Enhanced+ again: whether the caster shadowing this point reaches down to
++/* The same: whether the caster shadowing this point reaches down to
 +   near the floor it is on -- a creature standing there, however tall (one
 +   taller than a guard had its upper body's shadow faded, see-through) --
 +   rather than standing on a floor above. From the shadowing texel (light
@@ -42989,7 +43451,7 @@ index e27083f..b026a65 100644
  float guest_clip_w(float value) {
   if(!isfinite(value))return value;
   float magnitude=clamp(abs(value),5.421010862427522e-20,1.8446744073709552e19);
-@@ -106,6 +212,37 @@ float4 fixed_matrix(float4 value,uint firstRow) {
+@@ -106,6 +222,37 @@ float4 fixed_matrix(float4 value,uint firstRow) {
   }
   return result;
  }
@@ -43027,7 +43489,7 @@ index e27083f..b026a65 100644
  void fixed_eye_transform(Vertex input,out float4 position,out float3 normal) {
   uint mode=lightControl.z;
   uint count=mode==0?1:(mode+3)/2;
-@@ -136,10 +273,16 @@ float4 fixed_texcoord(float4 coordinate,uint stage,float4 objectPosition,float4
+@@ -136,10 +283,16 @@ float4 fixed_texcoord(float4 coordinate,uint stage,float4 objectPosition,float4
  #ifndef NV_FIXED_TRANSFORM
  #define NV_FIXED_TRANSFORM misc.z
  #endif
@@ -43045,7 +43507,7 @@ index e27083f..b026a65 100644
    float4 eyeSpacePosition;
    float3 eyeSpaceNormal;
    fixed_eye_transform(input,eyeSpacePosition,eyeSpaceNormal);
-@@ -221,6 +364,7 @@ Pixel vs_main(Vertex input) {
+@@ -221,6 +374,7 @@ Pixel vs_main(Vertex input) {
    transformed.xyz/=transformed.w;
    transformed.xy+=vertexConstants[59].xy;
    input.position=transformed;
@@ -43053,7 +43515,7 @@ index e27083f..b026a65 100644
   }
   input.position.w=guest_clip_w(input.position.w);
   output.position=float4((2*input.position.x/viewport.x-1)*input.position.w,
-@@ -230,10 +374,17 @@ Pixel vs_main(Vertex input) {
+@@ -230,10 +384,17 @@ Pixel vs_main(Vertex input) {
   output.tex0=input.tex0; output.tex1=input.tex1; output.tex2=input.tex2; output.tex3=input.tex3;
   output.depthW=input.position.w;
   output.depthZ=input.position.z;
@@ -43071,7 +43533,7 @@ index e27083f..b026a65 100644
  )HLSL" R"HLSL(
  [maxvertexcount(3)]
  void gs_main(triangle Pixel vertices[3],inout TriangleStream<Pixel> stream) {
-@@ -254,8 +405,41 @@ void gs_main(triangle Pixel vertices[3],inout TriangleStream<Pixel> stream) {
+@@ -254,8 +415,41 @@ void gs_main(triangle Pixel vertices[3],inout TriangleStream<Pixel> stream) {
    if(plane.z!=0)slope=max(abs(plane.x),abs(plane.y))/abs(plane.z);
    if(!isfinite(slope))slope=0;
   }
@@ -43113,7 +43575,7 @@ index e27083f..b026a65 100644
    result.depthSlope=slope;
    if(misc.w!=0) {result.diffuse=vertices[2].diffuse;result.specular=vertices[2].specular;}
    stream.Append(result);
-@@ -322,7 +506,47 @@ bool compare_alpha(uint function,uint incoming,uint reference) {
+@@ -322,7 +516,47 @@ bool compare_alpha(uint function,uint incoming,uint reference) {
   case 0x206:return incoming>=reference; default:return true;
   }
  }
@@ -43162,7 +43624,7 @@ index e27083f..b026a65 100644
  void window_clip_pixel(float2 position) {
   if(NV_WINDOW_CLIP_MODE!=0) {
    float2 coordinate=position-0.5;
-@@ -336,30 +560,105 @@ void window_clip_pixel(float2 position) {
+@@ -336,30 +570,105 @@ void window_clip_pixel(float2 position) {
   }
  }
  PixelOutput finish_pixel(float4 color,Pixel input,bool frontFacing) {
@@ -43278,7 +43740,7 @@ index e27083f..b026a65 100644
  #endif
   return output;
  }
-@@ -400,13 +699,84 @@ float4 texture_color_sign(float4 color,uint mask) {
+@@ -400,13 +709,117 @@ float4 texture_color_sign(float4 color,uint mask) {
   if(mask&1)color.a=2*color.a-1;
   return color;
  }
@@ -43346,6 +43808,39 @@ index e27083f..b026a65 100644
 +#ifdef NV_PIXEL_LIGHTING
 +void pixel_lighting(inout Pixel pixel);
 +#endif
++#ifndef NV_SHADOW_TOLERANCE
++#define NV_SHADOW_TOLERANCE 0.25
++#endif
++#ifdef NV_LEVEL_SHADOW
++/* The shadow on a level surface whose four textures leave no stage for the
++   shadow map (level_shadow_rows, nv2a_gpu.cpp): the compare the title's other
++   surfaces make in stage 3 (below), at the place found from the screen's.
++   1 lit, 0 shadowed. A surface turned from the light takes none, as in the
++   title's terrain programs: the camera and the light on different sides of
++   its plane, both at known places in the light's own measure (the light at
++   its origin). */
++float level_shadow(Pixel input) {
++ float4 at=float4(input.motionNow.xy,input.motionNow.w,1);
++ float3 place=float3(dot(levelShadow[0],at),dot(levelShadow[1],at),dot(levelShadow[2],at));
++ float3 across=ddx(place),down=ddy(place),normal=cross(across,down);
++ float3 camera=float3(levelShadow[0].w,levelShadow[1].w,levelShadow[2].w);
++ if(!(place.z>0) || dot(normal,camera-place)*dot(normal,-place)<=0)return 1;
++ float2 uv=place.xy/place.z;
++ if(any(uv<=0) || any(uv>=1))return 1;
++ float left=shadowLight.y/place.z,depth=shadowLight.x-left;
++ float reference=min(depth+max(NV_SHADOW_TOLERANCE*left*left/shadowLight.y,0.012),65534.5);
++ float2 size,limitSize;
++ shadowMap.GetDimensions(size.x,size.y); shadowLimit.GetDimensions(limitSize.x,limitSize.y);
++ float2 first=floor(uv*size-0.5),blend=frac(uv*size-0.5);
++ float4 lit;
++ [unroll]for(uint corner=0;corner<4;corner++) {
++  float2 texel=clamp(first+float2(corner&1,corner>>1),0,size-1);
++  lit[corner]=shadowMap.Load(int3(texel,0))*65535>reference ||
++              depth>shadowLimit.Load(int3(texel*limitSize/size,0))*65535?1:0;
++ }
++ return lerp(lerp(lit.x,lit.y,blend.x),lerp(lit.z,lit.w,blend.x),blend.y);
++}
++#endif
  PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
 +#ifdef NV_PIXEL_LIGHTING
 + pixel_lighting(input);
@@ -43363,7 +43858,7 @@ index e27083f..b026a65 100644
    float4 coordinate=coordinates[stage]; float4 value=float4(0,0,0,1);
    if(mode==4)value=coordinate;
    if(mode==9 || mode==11 || mode==12 || mode==14 || mode==17 || mode==18) {
-@@ -444,14 +814,48 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -444,14 +857,48 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
          uint sourceSign=TEXTURE_SIGN(sourceStage);
          if(sourceSign&8)perturbation.x=registers[8+sourceStage].b;
          if(sourceSign&4)perturbation.y=registers[8+sourceStage].g;
@@ -43414,7 +43909,7 @@ index e27083f..b026a65 100644
    float2 gradientX=ddx(uv),gradientY=ddy(uv);
    if(textureFlags&4)uv.x=saturate(uv.x);
    if(textureFlags&8)uv.y=saturate(uv.y);
-@@ -471,8 +875,65 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -471,8 +918,94 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
    default:value=cube3.Sample(sampler3,direction);break;
     }
    }
@@ -43424,21 +43919,35 @@ index e27083f..b026a65 100644
 +   float3 uvw=guest_project(coordinate);
 +   float2 uv=uvw.xy;
 +   if(textureInfo[stage].z!=0)uv/=textureInfo[stage].xy;
++   /* 262144: a level surface (level_shadow_placed, nv2a_gpu.cpp). Its own
++    * coordinate is no place in the map on a face partly turned from the
++    * light, but its q is the true one's share turned to it. */
++   float facing=1;
++   if((textureFlags&262144) && stage==3) {
++    float4 at=float4(input.motionNow.xy,input.motionNow.w,1);
++    float3 place=float3(dot(levelShadow[0],at),dot(levelShadow[1],at),dot(levelShadow[2],at));
++    facing=place.z>0?saturate(coordinate.w/place.z):0;
++    if(facing>0) {
++     uv=place.xy/place.z;
++     uvw.z=shadowLight.x-shadowLight.y/place.z;
++    }
++   }
 +   float maxDepth=(textureFlags&128)?16777215.0:65535.0;
 +   float reference=clamp(uvw.z,0,maxDepth);   /* stored OP reference, as xemu does */
 +   uint func=(textureFlags>>8)&7;
 +   /* An exact (float) map resolves depth to float noise: where a body lies
 +    * on the ground the two meet within it, and the shadow broke up in
-+    * blotches. A twentieth of a 16-bit step counts as touching -- in shadow
-+    * -- for GREATER/GEQUAL (lit while the stored depth is beyond the
-+    * reference; Turok's). */
-+   /* NV_SHADOW_TOLERANCE (RECOMP_SHADOW_TOLERANCE, in 16-bit steps; a
-+    * diagnostic): how far a surface may lie behind the stored caster and
-+    * still count as touching it. */
-+#ifndef NV_SHADOW_TOLERANCE
-+#define NV_SHADOW_TOLERANCE 0.05
-+#endif
-+   if((textureFlags&4096) && (func==4 || func==6))reference+=NV_SHADOW_TOLERANCE;
++    * blotches. A little counts as touching -- in shadow -- for
++    * GREATER/GEQUAL (lit while the stored depth is beyond the reference;
++    * Turok's): NV_SHADOW_TOLERANCE of the light's units
++    * (RECOMP_SHADOW_TOLERANCE, a diagnostic), or a few of the map's own
++    * float steps where those are more. A light that is not known: a
++    * twentieth of a 16-bit step, which was several units under a far light
++    * -- surfaces that far above a creature took its shadow. */
++   if((textureFlags&4096) && (func==4 || func==6)) {
++    float left=shadowLight.x-uvw.z;   /* y/q */
++    reference+=shadowLight.y>0 && left>0?max(NV_SHADOW_TOLERANCE*left*left/shadowLight.y,0.012):0.05;
++   }
 +   /* At or near the end of the light's depth range (the sky, a distant
 +    * backdrop) the reference clamps to the map's maximum, which is also what
 +    * a texel no caster reached holds, so GREATER failed and the far sky
@@ -43473,16 +43982,41 @@ index e27083f..b026a65 100644
 +              func==4?depth>reference:func==5?depth!=reference:func==6?depth>=reference:func==7)?1:0;
 +    if(gap.y>gap.x)lit[tap]=max(lit[tap],smoothstep(gap.x,gap.y,uvw.z-depth));
 +   }
++   if(textureFlags&131072) {
++    /* Each of the four texels against the limit of its own block. */
++    float2 limitSize;
++    shadowLimit.GetDimensions(limitSize.x,limitSize.y);
++    float2 first=floor(uv*size-0.5);
++    bool ended=false;
++    [unroll]for(uint corner=0;corner<4;corner++) {
++     float2 texel=clamp(first+float2(corner==1||corner==2,corner<2),0,size-1);
++     if(lit[corner]<1 && uvw.z>shadowLimit.Load(int3(texel*limitSize/size,0))*maxDepth) {lit[corner]=1;ended=true;}
++    }
++#ifdef NV_SHADOW_LIMIT_SHOW
++    if(ended)discard;
++#endif
++   }
 +   float2 blend=frac(uv*size-0.5);   /* gather order: x (0,1) y (1,1) z (1,0) w (0,0) */
 +   if(!all(isfinite(blend)))blend=0;   /* q == 0 with a nonzero s or t */
 +   value=lerp(lerp(lit.w,lit.z,blend.x),lerp(lit.x,lit.y,blend.x),blend.y);
++   value=lerp(1,value,facing);
 +  }
 +  else if(mode==2) {
 +   float3 uvw=guest_project(coordinate);
     float3 gradientX=ddx(uvw),gradientY=ddy(uvw);
     if(textureFlags&4)uvw.x=saturate(uvw.x);
     if(textureFlags&8)uvw.y=saturate(uvw.y);
-@@ -524,12 +985,16 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -517,6 +1050,9 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+   store(registers,COMBINER_STAGES[stage].z,false,rgbAB,rgbCD,rgbSum);
+   store(registers,COMBINER_STAGES[stage].w,true,alphaAB,alphaCD,alphaSum);
+  }
++#ifdef NV_LEVEL_SHADOW
++ registers[12].rgb*=0.5+0.5*level_shadow(input);   /* half the light, as the title's own */
++#endif
+  registers[1]=factors[16];registers[2]=factors[17];
+  float4 specular=registers[5],temporary=registers[12];
+  if(NV_FINAL1&0x40)specular=1-specular;
+@@ -524,12 +1060,16 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
   registers[14]=specular+temporary; if(NV_FINAL1&0x80)registers[14]=saturate(registers[14]);
   registers[15]=mapped(registers,NV_FINAL1>>24,false)*mapped(registers,NV_FINAL1>>16,false);
   registers[14].a=0;registers[15].a=0;
@@ -46457,10 +46991,10 @@ index 0000000..7b909a1
 +                      std::vector<uint32_t> &words, std::string &errors);
 diff --git a/src/kernel/vulkan/nv2a_vulkan_engine.cpp b/src/kernel/vulkan/nv2a_vulkan_engine.cpp
 new file mode 100644
-index 0000000..9c0afb3
+index 0000000..0f94086
 --- /dev/null
 +++ b/src/kernel/vulkan/nv2a_vulkan_engine.cpp
-@@ -0,0 +1,1500 @@
+@@ -0,0 +1,1501 @@
 +/* The Vulkan engine (nv2a_vulkan_engine.h): the loader, formats, memory,
 + * the command buffers, the upload ring and the buffer pool. */
 +#include "nv2a_vulkan_engine.h"
@@ -47408,6 +47942,7 @@ index 0000000..9c0afb3
 +        VkImageView made;
 +        if (vkCreateImageView(device, &view, nullptr, &made) != VK_SUCCESS) return false;
 +        for (int slot = kind * 4; slot < kind * 4 + 4; slot++) null_views[slot] = made;
++        if (kind == 0) null_views[12] = null_views[13] = made;
 +    }
 +    VkSamplerCreateInfo sampler = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
 +    sampler.magFilter = sampler.minFilter = VK_FILTER_LINEAR;
@@ -47963,7 +48498,7 @@ index 0000000..9c0afb3
 +}  // namespace vkl
 diff --git a/src/kernel/vulkan/nv2a_vulkan_engine.h b/src/kernel/vulkan/nv2a_vulkan_engine.h
 new file mode 100644
-index 0000000..27b9e8c
+index 0000000..2bbb7d8
 --- /dev/null
 +++ b/src/kernel/vulkan/nv2a_vulkan_engine.h
 @@ -0,0 +1,323 @@
@@ -48151,7 +48686,7 @@ index 0000000..27b9e8c
 +
 +    /* Unbound slots: t0-3 2D, t4-7 cube, t8-11 3D (as the renderer's shaders
 +     * declare them); a 64 KB buffer of zeros for unbound constants. */
-+    VkImageView null_views[12] = {};
++    VkImageView null_views[14] = {};
 +    VkBuffer zero_buffer = VK_NULL_HANDLE;
 +    VkSampler default_sampler = VK_NULL_HANDLE;
 +
@@ -48324,7 +48859,7 @@ index 0000000..657afc8
 +}  /* namespace gfx */
 diff --git a/src/kernel/vulkan/nv2a_vulkan_shader.cpp b/src/kernel/vulkan/nv2a_vulkan_shader.cpp
 new file mode 100644
-index 0000000..5f452df
+index 0000000..5d3eb43
 --- /dev/null
 +++ b/src/kernel/vulkan/nv2a_vulkan_shader.cpp
 @@ -0,0 +1,426 @@
@@ -48528,9 +49063,9 @@ index 0000000..5f452df
 +{
 +    if (!profile || std::strlen(profile) < 2) return false;
 +    std::string stage(profile, 2);
-+    if (stage == "vs") shifts = {0, 7, 19, 23};
-+    else if (stage == "ps") shifts = {3, 7, 19, 23};
-+    else if (stage == "gs") shifts = {6, 7, 19, 23};
++    if (stage == "vs") shifts = {0, 7, 21, 25};
++    else if (stage == "ps") shifts = {3, 7, 21, 25};
++    else if (stage == "gs") shifts = {6, 7, 21, 25};
 +    else if (stage == "cs") shifts = {0, 3, 4, 2};
 +    else return false;
 +    target = wide(stage.c_str()) + L"_6_0";
@@ -48756,7 +49291,7 @@ index 0000000..5f452df
 +#endif
 diff --git a/src/kernel/vulkan/nv2a_vulkan_shader.h b/src/kernel/vulkan/nv2a_vulkan_shader.h
 new file mode 100644
-index 0000000..df7a978
+index 0000000..3c66853
 --- /dev/null
 +++ b/src/kernel/vulkan/nv2a_vulkan_shader.h
 @@ -0,0 +1,39 @@
@@ -48776,7 +49311,7 @@ index 0000000..df7a978
 +/* HLSL to SPIR-V, the arguments D3DCompile's (`profile` vs_5_0, ps_5_0, gs_5_0
 + * or cs_5_0; flags D3DCOMPILE_*). Registers become bindings of set 0:
 + *   vertex b0-b2 -> 0-2, pixel b0-b2 -> 3-5, geometry b0 -> 6,
-+ *   t0-t11 -> 7-18, s0-s3 -> 19-22; compute b0-b1 -> 0-1, u0 -> 2.
++ *   t0-t13 -> 7-20, s0-s3 -> 21-24; compute b0-b1 -> 0-1, u0 -> 2.
 + * Stage inputs and outputs get locations by semantic (the same in every
 + * shader), so a vertex shader and a pixel shader meet as Direct3D's do. */
 +HRESULT nv2a_vulkan_compile(const void *source, size_t size, const char *name, const D3D_SHADER_MACRO *defines,
@@ -51726,7 +52261,7 @@ index 734dbc8..a9d750e 100644
          target_compile_options(d3d8_smoke PRIVATE /W3)
      endif()
 diff --git a/tests/d3d8_smoke/test_nv2a_shader.c b/tests/d3d8_smoke/test_nv2a_shader.c
-index 0650472..7baa2fd 100644
+index 0650472..d6c4f93 100644
 --- a/tests/d3d8_smoke/test_nv2a_shader.c
 +++ b/tests/d3d8_smoke/test_nv2a_shader.c
 @@ -4,19 +4,24 @@
@@ -52391,11 +52926,295 @@ index 0650472..7baa2fd 100644
      nv2a_gpu_invalidate();
      state.textures[0].source = (const uint8_t *)texels; state.textures[0].source_bytes = 4;
      state.textures[0].width = state.textures[0].height = 1; state.textures[0].pitch = 4; state.textures[0].decode_context = texels;
-@@ -1128,15 +1243,27 @@ static void test_gpu(void)
+@@ -1128,15 +1243,311 @@ static void test_gpu(void)
      nv2a_gpu_invalidate();
  }
  
 -int main(int argument_count, char **arguments)
++/* Enhanced shadows end at the level's own surfaces. A light straight above,
++ * a creature at height 2 over a floor at 0, another floor at -8 below it and
++ * a ceiling at 10. The light's s, t, r and q for a point of the world are
++ * c144..c147, as in the title's terrain programs. */
++static float shadow_light[4][4];
++
++static void shadow_light_at(float height, float near_plane, float far_plane)
++{
++    double a = 65535.0 * far_plane / (far_plane - near_plane), zoom = 10.0 * height;
++    memset(shadow_light, 0, sizeof shadow_light);
++    shadow_light[0][0] = shadow_light[1][2] = (float)zoom;
++    shadow_light[0][1] = shadow_light[1][1] = -1024;
++    shadow_light[0][3] = shadow_light[1][3] = (float)(1024.0 * height - 4 * zoom);
++    shadow_light[2][1] = (float)-a; shadow_light[2][3] = (float)(a * height - a * near_plane);
++    shadow_light[3][1] = -1; shadow_light[3][3] = height;
++}
++
++static void shadow_place(float x, float y, float z, float out[4])
++{
++    int row;
++    for (row = 0; row < 4; row++)
++        out[row] = shadow_light[row][0] * x + shadow_light[row][1] * y + shadow_light[row][2] * z + shadow_light[row][3];
++}
++
++static void shadow_cast(uint8_t *map)
++{
++    Nv2aGpuDraw state = {0};
++    Nv2aGpuVertex vertices[6] = {0};
++    static const float corners[6][2] = {{3,3},{5,3},{3,5},{3,5},{5,3},{5,5}};
++    uint32_t vertex;
++    state.depth = map; state.width = state.height = state.clip_width = state.clip_height = 2048;
++    state.depth_pitch = state.pitch = 4096; state.bytes_per_pixel = 2;
++    state.depth_format = 1; state.depth_enable = state.depth_mask = 1; state.depth_function = 0x207;
++    for (vertex = 0; vertex < 6; vertex++) {
++        float place[4];
++        shadow_place(corners[vertex][0], 2, corners[vertex][1], place);
++        vertices[vertex].position[0] = place[0] / place[3];
++        vertices[vertex].position[1] = place[1] / place[3];
++        vertices[vertex].position[2] = place[2] / place[3];
++        vertices[vertex].position[3] = 1;
++    }
++    check("shadow map draw accepted", nv2a_gpu_draw(&state, vertices, 6));
++}
++
++/* The colour of a surface at a place in the world: white lit, black in shadow. */
++static uint32_t shadow_receive(uint8_t *map, uint32_t stage, float x, float y, float z)
++{
++    static uint32_t color[64];
++    uint32_t valid[136] = {15,15,15};
++    uint32_t program[136][4] = {
++        {0, (3u << 21) | 0x1Bu, (2u << 26) | (0x1Bu << 2), (3u << 28) | 0xF800u},
++        {0, (1u << 21) | (3u << 9) | 0x1Bu, 2u << 26, 0xF800u | (3u << 3)},
++        {0, (1u << 21) | ((9u + stage) << 9) | 0x1Bu, 2u << 26, 0xF800u | ((9u + stage) << 3) | 1u}
++    };
++    float constants[192][4] = {{0}};
++    Nv2aGpuDraw state = {0};
++    Nv2aGpuVertex vertices[3] = {0};
++    Nv2aGpuTexture *texture = &state.textures[stage];
++    uint32_t vertex, component;
++    memcpy(constants[144], shadow_light, sizeof shadow_light);
++    state.color = (uint8_t *)color; state.width = state.height = state.clip_width = state.clip_height = 8;
++    state.pitch = 32; state.bytes_per_pixel = 4; state.color_mask = 0x01010101;
++    state.vertex_program = program; state.vertex_valid = valid; state.vertex_constants = constants;
++    state.attribute_mask = (1u << 0) | (1u << 3) | (1u << (9 + stage));
++    state.stage_program = 2u << (stage * 5);
++    state.combiners.control = 1;
++    state.combiners.rgb_input[0] = ((8u + stage) << 24) | 0x00040000u; state.combiners.alpha_input[0] = 0x00002014;
++    state.combiners.rgb_output[0] = state.combiners.alpha_output[0] = 0xC00;
++    state.combiners.final_input[0] = 0x0000000C; state.combiners.final_input[1] = 0x00001C80;
++    texture->source = map; texture->source_bytes = 4096 * 2048; texture->width = texture->height = 2048;
++    texture->pitch = 4096; texture->format = 0x30; texture->linear = 1; texture->address_u = texture->address_v = texture->address_w = 3;
++    texture->filter = 0x02022000; texture->shadow = 1; texture->shadow_func = 4;
++    for (vertex = 0; vertex < 3; vertex++) {
++        vertices[vertex].attributes[0][3] = 1;
++        for (component = 0; component < 4; component++) vertices[vertex].attributes[3][component] = 1;
++        shadow_place(x, y, z, vertices[vertex].attributes[9 + stage]);
++    }
++    vertices[1].attributes[0][0] = 16; vertices[2].attributes[0][1] = 16;
++    check("shadow receiver accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
++    return color[3 * 8 + 3];
++}
++
++/* The same for a surface whose four textures leave no stage for the shadow
++ * map (a shiny floor: two for the shine, the light map in stage 3): the
++ * renderer finds the place in the map from the screen's. A camera above or
++ * below, not square to the surface, sees the place at pixel 3, 3. */
++static uint32_t shadow_shiny(float x, float y, float z, int from_below)
++{
++    static uint32_t color[64], depth[64], white[16];
++    static const float corners[3][2] = {{-60,-60}, {60,-60}, {0,80}};
++    const float along = 20, view[3][3] = {{4, 0.5f, 0.3f}, {0.2f, 1.0f, 4}, {0.1f, from_below ? 1.0f : -1.0f, 0.05f}};
++    uint32_t valid[136] = {15,15,15};
++    uint32_t program[136][4] = {
++        {0, (1u << 21) | (96u << 13) | 0x1Bu, 3u << 26, 0xF800u | (4u << 3)},   /* reads the projection, as the title's do */
++        {0, (1u << 21) | (3u << 9) | 0x1Bu, 2u << 26, 0xF800u | (3u << 3)},
++        {0, (3u << 21) | 0x1Bu, (2u << 26) | (0x1Bu << 2), (3u << 28) | 0xF800u | 1u}
++    };
++    float constants[192][4] = {{0}};
++    const float place[3] = {x, y, z}, middle[3] = {-along / 8, along / 8, along};
++    Nv2aGpuDraw state = {0};
++    Nv2aGpuVertex vertices[3] = {0};
++    uint32_t vertex, stage, row, axis;
++    for (row = 0; row < 3; row++) {
++        float *to = constants[row == 2 ? 99 : 96 + row];
++        to[3] = middle[row];
++        for (axis = 0; axis < 3; axis++) { to[axis] = view[row][axis]; to[3] -= view[row][axis] * place[axis]; }
++        constants[100 + row][row] = 1;
++    }
++    constants[58][0] = 4; constants[58][1] = -4; constants[59][0] = constants[59][1] = 4;
++    memset(white, 0xFF, sizeof white); memset(depth, 0xFF, sizeof depth); memset(color, 0, sizeof color);
++    state.color = (uint8_t *)color; state.depth = (uint8_t *)depth; state.depth_pitch = 32; state.depth_format = 2;
++    state.depth_enable = state.depth_mask = 1; state.depth_function = 0x207;
++    state.width = state.height = state.clip_width = state.clip_height = 8;
++    state.pitch = 32; state.bytes_per_pixel = 4; state.color_mask = 0x01010101;
++    state.vertex_program = program; state.vertex_valid = valid; state.vertex_constants = constants;
++    state.attribute_mask = (1u << 0) | (1u << 3);
++    state.stage_program = 0x8421;
++    state.combiners.control = 2;
++    state.combiners.rgb_input[0] = 0xCB204420; state.combiners.rgb_output[0] = 0xD00;   /* r1 = t3 + (2 v0 - 1) */
++    state.combiners.rgb_input[1] = 0xCD200000; state.combiners.rgb_output[1] = 0x0C0;
++    state.combiners.alpha_input[1] = 0x00002014; state.combiners.alpha_output[1] = 0xC00;
++    state.combiners.final_input[0] = 0x0000000C; state.combiners.final_input[1] = 0x00001C80;
++    for (stage = 0; stage < 4; stage++) {
++        Nv2aGpuTexture *texture = &state.textures[stage];
++        texture->decode = gpu_decode; texture->decode_context = white; texture->source = (uint8_t *)white; texture->source_bytes = sizeof white; texture->width = texture->height = 4;
++        texture->pitch = 16; texture->format = 0x12; texture->linear = 1; texture->filter = 0x02022000;
++        texture->address_u = texture->address_v = texture->address_w = 3;
++    }
++    for (vertex = 0; vertex < 3; vertex++) {
++        float at[3] = {x + corners[vertex][0], y, z + corners[vertex][1]}, seen[3];
++        for (row = 0; row < 3; row++) {
++            const float *from = constants[row == 2 ? 99 : 96 + row];
++            seen[row] = from[0] * at[0] + from[1] * at[1] + from[2] * at[2] + from[3];
++        }
++        /* The program doubles its input, all but w. */
++        vertices[vertex].attributes[0][0] = (4 * seen[0] / seen[2] + 4) / 2;
++        vertices[vertex].attributes[0][1] = (4 - 4 * seen[1] / seen[2]) / 2;
++        vertices[vertex].attributes[0][3] = seen[2];
++        vertices[vertex].attributes[3][0] = vertices[vertex].attributes[3][1] = vertices[vertex].attributes[3][2] = 0.5f;
++        vertices[vertex].attributes[3][3] = 1;
++    }
++    check("shiny surface accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
++    return color[3 * 8 + 3];
++}
++
++/* A face with the shadow map in stage 3 and one corner at `from`, seen at a
++ * place `share` of the way from its far side to that corner. The far side's
++ * two corners are turned from the light where asked: the title's programs
++ * give those a place in the map of 0, 0, 0, 0. */
++static uint32_t shadow_face(uint8_t *map, const float from[3], const float at[3], float share, int turned)
++{
++    static uint32_t color[64], depth[64];
++    const float view[3][3] = {{4, 0.5f, 0.3f}, {0.2f, 1.0f, 4}, {0.1f, -1.0f, 0.05f}}, middle[3] = {-2.5f, 2.5f, 20};
++    const float beyond = share / (1 - share);
++    uint32_t valid[136] = {15,15,15,15};
++    uint32_t program[136][4] = {
++        {0, (1u << 21) | (96u << 13) | 0x1Bu, 3u << 26, 0xF800u | (4u << 3)},
++        {0, (1u << 21) | (3u << 9) | 0x1Bu, 2u << 26, 0xF800u | (3u << 3)},
++        {0, (1u << 21) | (12u << 9) | 0x1Bu, 2u << 26, 0xF800u | (12u << 3)},
++        {0, (3u << 21) | 0x1Bu, (2u << 26) | (0x1Bu << 2), (3u << 28) | 0xF800u | 1u}
++    };
++    float constants[192][4] = {{0}};
++    Nv2aGpuDraw state = {0};
++    Nv2aGpuVertex vertices[3] = {0};
++    Nv2aGpuTexture *texture = &state.textures[3];
++    uint32_t vertex, row, axis;
++    for (row = 0; row < 3; row++) {
++        float *to = constants[row == 2 ? 99 : 96 + row];
++        to[3] = middle[row];
++        for (axis = 0; axis < 3; axis++) { to[axis] = view[row][axis]; to[3] -= view[row][axis] * at[axis]; }
++        constants[100 + row][row] = 1;
++    }
++    constants[58][0] = 4; constants[58][1] = -4; constants[59][0] = constants[59][1] = 4;
++    memcpy(constants[144], shadow_light, sizeof shadow_light);
++    memset(depth, 0xFF, sizeof depth); memset(color, 0, sizeof color);
++    state.color = (uint8_t *)color; state.depth = (uint8_t *)depth; state.depth_pitch = 32; state.depth_format = 2;
++    state.depth_enable = state.depth_mask = 1; state.depth_function = 0x207;
++    state.width = state.height = state.clip_width = state.clip_height = 8;
++    state.pitch = 32; state.bytes_per_pixel = 4; state.color_mask = 0x01010101;
++    state.vertex_program = program; state.vertex_valid = valid; state.vertex_constants = constants;
++    state.attribute_mask = (1u << 0) | (1u << 3) | (1u << 12);
++    state.stage_program = 2u << 15;
++    state.combiners.control = 1;
++    state.combiners.rgb_input[0] = (11u << 24) | 0x00040000u; state.combiners.alpha_input[0] = 0x00002014;
++    state.combiners.rgb_output[0] = state.combiners.alpha_output[0] = 0xC00;
++    state.combiners.final_input[0] = 0x0000000C; state.combiners.final_input[1] = 0x00001C80;
++    texture->source = map; texture->source_bytes = 4096 * 2048; texture->width = texture->height = 2048;
++    texture->pitch = 4096; texture->format = 0x30; texture->linear = 1; texture->address_u = texture->address_v = texture->address_w = 3;
++    texture->filter = 0x02022000; texture->shadow = 1; texture->shadow_func = 4;
++    for (vertex = 0; vertex < 3; vertex++) {
++        float corner[3], seen[3];
++        memcpy(corner, from, sizeof corner);
++        if (vertex) {
++            for (axis = 0; axis < 3; axis++) corner[axis] = at[axis] + beyond * (at[axis] - from[axis]);
++            corner[2] += vertex == 1 ? -30 : 30;
++        }
++        for (row = 0; row < 3; row++) {
++            const float *by = constants[row == 2 ? 99 : 96 + row];
++            seen[row] = by[0] * corner[0] + by[1] * corner[1] + by[2] * corner[2] + by[3];
++        }
++        vertices[vertex].attributes[0][0] = 4 * seen[0] / seen[2] + 4;
++        vertices[vertex].attributes[0][1] = 4 - 4 * seen[1] / seen[2];
++        vertices[vertex].attributes[0][3] = seen[2];
++        for (axis = 0; axis < 4; axis++) vertices[vertex].attributes[3][axis] = 1;
++        if (!vertex || !turned) shadow_place(corner[0], corner[1], corner[2], vertices[vertex].attributes[12]);
++    }
++    check("face accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
++    return color[3 * 8 + 3];
++}
++
++static int near_grey(uint32_t color, uint32_t grey)
++{
++    int shift;
++    for (shift = 0; shift < 24; shift += 8)
++        if (abs((int)((color >> shift) & 255) - (int)grey) > 2) return 0;
++    return 1;
++}
++
++static void test_gpu_shadow_level(float height, float near_plane)
++{
++    static const float heights[3] = {10, 0, -8};
++    static const float corners[6][2] = {{-10,-10},{18,-10},{-10,18},{-10,18},{18,-10},{18,18}};
++    const uint32_t lit = 0xFFFFFFFF, dark = 0xFF000000;
++    float level[18][3];
++    uint32_t vertex;
++    uint8_t *map = malloc(4096 * 2048);
++    if (!map) { check("shadow map memory", 0); return; }
++    shadow_light_at(height, near_plane, height + 400);
++    memset(map, 0xFF, 4096 * 2048);
++    for (vertex = 0; vertex < 18; vertex++) {
++        level[vertex][0] = corners[vertex % 6][0]; level[vertex][1] = heights[vertex / 6]; level[vertex][2] = corners[vertex % 6][1];
++    }
++    nv2a_gpu_set_shadow_mode(1);
++    shadow_cast(map);
++    shadow_receive(map, 3, 4, 0, 4);   /* known as a shadow map from here: float depth */
++    shadow_cast(map);
++    check_color("shadow on the floor under its caster", shadow_receive(map, 3, 4, 0, 4), dark);
++    check_color("no shadow beside it", shadow_receive(map, 3, 7, 0, 4), lit);
++    check_color("nor on what is a little above it", shadow_receive(map, 3, 4, 5, 4), lit);
++    check_color("without the level, the shadow goes on through the floor", shadow_receive(map, 3, 4, -8, 4), dark);
++    nv2a_gpu_set_shadow_level(level[0], 18);
++    check_color("with the level, still a shadow on the floor under its caster", shadow_receive(map, 3, 4, 0, 4), dark);
++    check_color("and at the shadow's edge", shadow_receive(map, 3, 4.9f, 0, 4.9f), dark);
++    check_color("and none on the floor below", shadow_receive(map, 3, 4, -8, 4), lit);
++    check_color("nor on the ceiling above", shadow_receive(map, 3, 4, 10, 4), lit);
++    check_color("a placed thing on the floor below is lit too", shadow_receive(map, 2, 4, -7, 4), lit);
++    check_color("a placed thing under the caster is not", shadow_receive(map, 2, 4, 0.5f, 4), dark);
++    {
++        /* A shiny surface has the other's shadow at half the light, all over. */
++        static const float floors[4] = {0, -8, 10, 0.5f};
++        int step, wrong = 0, shaded = 0;
++        for (step = 0; step < 120; step++) {
++            float x = 2.05f + 0.31f * (step % 13), z = 2.1f + 0.29f * (step / 4 % 12), y = floors[step % 4];
++            uint32_t other = shadow_receive(map, 3, x, y, z), shiny = shadow_shiny(x, y, z, 0);
++            if (other != lit && other != dark) continue;   /* on its edge */
++            shaded += other == dark;
++            if (!near_grey(shiny, other == dark ? 128 : 255) && ++wrong < 4)
++                printf("  shiny at %g %g %g: %08X, other %08X\n", x, y, z, shiny, other);
++        }
++        check("a shiny surface takes the same shadows", !wrong && shaded >= 10);
++        check("half the light in it", near_grey(shadow_shiny(4, 0, 4, 0), 128));
++        check("none on one turned from the light", near_grey(shadow_shiny(4, 0, 4, 1), 255));
++        nv2a_gpu_set_shadow_mode(0);
++        check("nor with the console's shadows", near_grey(shadow_shiny(4, 0, 4, 0), 255));
++        nv2a_gpu_set_shadow_mode(1);
++    }
++    {
++        /* A face partly turned from the light. The place of what is left of
++         * its map coordinates is always the lit corner's: a shadow there was
++         * drawn out along the face, one elsewhere on it was lost. */
++        static const float in_shadow[3] = {4, 0, 4}, beside[3] = {14, 0, 4}, away[3] = {-6, 0, 4};
++        check("a face turned to the light has no shadow beside the caster's", near_grey(shadow_face(map, in_shadow, beside, 0.8f, 0), 255));
++        check("and its shadow in place", near_grey(shadow_face(map, away, in_shadow, 0.8f, 0), 0));
++        check("a face partly turned away does not draw its shadow out", near_grey(shadow_face(map, in_shadow, beside, 0.8f, 1), 255));
++        check("nor where little of it is turned to the light", near_grey(shadow_face(map, in_shadow, beside, 0.2f, 1), 255));
++        check("and has it in place, fading as it turns", near_grey(shadow_face(map, away, in_shadow, 0.8f, 1), 51));
++        check("gone where it is turned away", near_grey(shadow_face(map, away, in_shadow, 0.02f, 1), 250));
++    }
++    nv2a_gpu_set_shadow_level(NULL, 0);
++    check_color("a level taken away", shadow_receive(map, 3, 4, -8, 4), dark);
++    nv2a_gpu_set_shadow_mode(1);
++    nv2a_gpu_invalidate();
++}
++
 +int main(void)
  {
 -    TestVertex *vertices = (TestVertex *)((uint8_t *)memory + 0x4000);
@@ -52422,7 +53241,7 @@ index 0650472..7baa2fd 100644
      check("DMA rejects overflowing address",
            xbox_DmaPhysicalPointer(UINT64_MAX, 4) == NULL);
      check("register aperture resolves DMA registers",
-@@ -1145,7 +1272,6 @@ int main(int argument_count, char **arguments)
+@@ -1145,7 +1556,6 @@ int main(int argument_count, char **arguments)
            xbox_Nv2aRegisterPointer(1, 4) == NULL);
      check("register aperture rejects out-of-bounds span",
            xbox_Nv2aRegisterPointer(sizeof nv2a_registers - 4, 8) == NULL);
@@ -52430,7 +53249,7 @@ index 0650472..7baa2fd 100644
      if (getenv("NV2A_GPU_DEPTH_ONLY")) {
          _putenv_s("RECOMP_GPU_EXPERIMENTAL_DEPTH", "1");
          check("minimal D3D11 device", nv2a_gpu_available());
-@@ -1153,31 +1279,24 @@ int main(int argument_count, char **arguments)
+@@ -1153,31 +1563,27 @@ int main(int argument_count, char **arguments)
          printf("nv2a_shader_depth: %s\n", failures ? "FAILED" : "ALL PASS");
          return failures ? 1 : 0;
      }
@@ -52460,6 +53279,9 @@ index 0650472..7baa2fd 100644
 +    test_gpu();
 +    test_gpu_depth_minimal();
 +    test_gpu_scissor_coverage();
++    test_gpu_shadow_level(100, 0.1f);
++    test_gpu_shadow_level(1005, 0.1f);    /* the title's farthest light seen */
++    test_gpu_shadow_level(1005, 251);
      _putenv_s("RECOMP_FB_DUMP", "");
      _putenv_s("RECOMP_TEX_DUMP", "");
      _putenv_s("RECOMP_RASTER_TEST", "");
@@ -52476,7 +53298,7 @@ index 0650472..7baa2fd 100644
      method(0x1D90, 0xFF000000);
      method(0x1D8C, 0xFFFFFF00);
      method(0x1D94, 0xF3);
-@@ -1206,13 +1325,13 @@ int main(int argument_count, char **arguments)
+@@ -1206,13 +1612,13 @@ int main(int argument_count, char **arguments)
      method(0x0288, 0x0000000C);
      method(0x028C, 0x00001C80);
      draw(5, 3);
@@ -52493,7 +53315,7 @@ index 0650472..7baa2fd 100644
      method(0x1E70, 1);
      method(0x0AC0, 0x08040000);
      method(0x030C, 1);
-@@ -1226,7 +1345,7 @@ int main(int argument_count, char **arguments)
+@@ -1226,7 +1632,7 @@ int main(int argument_count, char **arguments)
          vertices[index].diffuse[0] = 1;
      }
      draw(5, 3);
@@ -52502,7 +53324,7 @@ index 0650472..7baa2fd 100644
      method(0x0300, 1);
      method(0x033C, 0x0204);
      method(0x0340, 128);
-@@ -1236,7 +1355,7 @@ int main(int argument_count, char **arguments)
+@@ -1236,7 +1642,7 @@ int main(int argument_count, char **arguments)
      }
      draw(5, 3);
      check("alpha discard preserves depth", (memory[0x2000 / 4 + 3 * 8 + 3] >> 8) == 100);
@@ -52511,7 +53333,7 @@ index 0650472..7baa2fd 100644
      method(0x0300, 0);
      method(0x030C, 0);
      method(0x1D94, 0xF0);
-@@ -1252,12 +1371,15 @@ int main(int argument_count, char **arguments)
+@@ -1252,12 +1658,15 @@ int main(int argument_count, char **arguments)
      vertices[2].position[0] = 8;
      vertices[3].position[1] = 8;
      draw(8, 4);
@@ -52530,7 +53352,7 @@ index 0650472..7baa2fd 100644
      vertices[1].position[3] = 1;
      method(0x0304, 0);
      method(0x1D94, 0xF0);
-@@ -1271,7 +1393,8 @@ int main(int argument_count, char **arguments)
+@@ -1271,7 +1680,8 @@ int main(int argument_count, char **arguments)
      float_method(0x0A20, 2); float_method(0x0A24, 2);
      float_method(0x0A28, 0); float_method(0x0A2C, 0);
      draw(5, 3);
@@ -52540,7 +53362,7 @@ index 0650472..7baa2fd 100644
      method(0x1D94, 0xF0);
      method(0x1E9C, 0);
      method(0x0B00, 0);
-@@ -1306,7 +1429,7 @@ int main(int argument_count, char **arguments)
+@@ -1306,7 +1716,7 @@ int main(int argument_count, char **arguments)
      method(0x0AC0, 0x08040000);
      memory[0x3000 / 4] = 0xFFFFFFFF;
      draw(5, 3);
@@ -52549,7 +53371,7 @@ index 0650472..7baa2fd 100644
      memory[0x1000 / 4 + 48] = 0x12345678;
      method(0x020C, 24u | (32u << 16));
      method(0x1D94, 0xF0);
-@@ -1314,7 +1437,7 @@ int main(int argument_count, char **arguments)
+@@ -1314,7 +1724,7 @@ int main(int argument_count, char **arguments)
      check("surface format is independent of clip-to-pitch ratio", memory[0x1000 / 4 + 3 * 6 + 3] == 0xFF204080);
      check("narrow render target preserves following memory", memory[0x1000 / 4 + 48] == 0x12345678);
      method(0x020C, 32u | (32u << 16));
@@ -52558,7 +53380,7 @@ index 0650472..7baa2fd 100644
          for (index = 0; index < 6; index++) memory[0x6000 / 4 + index * 32] = 0xFF804020;
          for (index = 0; index < 3; index++) {
              vertices[index].texture0[0] = 1; vertices[index].texture0[1] = vertices[index].texture0[2] = 0;
-@@ -1322,22 +1445,22 @@ int main(int argument_count, char **arguments)
+@@ -1322,22 +1732,22 @@ int main(int argument_count, char **arguments)
          method(0x1B00, 0x6000); method(0x1B04, (6u << 8) | (1u << 16) | 4u);
          method(0x1E70, 3); method(0x0AC0, 0x08200000); method(0x1D94, 0xF0);
          draw(5, 3);
@@ -52586,7 +53408,7 @@ index 0650472..7baa2fd 100644
          method(0x1E60, 1); method(0x0288, 0xC); method(0x028C, 0x1C80); method(0x1E70, 1);
          {
              uint32_t texels[16];
-@@ -1355,13 +1478,13 @@ int main(int argument_count, char **arguments)
+@@ -1355,13 +1765,13 @@ int main(int argument_count, char **arguments)
              method(0x0AC0, 0x0A200000); method(0x0260, 0x0000201A);
              method(0x1E70, 1u | (4u << 5) | (15u << 10)); method(0x1E78, 0); method(0x1D94, 0xF0);
              draw(5, 3);
@@ -52603,7 +53425,7 @@ index 0650472..7baa2fd 100644
              {
                  const uint32_t expected_dot_texels[4] = {13,9,10,6};
                  uint32_t mapping;
-@@ -1374,14 +1497,17 @@ int main(int argument_count, char **arguments)
+@@ -1374,14 +1784,17 @@ int main(int argument_count, char **arguments)
                  for (mapping = 0; mapping < 4; mapping++) {
                      method(0x1E74, mapping | (mapping << 4)); method(0x1D94, 0xF0);
                      draw(5, 3);
