@@ -69,6 +69,8 @@ extern ptrdiff_t g_xbox_mem_offset;
  * write the semaphore through the GPU's own DMA context instead. */
 
 #define TUROK_MEM32(va) (*(volatile uint32_t *)((uintptr_t)(va) + g_xbox_mem_offset))
+#define TUROK_MEM16(va) (*(volatile uint16_t *)((uintptr_t)(va) + g_xbox_mem_offset))
+#define TUROK_MEM8(va) (*(volatile uint8_t *)((uintptr_t)(va) + g_xbox_mem_offset))
 #define TUROK_D3D_DEVICE_PTR   0x001A1AD0u
 
 /* Thread-local like the rest of the register file; see main.c. */
@@ -3958,6 +3960,123 @@ static uint32_t recording_playing(uint32_t sound, int depth)
     return 0;
 }
 
+/* ── The sound chip's registers without faults ───────────────────────
+ *
+ * DirectSound writes the APU's registers as memory, and the emulated APU
+ * sees a write because the address faults. Two functions make nearly all of
+ * them, and both run for each voice in each frame: a voice's volumes
+ * (sub_001B3F21: seven registers a voice) and its pitch or, for a streamed
+ * one, its place (sub_001B3BCA). In the jungle that came to 11,000 faults a
+ * second. Here they call the APU itself, with the same registers in the same
+ * order (tools/stability/sound_registers.c compares them with the original).
+ * RECOMP_APU_DIRECT=0: as the original. */
+extern void sub_001B3F21_gen(void), sub_001B3BCA_gen(void);
+extern void sub_001B1FFE(void), sub_001B2031(void), sub_001B31CE(void), sub_001B2E38(void);
+extern uint64_t mcpx_apu_mmio_read(MCPXAPUState *d, uint64_t addr, unsigned int size);
+extern void mcpx_apu_mmio_write(MCPXAPUState *d, uint64_t addr, uint64_t val, unsigned int size);
+#define APU_PIO_FREE      0x20010u   /* room in the method queue, bytes */
+#define APU_CURRENT_VOICE 0x202F8u
+#define APU_VOICE_LOCK    0x202FCu
+#define APU_VOICE_VOLUMES 0x20360u   /* three registers */
+
+static int sound_registers_direct(void)
+{
+    static int direct = -1;
+    if (direct < 0) {
+        const char *value = getenv("RECOMP_APU_DIRECT");
+        direct = !value || atoi(value) != 0;
+    }
+    return direct && g_apu_state;
+}
+
+static void sound_register(uint32_t offset, uint32_t value) { mcpx_apu_mmio_write(g_apu_state, offset, value, 4); }
+static void guest_push(uint32_t value) { g_esp -= 4u; TUROK_MEM32(g_esp) = value; }
+
+/* The prologue and epilogue both share: the frame, DirectSound's lock held
+ * through `ecx` = frame - 8 (taken by sub_001B1FFE, let go by sub_001B2031). */
+static uint32_t sound_frame(uint32_t locals)
+{
+    uint32_t frame;
+    guest_push(g_ebp);
+    frame = g_ebp = g_seh_ebp = g_esp;
+    g_esp -= locals;
+    TUROK_MEM32(frame - 4u) = 0;
+    return frame;
+}
+
+static void sound_lock(uint32_t frame, uint32_t from, void (*call)(void))
+{
+    g_ecx = frame - 8u;
+    g_ebp = g_seh_ebp = frame;
+    guest_push(from);
+    call();
+}
+
+void sub_001B3F21(void)
+{
+    uint32_t self = g_ecx, esi = g_esi, frame, voices, i;
+    if (!sound_registers_direct()) { sub_001B3F21_gen(); return; }
+    frame = sound_frame(0x2Cu);
+    guest_push(esi);
+    g_esi = self;
+    sound_lock(frame, 0x1B3F36u, sub_001B1FFE);
+    if (TUROK_MEM8(self + 0x12u) & 1u) {
+        guest_push(frame - 0x2Cu);
+        g_ecx = self;
+        g_ebp = g_seh_ebp = frame;
+        guest_push(0x1B3F47u);
+        sub_001B31CE();                        /* the volumes, three words for each voice */
+        voices = TUROK_MEM8(self + 0x64u);
+        while ((uint32_t)mcpx_apu_mmio_read(g_apu_state, APU_PIO_FREE, 4) >> 2 < voices * 6u) {}
+        for (i = 0; i < voices; i++) {
+            sound_register(APU_CURRENT_VOICE, TUROK_MEM16(self + 0xCu + i * 2u));
+            sound_register(APU_VOICE_LOCK, 1);
+            sound_register(APU_VOICE_VOLUMES, TUROK_MEM32(frame - 0x2Cu + i * 4u));
+            sound_register(APU_VOICE_VOLUMES + 4u, TUROK_MEM32(frame - 0x20u + i * 4u));
+            sound_register(APU_VOICE_VOLUMES + 8u, TUROK_MEM32(frame - 0x14u + i * 4u));
+            sound_register(APU_VOICE_LOCK, 0);
+        }
+    }
+    sound_lock(frame, 0x1B3FB4u, sub_001B2031);
+    g_eax = 0;
+    g_esi = esi;
+    g_esp = frame + 8u;                        /* leave, ret */
+}
+
+void sub_001B3BCA(void)
+{
+    uint32_t self = g_ecx, esi = g_esi, edi = g_edi, frame, last, voice, result = 0;
+    if (!sound_registers_direct()) { sub_001B3BCA_gen(); return; }
+    frame = sound_frame(8u);
+    guest_push(esi);
+    guest_push(edi);
+    g_esi = self;
+    g_edi = 0;
+    sound_lock(frame, 0x1B3BE0u, sub_001B1FFE);
+    if (TUROK_MEM8(self + 0x12u) & 1u) {
+        last = TUROK_MEM16(self + 0xAu + TUROK_MEM8(self + 0x64u) * 2u);
+        if (!(TUROK_MEM32((last << 7) + TUROK_MEM32(0x1CBE08u) + 0x54u) & 0x100000u)) {
+            while (((uint32_t)mcpx_apu_mmio_read(g_apu_state, APU_PIO_FREE, 4) & ~3u) < 0xCu) {}
+            voice = TUROK_MEM16(self + 0xCu);
+            sound_register(APU_CURRENT_VOICE, voice);
+            sound_register(APU_VOICE_LOCK, 1);
+            voice = TUROK_MEM16(self + 0xCu);
+            guest_push(TUROK_MEM32((voice << 7) + TUROK_MEM32(0x1CBE08u) + 0x58u) & 0xFFFFFFu);
+            sound_register(APU_VOICE_LOCK, 0);
+            g_ecx = self;
+            g_ebp = g_seh_ebp = frame;
+            guest_push(0x1B3C45u);
+            sub_001B2E38();
+            result = g_edi = g_eax;
+        }
+    }
+    sound_lock(frame, 0x1B3C4Fu, sub_001B2031);
+    g_eax = result;
+    g_edi = edi;
+    g_esi = esi;
+    g_esp = frame + 8u;
+}
+
 /* ── Sound fades at any frame rate ──────────────────────────────
  *
  * The sound engine turns a fade's seconds into steps by the updates a second
@@ -5980,8 +6099,6 @@ void sub_000230E0(void)
  * original after it and reports any difference; RECOMP_NATIVE_ANIM=0 (or
  * RECOMP_NATIVE=0) runs the original instead. */
 extern void sub_000765B0_gen(void);
-#define TUROK_MEM16(va) (*(volatile uint16_t *)((uintptr_t)(va) + g_xbox_mem_offset))
-#define TUROK_MEM8(va) (*(volatile uint8_t *)((uintptr_t)(va) + g_xbox_mem_offset))
 
 typedef struct AnimDecode {
     uint32_t offset, remaining, pointer;   /* the stream's +0, +4, +0xC after */

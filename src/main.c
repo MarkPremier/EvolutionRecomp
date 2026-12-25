@@ -591,9 +591,12 @@ static void install_crash_log(void)
 
 static void posix_fault(int sig, siginfo_t *info, void *context)
 {
+    static __thread volatile sig_atomic_t reporting;
+    if (reporting) _exit(128 + sig);   /* the report itself failed */
     if (xbox_PosixMmioFault(context, (uintptr_t)info->si_addr))
         return;
 
+    reporting = 1;
     uintptr_t pc = 0;
 #if defined(__linux__) && defined(__x86_64__)
     pc = (uintptr_t)((ucontext_t *)context)->uc_mcontext.gregs[REG_RIP];
@@ -604,6 +607,7 @@ static void posix_fault(int sig, siginfo_t *info, void *context)
             sig, (void *)pc, symbol.dli_sname ? symbol.dli_sname : "?",
             (size_t)(pc - (uintptr_t)(symbol.dli_saddr ? symbol.dli_saddr : symbol.dli_fbase)),
             info->si_addr, g_esp);
+    reporting = 0;
     signal(sig, SIG_DFL);
 }
 
@@ -611,10 +615,13 @@ static void install_posix_fault_handler(void)
 {
     struct sigaction action = {0};
     action.sa_sigaction = posix_fault;
-    action.sa_flags = SA_SIGINFO;
+    /* Not blocked while handled: the sound chip's registers are written from
+     * inside it, and a fault there is contained (xbox_ApuFaultRecover). */
+    action.sa_flags = SA_SIGINFO | SA_NODEFER;
     sigemptyset(&action.sa_mask);
     sigaction(SIGSEGV, &action, NULL);
     sigaction(SIGBUS, &action, NULL);
+    sigaction(SIGFPE, &action, NULL);
 }
 #endif
 

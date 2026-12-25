@@ -6,6 +6,7 @@ The renderer tests use D3D11 WARP, so they do not require a physical GPU.
 """
 from pathlib import Path
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -83,7 +84,8 @@ def game_functions(root, output):
         (root / "src/weapon_pictures.c").read_text(encoding="utf-8"), encoding="utf-8")
     source = (root / "src/recomp_manual.c").read_text(encoding="utf-8")
     (output / "movie_subtitles_under_test.inc").write_text(
-        source[source.index("#define OVERLAY_KEEP_MS"):source.index("/* ── The voices' marks")] +
+        source[source.index("#define OVERLAY_KEEP_MS"):source.index("/* ── The sound chip's registers")] +
+        source[source.index("/* ── Sound fades at any frame rate"):source.index("/* ── The voices' marks")] +
         source[source.index("/* How well a line is heard"):source.index("/* ── The weapon wheel (PC Settings")], encoding="utf-8")
     (output / "footsteps_under_test.inc").write_text(
         function(source, "static float guest_float(") + function(source, "static void put_guest_float(uint32_t va, float value)\n") +
@@ -92,6 +94,17 @@ def game_functions(root, output):
         ("#define HAVE_GENERATED_BOB 1\n" if (root / "src/recomp/gen/recomp_0031.c").exists() else ""), encoding="utf-8")
     (output / "sound_fades_under_test.inc").write_text(
         source[source.index("/* ── Sound fades at any frame rate"):source.index("/* ── The voices' marks")], encoding="utf-8")
+    sound_code = generated_fixture(root / "src/recomp/gen/recomp_0050.c",
+                                   ["void sub_001B3BCA_gen(void)", "void sub_001B3F21_gen(void)"], "SOUND_REGISTERS")
+    # The registers' own addresses go to the test's APU.
+    sound_code = re.sub(r"MEM32\((-250\d+|0xFE82\w+)\) = ([^;]+);", r"APU_WRITE(\1, \2);", sound_code)
+    sound_code = re.sub(r"MEM32\((-250\d+)\)", r"APU_READ(\1)", sound_code)
+    (output / "sound_registers_generated.inc").write_text(sound_code, encoding="utf-8")
+    (output / "sound_registers_under_test.inc").write_text(
+        source[source.index("/* ── The sound chip's registers"):source.index("/* ── Sound fades at any frame rate")] +
+        ("#define HAVE_GENERATED_SOUND_REGISTERS 1\n" if (root / "src/recomp/gen/recomp_0050.c").exists() else
+         "void sub_001B3F21_gen(void) {}\nvoid sub_001B3BCA_gen(void) {}\nvoid sub_001B1FFE(void) {}\n"
+         "void sub_001B2031(void) {}\nvoid sub_001B31CE(void) {}\nvoid sub_001B2E38(void) {}\n"), encoding="utf-8")
     (output / "footsteps_generated.inc").write_text(generated_fixture(
         root / "src/recomp/gen/recomp_0031.c", ["void sub_00149BE0_gen(void)"], "BOB"), encoding="utf-8")
     (output / "controller_aim_under_test.inc").write_text(
@@ -199,6 +212,7 @@ def main():
         ("game_fixes.c", []),
         ("footsteps.c", []),
         ("sound_fades.c", []),
+        ("sound_registers.c", []),
         ("game_files.c", ["user32.lib", "gdi32.lib"]),
         ("video_settings.c", ["user32.lib", "gdi32.lib"]),
         ("controls_startup.c", ["user32.lib"]),

@@ -15,6 +15,8 @@ uint8_t *mcpx_apu_ram_address(uint64_t address, uint32_t bytes)
     assert(address + bytes <= sizeof ram);
     return ram + address;
 }
+static unsigned s_wakes;
+void mcpx_apu_wake(MCPXAPUState *d) { (void)d; s_wakes++; }
 uint8_t *mcpx_apu_ds_address(uint64_t address, uint32_t bytes)
 {
     return mcpx_apu_ram_address(address, bytes);
@@ -402,6 +404,47 @@ static void test_stale_idle(MCPXAPUState *d)
     puts("PASS: 32 stop/restart races preserve the new sound; genuine idle reports are retained");
 }
 
+/* The title's Stop spins until its voice is reported idle: that is done
+ * between frames, not at the next one. */
+static void test_stop_reported(MCPXAPUState *d)
+{
+    const uint16_t v = 90, other = 91;
+    setup(d, v, 1024, 1);
+    setup(d, other, 1024, 1);                 /* linked after v, still playing */
+    d->regs[NV_PAPU_TVL2D] = v;
+    voice_set_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK, NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, other);
+    voice_set_mask(d, other, NV_PAVS_VOICE_TAR_PITCH_LINK, NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, 0xFFFF);
+    d->regs[NV_PAPU_FETFORCE1] = NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE;
+    d->regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;
+    memset((void *)g_stopped, 0, sizeof g_stopped);
+    assert(!mcpx_apu_vp_report_stopped(d));   /* nothing stopped */
+
+    s_wakes = 0;
+    fe_method(d, NV1BA0_PIO_VOICE_OFF, v);
+    assert(s_wakes == 1);
+    voice_lock(d, v, true);
+    assert(!mcpx_apu_vp_report_stopped(d));   /* the title is at it */
+    voice_lock(d, v, false);
+    assert(s_wakes == 2);
+    assert(mcpx_apu_vp_report_stopped(d));
+    assert(d->regs[NV_PAPU_FEDECMETH] == SE2FE_IDLE_VOICE && d->regs[NV_PAPU_FEDECPARAM] == v && d->set_irq);
+    assert(!mcpx_apu_vp_report_stopped(d));   /* once */
+
+    fe_method(d, NV1BA0_PIO_VOICE_OFF, other);
+    assert(!mcpx_apu_vp_report_stopped(d));   /* not over a trap still to be answered */
+    d->regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;
+    assert(mcpx_apu_vp_report_stopped(d) && d->regs[NV_PAPU_FEDECPARAM] == other);
+
+    d->regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;
+    fe_method(d, NV1BA0_PIO_VOICE_OFF, v);
+    d->regs[NV_PAPU_TVL2D] = 0xFFFF;
+    fe_method(d, NV1BA0_PIO_SET_ANTECEDENT_VOICE, 1u << 16);
+    fe_method(d, NV1BA0_PIO_VOICE_ON, v);     /* started again meanwhile */
+    assert(!mcpx_apu_vp_report_stopped(d));
+    d->set_irq = false;
+    puts("PASS: a stopped voice is reported between frames, once, and not if locked, restarted or behind another trap");
+}
+
 int main(void)
 {
     const uint16_t v = 64;
@@ -491,6 +534,7 @@ int main(void)
     test_marked_voices(d);
     test_shot_impact_overlap(d);
     test_stale_idle(d);
+    test_stop_reported(d);
     for (unsigned voice = 0; voice < MCPX_HW_MAX_VOICES; voice++)
         if (d->vp.filters[voice].resampler) src_delete(d->vp.filters[voice].resampler);
     mcpx_apu_vp_finalize(d); free(d);
