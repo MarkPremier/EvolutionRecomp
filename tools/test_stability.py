@@ -62,7 +62,7 @@ def game_functions(root, output):
         settings[settings.index("/* ── Crosshair (issue #42)"):settings.index("static void apply_setting(")],
         encoding="utf-8")
     (output / "pc_icons_under_test.inc").write_text(
-        settings[settings.index("/* ── PC button icons"):settings.index("static void item_write(")], encoding="utf-8")
+        settings[settings.index("/* ── PC button icons"):settings.index("static void item_write(uint32_t items, int item, int value)\n{")], encoding="utf-8")
     (output / "video_settings_under_test.inc").write_text(
         settings[settings.index("enum { SET_RESOLUTION"):settings.index("/* Mouse look's state")] +
         settings[settings.index("#define TEXT_ENTRY"):settings.index("/* Then the controls page's:")] +

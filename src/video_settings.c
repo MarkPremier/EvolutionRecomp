@@ -1143,7 +1143,7 @@ static int add_menu_entry(Node *screen, const char *name, int text, const char *
  * (remove_save_entry). */
 static const char *const k_option_entries[] = {"options", "control", "pccontrols", "pcsettings", "soundvideo",
                                                "videooptions", "saveoptions"};
-#define OPTION_STEP      3.6f
+#define OPTION_STEP      3.4f
 #define OPTION_STEP_SAVE 3.3f    /* with SAVE OPTIONS, a seventh */
 
 /* Options are saved on the way out. The console kept them only when the
@@ -1235,6 +1235,23 @@ static void remove_save_entry(Node *screen)
     if (actor_named(screen, "saveoptions", &at)) node_remove(screen, at);
 }
 
+/* An Options screen, the same in every language: its rules for one language
+ * (Options.hst item 6: a wider panel, rows and buttons moved, narrower text)
+ * taken off it. Every line is fitted as it is drawn: "Text that fits its row". */
+static void drop_language_layout(Node *node)
+{
+    uint32_t i;
+    for (i = node->count; i-- > 0;) {
+        Node *link = node->children[i];
+        const Node *test = strcmp(link->name, "LINK") ? NULL : event_of(link, "lc_hist");
+        char name[32];
+        if (test && is_text(child(test, "H"), OPTIONS_HST) && byte_of(child(test, "N")) == 6 &&
+                target_of(test, name, sizeof name) && !strcmp(name, "BButton"))
+            node_remove(node, i);
+        else drop_language_layout(link);
+    }
+}
+
 static int add_video_entry(Node *screen, const char *page)
 {
     const struct VideoMenu *menu = NULL;
@@ -1242,6 +1259,7 @@ static int add_video_entry(Node *screen, const char *page)
     float top[3], position[3];
     uint32_t i;
     int id = 0, e, entries = COUNT(k_option_entries);
+    drop_language_layout(screen);
     for (i = 0; i < MENU_COUNT; i++)
         if (!strcmp(k_menus[i].page, page)) menu = &k_menus[i];
     for (i = 0; i < screen->count; i++) {
@@ -1276,7 +1294,9 @@ static const char *const k_template_values[] = {"autoaimValueWidget", "hudValueW
  * size, and the pages have eleven and twelve rows where Game Options has
  * five. */
 #define ROW_WIDTH  31.0f
-#define TEXT_SCALE 0.75f
+#define TEXT_SCALE 0.75f     /* of their rectangles; the text itself: "Text that fits its row" */
+#define GROUP_GAP  0.9f      /* more above the first row of a group */
+#define PAGE_TITLE 15.7f     /* every page's title */
 #define ROW_RAISE  3.5f      /* the first row, above Game Options' */
 
 /* A page made from Game Options: its rows, each a label and a value showing
@@ -1288,29 +1308,41 @@ typedef struct PageRow {
     const char *history;  /* another page's history item it shows, or NULL */
     int item;             /* (its item) */
     const char *values_text;  /* override the label's file for the values */
+    int group;            /* the first row of a group: a gap above it */
 } PageRow;
 /* Video Options: rows this far apart, VIDEO_SHOWN of them at a time (the
  * page scrolls: menu_scroll). Its rows are the settings up to Button
  * icons and Audio out; the mouse's, from Mouse look on, are on PC Settings (still
  * Video.hst's items). */
-#define VIDEO_STEP  2.8f
-#define VIDEO_SHOWN 10
+#define VIDEO_STEP  2.1f
+#define VIDEO_SHOWN 12
 #ifdef _WIN32
 #define VIDEO_ROWS  (SET_MOUSE_LOOK + 2)
 #else
 #define VIDEO_ROWS  (SET_MOUSE_LOOK + 1)   /* no Renderer: Vulkan alone */
 #endif
-/* Video Options' rows top to bottom: Renderer, then the settings up to Mouse
- * look with Effect order under Heat haze (both added later, so at the end of
- * Video.hst). */
+/* Video Options' rows top to bottom, in groups: the screen, the picture, the
+ * world and the interface (Video.hst's items are in the order they were
+ * added). */
+static const uint8_t k_video_order[] = {
+    SET_RENDERER, SET_RESOLUTION, SET_ASPECT, SET_DISPLAY, SET_VSYNC, SET_FRAMES,
+    SET_ANISOTROPY, SET_MSAA, SET_FOLIAGE_AA, SET_TAA, SET_SCENE_WIDTH,
+    SET_DRAW_DISTANCE, SET_LOD_RANGE, SET_SHADOWS, SET_LIGHTING, SET_HEAT_HAZE, SET_EFFECT_ORDER,
+    SET_CUTSCENES, SET_ICONS,
+};
 static int video_row_setting(int row)
 {
 #ifndef _WIN32
     row++;   /* Renderer's, left out */
 #endif
-    if (!row) return SET_RENDERER;
-    if (row == SET_HEAT_HAZE + 2) return SET_EFFECT_ORDER;
-    return row <= SET_HEAT_HAZE + 1 ? row - 1 : row - 2;
+    return k_video_order[row];
+}
+
+/* The first setting of a group, on Video Options and PC Settings. */
+static int starts_group(int setting)
+{
+    return setting == SET_ANISOTROPY || setting == SET_DRAW_DISTANCE || setting == SET_CUTSCENES ||
+           setting == SET_FLIGHT_MOUSE || setting == SET_CONTROLLER_AIM || setting == SET_CLUB_HOLD;
 }
 #define CONTROLS_STEP  2.05f
 #define CONTROLS_SHOWN 12
@@ -1324,6 +1356,14 @@ typedef struct PageSpec {
     const char *title_text; /* the title's text file, or NULL for Options.txm */
     PageRow rows[PAGE_MAX_ROWS];
 } PageSpec;
+
+/* How far row `s` is below the first. */
+static float row_drop(const PageSpec *page, int s)
+{
+    float drop = 0;
+    for (; s > 0; s--) drop += page->step + (page->rows[s].group ? GROUP_GAP : 0);
+    return drop;
+}
 
 static const char *row_history(const PageSpec *page, int s)
 {
@@ -1355,6 +1395,21 @@ static void retarget(Node *event, const char *name, int id)
     set_byte(child(event, "TARGETID"), id);
 }
 
+/* A page's title at PAGE_TITLE, and the highlight bar moved with the first row. */
+static void place_title(Node *screen, const char *title, float bar_by)
+{
+    Node *actor = actor_named(screen, title, NULL), *bar = actor_named(screen, "BigHighlightBar", NULL);
+    float position[3];
+    if (actor && get_vector(child(actor, "POS"), position)) {
+        position[1] = PAGE_TITLE;
+        set_vector(child(actor, "POS"), position);
+    }
+    if (bar_by && bar && get_vector(child(bar, "POS"), position)) {
+        position[1] += bar_by;
+        set_vector(child(bar, "POS"), position);
+    }
+}
+
 static int make_page(Node *screen, const PageSpec *page)
 {
     Node *row = actor_named(screen, k_template_rows[0], NULL), *value = actor_named(screen, k_template_values[0], NULL);
@@ -1372,6 +1427,7 @@ static int make_page(Node *screen, const PageSpec *page)
             !child(value, "ACTOR_VARIABLES")) return 0;
     for (i = 0; i < screen->count; i++)
         if (actor_id(screen->children[i]) > id) id = actor_id(screen->children[i]);
+    place_title(screen, "title", 0);
     row = node_clone(row);
     value = node_clone(value);
 
@@ -1397,7 +1453,7 @@ static int make_page(Node *screen, const PageSpec *page)
         set_text(child(box, "NAME"), value_names[s]);
 
         memcpy(position, row_position, sizeof position);
-        position[1] += ROW_RAISE - s * page->step;
+        position[1] += ROW_RAISE - row_drop(page, s);
         set_vector(child(label, "POS"), position);
         memcpy(scale, row_scale, sizeof scale);
         scale[0] = ROW_WIDTH;
@@ -1405,7 +1461,7 @@ static int make_page(Node *screen, const PageSpec *page)
         set_vector(child(label, "SCALE"), scale);
         memcpy(position, value_position, sizeof position);
         position[0] += (ROW_WIDTH - row_scale[0]) / 2;
-        position[1] += ROW_RAISE - s * page->step;
+        position[1] += ROW_RAISE - row_drop(page, s);
         set_vector(child(box, "POS"), position);
         memcpy(scale, value_scale, sizeof scale);
         scale[1] *= page->text_scale;
@@ -1611,8 +1667,8 @@ static int any_button_starts(Node *screen, const char *unused)
 /* Sound Options (the front end's and the pause menu's): Audio out and
  * Resampling as the third and fourth rows under sfx and music volume, where
  * the GameCube release put its sound mode, then Subtitles and
- * Dialogue; the whole page raised, to make room for them. Each is a copy of the page's
- * hidden aspect ratio row (the console's own, kept off the screen): its
+ * Dialogue, laid out as the other pages. Each is a copy of the page's hidden
+ * aspect ratio row (the console's own, kept off the screen): its
  * label at the volume rows' place and size, a row further below music each,
  * and its value box, a text one, beside it -- both renamed, showing
  * GameOptions.txm's text and the setting's Video.hst item. The page's
@@ -1625,12 +1681,54 @@ static const struct { int setting; const char *row, *box, *range; } k_sound_rows
     {SET_DIALOGUE, "SelectionMenuWidgetdialogue", "dialoguevalueWidget", "dialogue"},
 };
 
-#define SOUND_RAISE 3.5f     /* a row's height: the last stays clear of the "back" prompt */
+/* The page from its title down, as the other pages: the rows in groups of two. */
+#define SOUND_TOP   10.4f
+#define SOUND_STEP  2.3f
+static float sound_row_height(int row) { return SOUND_TOP - (float)row * SOUND_STEP - (float)(row / 2) * GROUP_GAP; }
+
+/* A row's label and value as wide as make_page's, at this height. */
+static void place_row(Node *label, Node *value, float height)
+{
+    float position[3], scale[3];
+    if (!label || !get_vector(child(label, "POS"), position) || !get_vector(child(label, "SCALE"), scale)) return;
+    position[0] = 0.1f;
+    position[1] = height;
+    scale[0] = ROW_WIDTH;
+    set_vector(child(label, "POS"), position);
+    set_vector(child(label, "SCALE"), scale);
+    if (!value || !get_vector(child(value, "POS"), position) || !get_vector(child(value, "SCALE"), scale)) return;
+    position[0] = 0.1f + (ROW_WIDTH - scale[0]) / 2;
+    position[1] = height;
+    set_vector(child(value, "POS"), position);
+}
+
+/* Control Setup and its Advanced Options, laid out as the others; the front
+ * end's Control Setup, a diagram of the pad, keeps its places. */
+static int control_screen(Node *screen, const char *unused)
+{
+    static const char *const advanced[][2] = {
+        {"lookspring", "lookspringValueWidget"}, {"invert", "reverseupdownValueWidget"},
+        {"hspeed", "HSpeedValueWidget"}, {"vspeed", "VSpeedValueWidget"}, {"vibration", "vibrationValueWidget"},
+    };
+    static const char *const setup[][2] = {{"fps", "normalstyleValueWidget"}, {"flight", "flightstyleValueWidget"}, {"advanced", NULL}};
+    const int is_setup = actor_named(screen, "advanced", NULL) != NULL;
+    const char *const (*rows)[2] = is_setup ? setup : advanced;
+    float first[3];
+    int r;
+    (void)unused;
+    drop_language_layout(screen);
+    if (actor_named(screen, "TypeWidget", NULL) || !actor_named(screen, rows[0][0], NULL) ||
+            !get_vector(child(actor_named(screen, rows[0][0], NULL), "POS"), first))
+        return 1;
+    place_title(screen, "control setup", SOUND_TOP - first[1]);
+    for (r = 0; r < (is_setup ? COUNT(setup) : COUNT(advanced)); r++)
+        place_row(actor_named(screen, rows[r][0], NULL), rows[r][1] ? actor_named(screen, rows[r][1], NULL) : NULL,
+                  sound_row_height(r));
+    return 1;
+}
 
 static int add_audio_rows(Node *screen, const char *unused)
 {
-    static const char *const k_raised[] = {"soundoptions", "SelectionMenuWidgetsfx", "sfxvolumevalueWidget",
-                                           "SelectionMenuWidgetmusic", "musicvolumevalueWidget", "BigHighlightBar"};
     uint32_t at = 0, i, j;
     Node *row = actor_named(screen, "SelectionMenuWidgetaspect", NULL);
     Node *box = actor_named(screen, "aspectratiovalueWidget", NULL);
@@ -1642,6 +1740,7 @@ static int add_audio_rows(Node *screen, const char *unused)
     int id = 0, r, label_ids[COUNT(k_sound_rows)];
     char name[48];
     (void)unused;
+    drop_language_layout(screen);
     if (!row || !box || !music || !music_box || !sfx || !deity || !get_vector(child(music, "POS"), music_at) ||
             !get_vector(child(sfx, "POS"), sfx_at) || !get_vector(child(music, "SCALE"), music_size) ||
             !get_vector(child(music_box, "POS"), box_at) || !child(box, "ACTOR_VARIABLES") ||
@@ -1660,14 +1759,9 @@ static int add_audio_rows(Node *screen, const char *unused)
         return 1;
     }
     limit = node_clone(limit);    /* the pattern for each row's range rule */
-    music_at[1] += SOUND_RAISE;
-    sfx_at[1] += SOUND_RAISE;
-    for (i = 0; i < COUNT(k_raised); i++) {
-        Node *raised = actor_named(screen, k_raised[i], NULL);
-        if (!raised || !get_vector(child(raised, "POS"), position)) continue;
-        position[1] += SOUND_RAISE;
-        set_vector(child(raised, "POS"), position);
-    }
+    place_title(screen, "soundoptions", SOUND_TOP - sfx_at[1]);
+    place_row(sfx, actor_named(screen, "sfxvolumevalueWidget", NULL), sound_row_height(0));
+    place_row(music, music_box, sound_row_height(1));
     for (i = 0; i < screen->count; i++)
         if (actor_id(screen->children[i]) > id) id = actor_id(screen->children[i]);
 
@@ -1681,7 +1775,6 @@ static int add_audio_rows(Node *screen, const char *unused)
         set_byte(child(label, "ID"), label_id);
         set_text(child(label, "NAME"), k_sound_rows[r].row);
         memcpy(position, music_at, sizeof position);
-        position[1] = music_at[1] - (r + 1) * (sfx_at[1] - music_at[1]);
         set_vector(child(label, "POS"), position);
         set_vector(child(label, "SCALE"), music_size);
         vars = child(label, "ACTOR_VARIABLES");
@@ -1695,8 +1788,8 @@ static int add_audio_rows(Node *screen, const char *unused)
         value = node_clone(box);
         set_byte(child(value, "ID"), value_id);
         set_text(child(value, "NAME"), k_sound_rows[r].box);
-        box_at[1] = position[1];
         set_vector(child(value, "POS"), box_at);
+        place_row(label, value, sound_row_height(r + 2));
         vars = child(value, "ACTOR_VARIABLES");
         set_text(child(vars, "W_TMF"), GAME_TXM);
         set_byte(child(vars, "W_TMN"), text_values(setting));
@@ -2102,6 +2195,7 @@ static int edit_video_screen(Node *screen, const char *unused)
         page.rows[s].text = in_game_text(setting) ? GAME_TXM : NULL;
         page.rows[s].history = VIDEO_HST;
         page.rows[s].item = setting + 1;
+        page.rows[s].group = starts_group(setting);
     }
     if (!make_page(screen, &page)) return 0;
 #ifdef _WIN32   /* (Linux has no Renderer row) */
@@ -2128,6 +2222,7 @@ static int edit_controls_screen(Node *screen, const char *unused)
         }
         page.rows[b].value_text = TEXT_KEYS;
         page.rows[b].last = KEY_COUNT - 1;
+        page.rows[b].group = b == BIND_WEAPON_FIRST || !strcmp(k_binds[b].key, "fire");
     }
     return make_page(screen, &page);
 }
@@ -2135,7 +2230,7 @@ static int edit_controls_screen(Node *screen, const char *unused)
 /* PC Settings: the mouse's settings from Mouse look on, Video.hst's items
  * as Video Options' rows are, in its style, a little closer together: all
  * eleven fit without scrolling. */
-#define SETTINGS_STEP 2.52f
+#define SETTINGS_STEP 2.1f
 static int edit_settings_screen(Node *screen, const char *unused)
 {
     PageSpec page = {VIDEO_HST, GAME_TEXT_SETTINGS_TITLE, SETTINGS_ROWS_END - SET_MOUSE_LOOK, SETTINGS_STEP, TEXT_SCALE, NULL,
@@ -2150,6 +2245,7 @@ static int edit_settings_screen(Node *screen, const char *unused)
         page.rows[r].text = in_game_text(s) ? GAME_TXM : NULL;
         page.rows[r].history = VIDEO_HST;
         page.rows[r].item = s + 1;
+        page.rows[r].group = starts_group(s);
     }
     return make_page(screen, &page);
 }
@@ -2234,8 +2330,8 @@ static int show_language_row(Node *screen, const char *unused)
  * damage, Skip intro and Menus at the end. Each copies the HUD row's label and value
  * box, showing GameOptions.txm's text and the setting's Video.hst item, with
  * a copy of the "hud > 1" link as its range rule, named with HUD where the
- * screen names it at setup and fade. The rows are spaced as the made
- * pages' (VIDEO_STEP apart, TEXT_SCALE text) to fit above BACK. */
+ * screen names it at setup and fade. The rows are in
+ * groups, as the made pages'. */
 static const struct { int setting; const char *row, *box; } k_game_rows[] = {
     {SET_CROSSHAIR, "crosshairstyle", "crosshairstyleValueWidget"},
     {SET_CROSSHAIR_SIZE, "crosshairsize", "crosshairsizeValueWidget"},
@@ -2247,8 +2343,8 @@ static const struct { int setting; const char *row, *box; } k_game_rows[] = {
 static const char *const k_game_order[][2] = {
     {"aim", "autoaimValueWidget"}, {"hud", "hudValueWidget"}, {"crosshair", "crosshairValueWidget"},
     {"crosshairstyle", "crosshairstyleValueWidget"}, {"crosshairsize", "crosshairsizeValueWidget"},
-    {"violence", "violenceValueWidget"}, {"language", "languageValueWidget"}, {"falldamage", "falldamageValueWidget"},
-    {"skipintro", "skipintroValueWidget"}, {"menus", "menusValueWidget"},
+    {"language", "languageValueWidget"}, {"skipintro", "skipintroValueWidget"}, {"menus", "menusValueWidget"},
+    {"falldamage", "falldamageValueWidget"}, {"violence", "violenceValueWidget"},     /* (German hides Violence) */
 };
 
 static int link_is(const Node *link, const char *name)
@@ -2257,12 +2353,14 @@ static int link_is(const Node *link, const char *name)
     return !strcmp(link->name, "LINK") && link->value_size == n && !memcmp(link->value, name, n);
 }
 
+#define GAME_STEP   2.25f
+#define GAME_INDENT 1.5f
 static int add_game_rows(Node *screen)
 {
     uint32_t at = 0, i, j;
     Node *row = actor_named(screen, "hud", NULL), *box = actor_named(screen, "hudValueWidget", &at);
     Node *aim = actor_named(screen, "aim", NULL), *deity = actor_named(screen, "DeityNoFade", NULL), *limit = NULL;
-    float top[3], row_scale[3];
+    float top[3], row_scale[3], drop = 0;
     int id = 0, r, label_ids[COUNT(k_game_rows)];
     char name[48];
     if (!row || !box || !aim || !deity || !get_vector(child(aim, "POS"), top) ||
@@ -2341,24 +2439,28 @@ static int add_game_rows(Node *screen)
         }
     }
 
-    /* Every row restacked, as make_page lays its rows out. */
+    /* Every row restacked in groups, as make_page lays its rows out; Style and
+     * Size a little further in, being Crosshair's. */
     for (r = 0; r < COUNT(k_game_order); r++) {
         Node *label = actor_named(screen, k_game_order[r][0], NULL), *value = actor_named(screen, k_game_order[r][1], NULL);
         float position[3], scale[3];
         if (!label || !value || !get_vector(child(label, "POS"), position) || !get_vector(child(label, "SCALE"), scale))
             continue;
-        position[1] = top[1] + ROW_RAISE - r * VIDEO_STEP;
+        if (r) drop += GAME_STEP + (r == 5 || r == 8 ? GROUP_GAP : 0);
+        position[0] = r == 3 || r == 4 ? GAME_INDENT / 2 : 0;
+        position[1] = top[1] + ROW_RAISE - drop;
         set_vector(child(label, "POS"), position);
-        scale[0] = ROW_WIDTH;
+        scale[0] = ROW_WIDTH - (r == 3 || r == 4 ? GAME_INDENT : 0);
         scale[1] = row_scale[1] * TEXT_SCALE;
         set_vector(child(label, "SCALE"), scale);
         if (!get_vector(child(value, "POS"), position) || !get_vector(child(value, "SCALE"), scale)) continue;
         position[0] += (ROW_WIDTH - row_scale[0]) / 2;
-        position[1] = top[1] + ROW_RAISE - r * VIDEO_STEP;
+        position[1] = top[1] + ROW_RAISE - drop;
         set_vector(child(value, "POS"), position);
         scale[1] *= TEXT_SCALE;
         set_vector(child(value, "SCALE"), scale);
     }
+    place_title(screen, "title", 0);
     add_restart_note(screen, SET_MENUS, "menus", s_values[SET_MENUS]);
     fprintf(stderr, "[VIDEO] game options: Crosshair style, Crosshair size, Fall damage, Skip intro and Menus added\n");
     return 1;
@@ -2367,6 +2469,7 @@ static int add_game_rows(Node *screen)
 /* Game Options: the Language row shown (show_language_row), then the rows above. */
 static int game_options_screen(Node *screen, const char *unused)
 {
+    drop_language_layout(screen);
     return show_language_row(screen, unused) && add_game_rows(screen);
 }
 
@@ -2778,8 +2881,8 @@ static int write_patch(const char *game_dir)
      * strings, the history files, history.txt and the marker. */
     enum { OPTIONS_TEXT = 7 * MENU_COUNT, VIDEO_HISTORY, HISTORY_LIST, MARKER, PRESS_START, MAIN_MENU,
            SOUND_OPTIONS, PAUSE_SOUND_OPTIONS, GAME_OPTIONS, PAUSE_GAME_OPTIONS, BOOT_SCREEN, SPACE_CHECK_SCREEN,
-           CONTROL_HISTORY, PC_CONTROLS_HISTORY, GAME_TEXT,
-           MOVIE_SCREENS, LANGUAGE_TEXT = MOVIE_SCREENS + COUNT(k_movie_screens), EDITED_TEXT = LANGUAGE_TEXT + 2 * COUNT(k_text_languages),
+           CONTROL_HISTORY, PC_CONTROLS_HISTORY, GAME_TEXT, CONTROL_SCREENS,
+           MOVIE_SCREENS = CONTROL_SCREENS + 4, LANGUAGE_TEXT = MOVIE_SCREENS + COUNT(k_movie_screens), EDITED_TEXT = LANGUAGE_TEXT + 2 * COUNT(k_text_languages),
            FILE_COUNT = EDITED_TEXT + TEXT_EDIT_FILES + 3 };
     PatchFile files[FILE_COUNT];
     size_t options_text_size, game_text_size, used = EDITED_TEXT;
@@ -2850,6 +2953,11 @@ static int write_patch(const char *game_dir)
     if (!patch_screen(&trees, from, from, &files[GAME_OPTIONS], game_options_screen, NULL)) goto done;
     snprintf(from, sizeof from, SCREENS "ingameoptions\\ingameoptions.ati");
     if (!patch_screen(&trees, from, from, &files[PAUSE_GAME_OPTIONS], game_options_screen, NULL)) goto done;
+    for (i = 0; i < 4; i++) {
+        static const char *const screens[] = {"controlsetup", "controladvanced", "ingamecontrolsetup", "ingamecontroladvanced"};
+        snprintf(from, sizeof from, SCREENS "%s\\%s.ati", screens[i], screens[i]);
+        if (!patch_screen(&trees, from, from, &files[CONTROL_SCREENS + i], control_screen, NULL)) goto done;
+    }
     snprintf(from, sizeof from, SCREENS "bootupsequence\\bootupsequence.ati");
     if (!patch_screen(&trees, from, from, &files[BOOT_SCREEN], keep_saved_language, "bootupsequence")) goto done;
     snprintf(from, sizeof from, SCREENS "initialspacecheck\\initialspacecheck.ati");
@@ -3711,6 +3819,7 @@ static void apply_setting(int setting)
 static void menu_pointer(void);
 static void controls_frame(void);
 static void menu_scroll(void);
+static uint32_t s_line_frame;          /* "Text that fits its row" */
 
 static float s_mouse_turn[2];          /* yaw, pitch: stick units x seconds, not yet used */
 static float s_mouse_steer[2];         /* flight: right, up, the same units */
@@ -3743,6 +3852,7 @@ void video_settings_mouse_look(void)
     stale = now - last_frame > 250;
     last_frame = now;
     controls_frame();
+    s_line_frame++;
     menu_scroll();
     menu_pointer();
     /* Raw look works through the on-foot turn functions (Mouse look raw), and
@@ -4056,6 +4166,7 @@ static volatile uint32_t s_menu_screens;    /* screens entered: the object is re
 static enum { SCROLL_NONE, SCROLL_VIDEO, SCROLL_CONTROLS } s_scroll_page;
 typedef struct MenuPrompt { uint32_t icon, label; } MenuPrompt;
 static MenuPrompt s_prompt_hover;
+static enum { TIDY_NONE, TIDY_ENTRIES, TIDY_ROWS, TIDY_BUTTONS } s_tidy;   /* an Options page: "Text that fits its row" */
 /* Its option rows: each shows and steps a history item (its value widget's
  * A_HIF/A_HII), kept to 0..max by a "> max" link (COMP 4); max 0 if none. */
 typedef struct OptionRow {
@@ -4184,6 +4295,7 @@ void video_settings_menu_screen(uint32_t screen, const char *name)
     for (n = 0; n + 1 < sizeof lower && name[n]; n++) lower[n] = (char)tolower((unsigned char)name[n]);
     lower[n] = 0;
     s_scroll_page = SCROLL_NONE;
+    s_tidy = TIDY_NONE;
     s_prompt_hover = (MenuPrompt){0};
     if (!strstr(lower, "\\screens\\")) {
         s_menu_screen = 0;
@@ -4193,6 +4305,10 @@ void video_settings_menu_screen(uint32_t screen, const char *name)
     page = strrchr(lower, '\\') + 1;
     extension = strrchr(page, '.');
     if (extension) *extension = 0;
+    if (!strcmp(page, "options") || !strcmp(page, "ingameoptionsmenu")) s_tidy = TIDY_ENTRIES;
+    else if (!strcmp(page, "controlsetup")) s_tidy = TIDY_BUTTONS;
+    else if (strstr(page, "gameoptions") || !strcmp(page, "ingameoptions") || strstr(page, "soundvideo") ||
+             strstr(page, "videooptions") || strstr(page, "pccontrols") || strstr(page, "pcsettings") || strstr(page, "controladvanced") || strstr(page, "controlsetup")) s_tidy = TIDY_ROWS;
     for (n = 0; n < MENU_COUNT; n++) {
         if (!_stricmp(page, k_menus[n].page)) s_scroll_page = SCROLL_VIDEO;
         if (!_stricmp(page, k_menus[n].controls)) s_scroll_page = SCROLL_CONTROLS;
@@ -4273,13 +4389,221 @@ static int prompt_contains(MenuPrompt prompt, float x, float y)
     return x >= left - 5 && x <= right + 5 && y >= top - 5 && y <= bottom + 5;
 }
 
+/* ── Text that fits its row (the Options pages) ─────────────────────
+ *
+ * The game draws a widget's text at its font's size times the widget's scales
+ * (+0x2D8 across, +0x2DC down) in its rectangle, about the middle, from the
+ * left or to the right (+0x250: 1, 2, 3; down from the top or up from the
+ * bottom, +0x254: 1, 3), however long it is: the .ati's SCALE is only the
+ * rectangle. So the rows ran together, and in the longer languages an entry
+ * left the panel, a label met its value and "back" lay on its button. On
+ * these pages the text is smaller, and each line is measured as it is drawn,
+ * with the game's own widths: one with less room than it needs is drawn
+ * narrower, and past NARROWEST smaller altogether. What stands beside it is
+ * known from the frame before. */
+#define LINE_GAP    16.0f    /* pixels of 640 between a label and its value */
+#define NARROWEST   0.82f    /* a line this much narrower gets lower too */
+#define CAPITALS    20.0f    /* the letters' height at the font's own size */
+#define PANEL_LEFT  166.0f
+#define PANEL_RIGHT 476.0f
+typedef struct MenuLine {
+    uint32_t actor, frame;
+    float x, y, width, height;     /* its rectangle */
+    float text, size;              /* the text's width at the font's size, and the size it is to have */
+    int align;
+    char name[32];
+} MenuLine;
+static MenuLine s_lines[96];
+static int s_line_count;
+static uint32_t s_line_screens;
+extern void sub_0004C3E0(void);        /* a widget's text */
+static uint32_t guest_call(void (*function)(void), uint32_t self, int count, const uint32_t *arguments);
+
+static int widget_name(uint32_t actor, char *name, size_t size)
+{
+    uint32_t text;
+    if (!guest_read(actor + 0x5C, &text) || text < 0x10000u) return 0;
+#ifdef _WIN32
+    __try {
+        snprintf(name, size, "%s", (const char *)((uintptr_t)text + g_xbox_mem_offset));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    return 1;
+#else
+    return vs_guest_string(name, size, text);
+#endif
+}
+
+/* The width of `widget`'s text in its font's own pixels, as sub_0002C970
+ * adds it up: 8 bytes a character at the font's +0x14, its width first; the
+ * highest character at +0xC. */
+static float widget_text_width(uint32_t widget, char *text, size_t size)
+{
+    uint32_t engine, fonts, list, font, index, glyphs, highest, string = guest_call(sub_0004C3E0, widget, 0, NULL), i;
+    float width = 0, wide;
+    if (string < 0x10000u || !guest_read(0x00250A84u, &engine) || !guest_read(engine + 0x74u, &fonts) ||
+            !guest_read(fonts, &list) || !guest_read(widget + 0x2E0u, &index) || index > 32u) return 0;
+    if (!guest_read(list + 4u * index, &font) || !font) guest_read(list + 4u, &font);
+    if (!font || !guest_read(font + 0x14u, &glyphs) || !guest_read(font + 0xCu, &highest)) return 0;
+    for (i = 0; i + 1 < size; i++) {
+        uint32_t word, letter;
+        if (!guest_read((string + i) & ~3u, &word)) break;
+        letter = word >> (8u * ((string + i) & 3u)) & 0xFFu;
+        if (!letter) break;
+        text[i] = (char)letter;
+        if (guest_float(glyphs + 8u * (letter <= highest ? letter : '?'), &wide)) width += wide;
+    }
+    text[i] = 0;
+    return width;
+}
+
+static const MenuLine *line_named(const char *name)
+{
+    int i;
+    for (i = 0; i < s_line_count; i++)
+        if (s_line_frame - s_lines[i].frame <= 2u && !_stricmp(s_lines[i].name, name)) return &s_lines[i];
+    return NULL;
+}
+
+/* The other half of a row: a label's value or a value's label. */
+static const MenuLine *line_beside(const MenuLine *line)
+{
+    int i;
+    for (i = 0; i < s_line_count; i++) {
+        const MenuLine *other = &s_lines[i];
+        if (s_line_frame - other->frame <= 2u && other->align == 5 - line->align && (line->align == 2 || line->align == 3) &&
+                fabsf(other->y - line->y) < 6.0f && (line->align == 2 ? line : other)->width > 200.0f)
+            return other;
+    }
+    return NULL;
+}
+
+/* The size a line is to have, of its font's own. */
+static float line_size(const char *name, int font, int beside)
+{
+    if (!_stricmp(name, "title") || !_stricmp(name, "control setup")) return 0.90f;
+    if (!_stricmp(name, "soundoptions")) return 0.75f;         /* all capitals */
+    if (!_strnicmp(name, "crosshairs", 10)) return 0.66f;      /* Style and Size, under Crosshair */
+    if (s_tidy == TIDY_BUTTONS) return font == 4 ? 0.80f : 0.90f;
+    if (font != 4) return 0.84f;
+    return beside ? 0.74f : 0.80f;
+}
+
+/* How much smaller again it must be to fit where it is. */
+static float line_fit(const MenuLine *line, const MenuLine *beside)
+{
+    float left = s_tidy == TIDY_BUTTONS ? 10.0f : PANEL_LEFT, right = 640.0f - left, need = line->text * line->size, room, middle;
+    if (need <= 0) return 1;
+    if (beside) {
+        const MenuLine *label = line->align == 2 ? line : beside, *value = line->align == 2 ? beside : line;
+        room = value->x + value->width - label->x - LINE_GAP;
+        need += beside->text * beside->size;
+    } else if (line->align == 1) {
+        if (s_tidy == TIDY_BUTTONS && !_stricmp(line->name, "control setup")) right = 306;     /* the four pads beside it */
+        if (!_stricmp(line->name, "TypeWidget")) { left = 270; right = 376; }      /* between the pad's handles */
+        if (!_stricmp(line->name, "WhiteWidget") || !_stricmp(line->name, "BlackWidget")) { left = 268; right = 412; }
+        middle = line->x + line->width / 2;
+        room = 2 * fminf(middle - left, right - middle);
+    } else if (s_tidy == TIDY_BUTTONS && line->width > 130 && line->width < 150) room = line->width;    /* a button's, on its rule */
+    else room = line->align == 3 ? line->x + line->width - left : right - line->x;
+    return room < need && room > 0 ? room / need : 1;
+}
+
+/* "back"'s button, just left of the word however long it is. */
+static float back_button_x(const MenuLine *back, float width)
+{
+    return back->x + back->width - back->text * back->size * line_fit(back, NULL) - 5.0f - width;
+}
+
+static void put_float(uint32_t va, float value)
+{
+    memcpy((void *)((uintptr_t)va + g_xbox_mem_offset), &value, 4);
+}
+
+/* Before a widget is drawn: its scales and place for the call, and what
+ * was there in `saved`; the letters of a row small ones, as the English rows'
+ * (which the font shows as capitals of one size), and theirs in `letters`. */
+static const uint16_t k_line_fields[] = {0x2C4, 0x2C8, 0x2D0, 0x2D8, 0x2DC};
+static uint32_t line_begin(uint32_t widget, uint32_t saved[5], char *letters, size_t size)
+{
+    MenuLine line = {0}, *slot = NULL;
+    const MenuLine *beside, *back;
+    char text[96];
+    uint32_t align, down, font, string = 0;
+    float scale[2], squeeze, size_x, size_y, fit;
+    int i;
+    letters[0] = 0;
+    for (i = 0; i < COUNT(k_line_fields); i++) if (!guest_read(widget + k_line_fields[i], &saved[i])) return 0;
+    if (!widget_name(widget, line.name, sizeof line.name) || !guest_float(widget + 0x2C4, &line.x) ||
+            !guest_float(widget + 0x2C8, &line.y) || !guest_float(widget + 0x2CC, &line.width) ||
+            !guest_float(widget + 0x2D0, &line.height) || !guest_float(widget + 0x2D8, &scale[0]) ||
+            !guest_float(widget + 0x2DC, &scale[1]) || !guest_float(widget + 0x298, &squeeze) ||
+            !guest_read(widget + 0x250, &align) || !guest_read(widget + 0x254, &down) || !guest_read(widget + 0x2E0, &font))
+        return 0;
+    if (s_line_screens != s_menu_screens) { s_line_screens = s_menu_screens; s_line_count = 0; }
+
+    if (!_stricmp(line.name, "BigHighlightBar") && s_tidy == TIDY_ROWS) {       /* one row high */
+        put_float(widget + 0x2C8, line.y + line.height * 0.16f);
+        put_float(widget + 0x2D0, line.height * 0.68f);
+        return 1;
+    }
+    if (!_stricmp(line.name, "BButton") && (back = line_named("TextBack")) != NULL &&
+            fabsf(line.y + line.height / 2 - back->y - back->height / 2) < 15.0f) {
+        put_float(widget + 0x2C4, back_button_x(back, line.width));
+        return 1;
+    }
+    line.text = widget_text_width(widget, text, sizeof text) * squeeze * scale[0];
+    if (!text[0] || text[0] == ' ' || strchr(text, '\n') || line.text <= 0) return 1;
+    line.actor = widget;
+    line.frame = s_line_frame;
+    line.align = (int)align;
+    beside = line_beside(&line);
+    line.size = line_size(line.name, (int)font, beside != NULL);
+    for (i = 0; i < s_line_count && !slot; i++) if (s_lines[i].actor == widget) slot = &s_lines[i];
+    if (!slot && s_line_count < COUNT(s_lines)) slot = &s_lines[s_line_count++];
+    if (slot) *slot = line;
+
+    fit = line_fit(&line, beside);
+    if (!_stricmp(line.name, "restartnote") && (back = line_named("TextBack")) != NULL) {   /* up to back's button */
+        const float right = back_button_x(back, 20) - 8;
+        line.x = right - line.width;
+        put_float(widget + 0x2C4, line.x);
+        fit = fminf(1, (right - PANEL_LEFT) / (line.text * line.size));
+    }
+    size_x = line.size * fit;
+    size_y = line.size * (fit < NARROWEST ? fit / NARROWEST : 1);
+    put_float(widget + 0x2D8, scale[0] * size_x);
+    put_float(widget + 0x2DC, scale[1] * size_y);
+    /* About the same middle: the text stands on the rectangle's bottom or hangs from its top. */
+    if (down == 1 || down == 3) put_float(widget + 0x2C8, line.y + (1 - size_y) * CAPITALS / 2 * (down == 3 ? -1 : 1));
+    if (beside && font == 4) {
+        string = guest_call(sub_0004C3E0, widget, 0, NULL);
+        snprintf(letters, size, "%s", text);
+        for (i = 0; letters[i]; i++) {
+            const uint8_t c = (uint8_t)letters[i];
+            if ((c >= 'A' && c <= 'Z') || (c >= 0xC0 && c <= 0xDE && c != 0xD7))
+                *(volatile uint8_t *)((uintptr_t)(string + (uint32_t)i) + g_xbox_mem_offset) = (uint8_t)(c + 32);
+        }
+    }
+    return string ? string : 1;
+}
+
+static void line_end(uint32_t widget, uint32_t string, const uint32_t saved[5], const char *letters)
+{
+    int i;
+    if (!string) return;
+    for (i = 0; i < COUNT(k_line_fields); i++)
+        memcpy((void *)((uintptr_t)(widget + k_line_fields[i]) + g_xbox_mem_offset), &saved[i], 4);
+    if (letters[0]) memcpy((void *)((uintptr_t)string + g_xbox_mem_offset), letters, strlen(letters));
+}
+
 /* Draw the prompt in the game's focus color without assigning it focus.
  * The original widget draw uses this ARGB tint for its text or bitmap. */
 extern void sub_0004E1A0(void);
 
-void video_settings_draw_menu_widget(void)
+static void draw_menu_widget(uint32_t widget)
 {
-    const uint32_t widget = g_ecx;
     if (widget && (widget == s_prompt_hover.icon || widget == s_prompt_hover.label)) {
         volatile uint32_t *tint = (volatile uint32_t *)((uintptr_t)(widget + 0x2E4u) + g_xbox_mem_offset);
         uint32_t saved = *tint;
@@ -4287,6 +4611,18 @@ void video_settings_draw_menu_widget(void)
         sub_0004E1A0();
         *tint = saved;
     } else sub_0004E1A0();
+}
+
+void video_settings_draw_menu_widget(void)
+{
+    const uint32_t widget = g_ecx;
+    uint32_t saved[5], string;
+    char letters[96];
+    if (!widget || !s_tidy || !s_in_menu) { draw_menu_widget(widget); return; }
+    string = line_begin(widget, saved, letters, sizeof letters);
+    g_ecx = widget;
+    draw_menu_widget(widget);
+    line_end(widget, string, saved, letters);
 }
 
 static const OptionRow *option_row(uint32_t actor)
@@ -4714,14 +5050,17 @@ static void scroll_collect(uint32_t screen, int count, int controls)
     if (rows < count) s_scroll_count = 0;        /* the page is not built yet */
 }
 
-static void scroll_place(int shown, float step)
+static void scroll_place(int shown)
 {
+    float top = 0, first = 0;
     int i;
     for (i = 0; i < s_scroll_count; i++) {
+        if (!s_scroll[i].row) top = s_scroll[i].y;
+        if (s_scroll[i].row == s_scroll_first) first = s_scroll[i].y;
+    }
+    for (i = 0; i < s_scroll_count; i++) {
         int row = s_scroll[i].row;
-        float y = s_scroll[i].y + (row < s_scroll_first ? SCROLL_OFF :
-                                   row >= s_scroll_first + shown ? -SCROLL_OFF :
-                                   (float)s_scroll_first * step);
+        float y = s_scroll[i].y + (row < s_scroll_first ? SCROLL_OFF : row >= s_scroll_first + shown ? -SCROLL_OFF : top - first);
         uint32_t bits;
         memcpy(&bits, &y, 4);
         *(volatile uint32_t *)((uintptr_t)(s_scroll[i].actor + 0x3Cu) + g_xbox_mem_offset) = bits;
@@ -4757,7 +5096,7 @@ static void menu_scroll(void)
         if (row >= first + shown) first = row - shown + 1;
     }
     s_scroll_first = clamp(first, 0, count - shown);
-    scroll_place(shown, controls ? CONTROLS_STEP : VIDEO_STEP);
+    scroll_place(shown);
 }
 
 /* The wheel on the page: `notches` up (positive) or down. 0 if the page
@@ -4769,7 +5108,7 @@ static int menu_scroll_by(int notches)
     int count = controls ? BIND_COUNT : VIDEO_ROWS;
     if (!s_scroll_page || !s_scroll_count || s_scroll_screens != s_menu_screens) return 0;
     s_scroll_first = clamp(s_scroll_first - notches, 0, count - shown);
-    scroll_place(shown, controls ? CONTROLS_STEP : VIDEO_STEP);
+    scroll_place(shown);
     return 1;
 }
 

@@ -575,6 +575,12 @@ The main menu gains the PC release's **Quit** below Cheats. It asks "are you
 sure?" with the pause menu's own question, and yes leaves the game
 (`XBOX:DASH`, the console's return to the dashboard).
 
+The Options pages (the front end's and the pause menu's) are laid out anew:
+smaller text, rows in groups, and the same places in every language. Each line
+is measured as it is drawn, with the game's own letter widths, and one too
+long for its place is drawn narrower, so nothing overlaps or leaves the panel.
+The other menus are as on the disc.
+
 ## Video Options
 
 A page in the game's own Options menu, in the slot the console version left
@@ -611,7 +617,7 @@ effect at once and are kept in `turok_settings.ini` beside the exe:
 | Fall damage | original, half, off (original by default; on Game Options; see below) | |
 | Style (crosshair) | original, cross, dot, x, circle (original by default; on Game Options, under the game's own Crosshair on/off; see below) | |
 | Size (crosshair) | tiny, small, medium, full (full by default: a quarter, half, three quarters or all of the game's crosshair; on Game Options) | |
-| Menus | original, wide (original by default; on Game Options, at the end. "original" keeps the front end's menus at 4:3 as on the console; "wide" widens their jungle scene to the screen, its trees, cliffs and plants moved out to the sides rather than stretched, the menus keeping their shape. The scene is built when the game starts: until a restart after changing this, or after changing Aspect ratio with it on, the scene is only as wide as it was built, with black at its sides) | |
+| Menus | original, wide (original by default; on Game Options. "original" keeps the front end's menus at 4:3 as on the console; "wide" widens their jungle scene to the screen, its trees, cliffs and plants moved out to the sides rather than stretched, the menus keeping their shape. The scene is built when the game starts: until a restart after changing this, or after changing Aspect ratio with it on, the scene is only as wide as it was built, with black at its sides) | |
 | Resampling | standard, high (standard by default; on the game's Sound Options page, under Audio out; how sounds are converted to 48 kHz, see below) | `RECOMP_APU_RESAMPLE` (`fast`, `high`) |
 | Subtitles | off, story, all (off by default; on the game's Sound Options page, under Resampling; what is said, as text, see below) | |
 | Dialogue | original, centre (original by default, as on the console; on the game's Sound Options page, at the end; the story's lines from the centre speaker, see below) | |
@@ -729,8 +735,7 @@ Style is **Original** by default: the game's red crosshair, the same for
 every weapon. **Cross**, **Dot**, **X** and **Circle** draw a plain one in its
 colour instead. **Size** is **Full** by default; **Medium**, **Small** and
 **Tiny** shrink it to three quarters, half and a quarter of the game's, the original and the rocket launcher's reticle
-too; lines keep their width. Game Options' rows sit closer together, with
-smaller text, as on Video Options, so its eight fit.
+too; lines keep their width.
 Both take effect at once. Saved as `crosshair_style=` and `crosshair_size=` in
 `turok_settings.ini` (issue #42). They replace the crosshair's image, known
 to the renderer by a hash of the game's own (osg_dl_maintarget, the rocket's
