@@ -89,7 +89,14 @@ int main(int argc,char **argv)
     keys[VK_LEFT]=1;s=poll();assert(s.Gamepad.wButtons & XBOX_GAMEPAD_DPAD_LEFT);keys[VK_LEFT]=0;
     keys[VK_RETURN]=1;s=poll();assert(s.Gamepad.bAnalogButtons[XBOX_BUTTON_A]==255);keys[VK_RETURN]=0;
     keys[VK_ESCAPE]=1;s=poll();assert(s.Gamepad.bAnalogButtons[XBOX_BUTTON_B]==255);keys[VK_ESCAPE]=0;
-    poll();xbox_KbmSetMenuMode(0);poll();
+    /* The pause menu's first page: menu keys, but Escape and the pause key are START. */
+    poll();xbox_KbmSetMenuMode(2);poll();
+    keys[VK_DOWN]=1;s=poll();assert(s.Gamepad.wButtons & XBOX_GAMEPAD_DPAD_DOWN);keys[VK_DOWN]=0;
+    keys[VK_RETURN]=1;s=poll();assert(s.Gamepad.bAnalogButtons[XBOX_BUTTON_A]==255);keys[VK_RETURN]=0;
+    keys[VK_ESCAPE]=1;s=poll();assert((s.Gamepad.wButtons & XBOX_GAMEPAD_START) && !s.Gamepad.bAnalogButtons[XBOX_BUTTON_B]);
+    /* Held as the menu closes, it is not pressed again in play. */
+    xbox_KbmSetMenuMode(0);s=poll();assert(s.Gamepad.wButtons & XBOX_GAMEPAD_START);keys[VK_ESCAPE]=0;s=poll();
+    assert(!(s.Gamepad.wButtons & XBOX_GAMEPAD_START));poll();
     s_binds[BIND_FIRE]=0;apply_bindings();keys['U']=1;s=poll();assert(!s.Gamepad.bAnalogButtons[XBOX_BUTTON_RTRIGGER]);keys['U']=0;
     s_binds[BIND_FIRE]=key_index(KEY_MOUSE_4);apply_bindings();mouse[3]=1;s=poll();assert(s.Gamepad.bAnalogButtons[XBOX_BUTTON_RTRIGGER]==255);mouse[3]=0;
     s_binds[BIND_NEXT]=key_index(KEY_WHEEL_DOWN);apply_bindings();wheel=-1;s=poll();assert(s.Gamepad.bAnalogButtons[XBOX_BUTTON_X]==255);

@@ -21444,7 +21444,7 @@ index 0000000..1290584
 +void xbox_FramebufferSetCursorImage(const uint32_t *bgra, int width, int height, int hot_x, int hot_y);
 +#endif
 diff --git a/src/input/xinput_device.c b/src/input/xinput_device.c
-index 3c7bdd4..a47c4b4 100644
+index 3c7bdd4..ef81b0b 100644
 --- a/src/input/xinput_device.c
 +++ b/src/input/xinput_device.c
 @@ -12,12 +12,15 @@
@@ -21591,7 +21591,7 @@ index 3c7bdd4..a47c4b4 100644
  
  static BOOL kbm_enabled(void)
  {
-@@ -357,70 +272,242 @@ static void kbm_cam_setf(uint32_t camera, uint32_t offset, float v)
+@@ -357,70 +272,253 @@ static void kbm_cam_setf(uint32_t camera, uint32_t offset, float v)
  /* Face/triggers, matching what the build actually does (not what the docs
   * guess): A is jump, B is use, X is melee, LT is crouch. So jump is on Space,
   * melee on F, crouch on Control. A pad is expected to be the primary device,
@@ -21678,17 +21678,17 @@ index 3c7bdd4..a47c4b4 100644
 + * targets it lists other keys while the title says it is in a menu
 + * (xbox_KbmSetMenuMode) -- Escape as Back there and as Start in play, say. A
 + * change waits until every key either set names for those targets is up, so
-+ * the Escape that opened a menu is not also its Back. */
++ * the Escape that opened a menu is not also its Back. Mode 2 is a menu that
++ * START closes and B does nothing in (a pause menu's first page): the keys for
++ * B press START there, as do START's own from either set. */
 +static struct kbm_bind kbm_menu_binds[KB_COUNT];
 +static int kbm_menu_listed[KB_COUNT];
 +static volatile LONG kbm_menu_requested;
 +static int kbm_menu_active;
 +
-+void xbox_KbmSetMenuMode(int on)
- {
--    char *spec = getenv("RECOMP_KBM_MAP");
--    char *tok;
-+    InterlockedExchange(&kbm_menu_requested, on != 0);
++void xbox_KbmSetMenuMode(int mode)
++{
++    InterlockedExchange(&kbm_menu_requested, mode == 2 ? 2 : mode != 0);
 +}
 +
 +/* Raw mouse look: the title reads xbox_FramebufferMouseDelta itself (turning
@@ -21697,7 +21697,9 @@ index 3c7bdd4..a47c4b4 100644
 +static volatile LONG kbm_raw_mouse;
 +
 +void xbox_KbmSetRawMouse(int on)
-+{
+ {
+-    char *spec = getenv("RECOMP_KBM_MAP");
+-    char *tok;
 +    InterlockedExchange(&kbm_raw_mouse, on != 0);
 +}
 +
@@ -21836,12 +21838,21 @@ index 3c7bdd4..a47c4b4 100644
 +    return !kbm_capture && !kbm_menu_requested && !kbm_menu_active && kbm_input_down(code);
 +}
 +
++static BOOL kbm_any_down(const int *vk)
++{
++    return kbm_input_down(vk[0]) || kbm_input_down(vk[1]) || kbm_input_down(vk[2]);
++}
++
 +static BOOL kbm_down(int target)
 +{
 +    const int *vk = kbm_menu_active && kbm_menu_listed[target] ? kbm_menu_binds[target].vk : kbm_binds[target].vk;
 +    /* GetTickCount wraps at 32 bits; Linux's long is 64 bits. */
 +    if ((int32_t)(GetTickCount() - (DWORD)kbm_pulse_until[target]) < 0) return TRUE;
-+    return kbm_input_down(vk[0]) || kbm_input_down(vk[1]) || kbm_input_down(vk[2]);
++    if (kbm_menu_active == 2 && kbm_menu_listed[KB_B]) {
++        if (target == KB_B) return FALSE;
++        if (target == KB_START && (kbm_any_down(kbm_menu_binds[KB_B].vk) || kbm_any_down(kbm_binds[KB_START].vk))) return TRUE;
++    }
++    return kbm_any_down(vk);
 +}
 +
 +/* Into or out of the menu bindings, once their keys are all up. */
@@ -21873,7 +21884,7 @@ index 3c7bdd4..a47c4b4 100644
      WORD b = 0;
      int dx, dy, wheel;
  
-@@ -449,28 +536,37 @@ static void kbm_state(XBOX_INPUT_STATE *pState)
+@@ -449,28 +547,37 @@ static void kbm_state(XBOX_INPUT_STATE *pState)
          look_trace  = kbm_number("RECOMP_KBM_LOOK_TRACE", 1, 0);
          look_gain   = (float)kbm_number("RECOMP_KBM_LOOK_GAIN",   1000000, 100) / 1000.0f;
          look_gain_y = (float)kbm_number("RECOMP_KBM_LOOK_GAIN_Y", 1000000, 100) / 1000.0f;
@@ -21922,7 +21933,7 @@ index 3c7bdd4..a47c4b4 100644
      if (dx >  (int)maxdelta) dx =  (int)maxdelta;
      if (dx < -(int)maxdelta) dx = -(int)maxdelta;
      if (dy >  (int)maxdelta) dy =  (int)maxdelta;
-@@ -568,7 +664,7 @@ static void kbm_state(XBOX_INPUT_STATE *pState)
+@@ -568,7 +675,7 @@ static void kbm_state(XBOX_INPUT_STATE *pState)
      if (look_trace) {
          static unsigned long next_look;
          unsigned long t = (unsigned long)GetTickCount();
@@ -21931,7 +21942,7 @@ index 3c7bdd4..a47c4b4 100644
              uint32_t camera = kbm_camera();
              fprintf(stderr, "[LOOK] cam=%08x dx=%d dy=%d\n", camera, dx, dy);
              if (camera) {
-@@ -647,7 +743,7 @@ static void kbm_state(XBOX_INPUT_STATE *pState)
+@@ -647,7 +754,7 @@ static void kbm_state(XBOX_INPUT_STATE *pState)
              const char *v = getenv("RECOMP_KBM_TRACE");
              trace = (v && *v && *v != '0') ? 1 : 0;
          }
@@ -21940,7 +21951,7 @@ index 3c7bdd4..a47c4b4 100644
              fprintf(stderr, "[KBM] dx=%d dy=%d out=(%d,%d)\n",
                      dx, dy,
                      pState->Gamepad.sThumbRX, pState->Gamepad.sThumbRY);
-@@ -655,52 +751,66 @@ static void kbm_state(XBOX_INPUT_STATE *pState)
+@@ -655,52 +762,66 @@ static void kbm_state(XBOX_INPUT_STATE *pState)
          }
      }
  
@@ -22039,7 +22050,7 @@ index 3c7bdd4..a47c4b4 100644
          LONG previous = InterlockedExchange(&g_reported_slot[port], selected);
          if (selected >= 0 && previous != selected)
              fprintf(stderr, "[XINPUT] selected host slot %d -> Xbox port 0\n", g_host_slot);
-@@ -710,6 +820,10 @@ static DWORD poll_host(DWORD port, XINPUT_STATE *state, DWORD *host_slot)
+@@ -710,6 +831,10 @@ static DWORD poll_host(DWORD port, XINPUT_STATE *state, DWORD *host_slot)
          return result;
      }
      DWORD wanted = g_host_slot >= 0 ? port - 1 : port;
@@ -22050,7 +22061,7 @@ index 3c7bdd4..a47c4b4 100644
      for (DWORD slot = 0; slot < XBOX_MAX_CONTROLLERS; slot++) {
          if ((int)slot == g_host_slot) continue;
          DWORD result = XInputGetState(slot, state);
-@@ -728,6 +842,9 @@ static DWORD poll_host(DWORD port, XINPUT_STATE *state, DWORD *host_slot)
+@@ -728,6 +853,9 @@ static DWORD poll_host(DWORD port, XINPUT_STATE *state, DWORD *host_slot)
              return ERROR_SUCCESS;
          }
      }
@@ -22060,7 +22071,7 @@ index 3c7bdd4..a47c4b4 100644
      if (InterlockedExchange(&g_reported_slot[port], -1) != -1)
          fprintf(stderr, "[XINPUT] Xbox port %lu disconnected\n", port);
      return ERROR_DEVICE_NOT_CONNECTED;
-@@ -843,6 +960,10 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
+@@ -843,6 +971,10 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
  
      result = poll_host(dwPort, &state, &slot);
      if (result != ERROR_SUCCESS) return result;
@@ -22071,7 +22082,7 @@ index 3c7bdd4..a47c4b4 100644
      xi_vib.wLeftMotorSpeed = pVibration->wLeftMotorSpeed;
      xi_vib.wRightMotorSpeed = pVibration->wRightMotorSpeed;
      return XInputSetState(slot, &xi_vib);
-@@ -868,6 +989,12 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
+@@ -868,6 +1000,12 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
  
      result = poll_host(dwPort, &state, &slot);
      if (result != ERROR_SUCCESS) return result;
@@ -22084,7 +22095,7 @@ index 3c7bdd4..a47c4b4 100644
      result = XInputGetCapabilities(slot, dwFlags, &xi_caps);
      if (result != ERROR_SUCCESS) return result;
  
-@@ -888,27 +1015,205 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
+@@ -888,27 +1026,205 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
  static SDL_GameController *g_pads[XBOX_MAX_CONTROLLERS];
  static BOOL  g_controller_connected[XBOX_MAX_CONTROLLERS];
  static DWORD g_packet[XBOX_MAX_CONTROLLERS];
@@ -22303,7 +22314,7 @@ index 3c7bdd4..a47c4b4 100644
  }
  
  DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
-@@ -916,15 +1221,19 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+@@ -916,15 +1232,19 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
      if (dwPort >= XBOX_MAX_CONTROLLERS || !pState)
          return ERROR_DEVICE_NOT_CONNECTED;
  
@@ -22329,7 +22340,7 @@ index 3c7bdd4..a47c4b4 100644
      memset(pState, 0, sizeof(XBOX_INPUT_STATE));
      pState->dwPacketNumber = ++g_packet[dwPort];
  
-@@ -966,7 +1275,34 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+@@ -966,7 +1286,34 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
      pState->Gamepad.sThumbRX = SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTX);
      pState->Gamepad.sThumbRY =
          (SHORT)(-1 - SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTY));
@@ -22364,7 +22375,7 @@ index 3c7bdd4..a47c4b4 100644
      return ERROR_SUCCESS;
  }
  
-@@ -975,20 +1311,33 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
+@@ -975,20 +1322,33 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
      if (dwPort >= XBOX_MAX_CONTROLLERS || !pVibration)
          return ERROR_DEVICE_NOT_CONNECTED;
  
@@ -22402,7 +22413,7 @@ index 3c7bdd4..a47c4b4 100644
  }
  
  DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILITIES *pCaps)
-@@ -996,13 +1345,19 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
+@@ -996,13 +1356,19 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
      (void)dwFlags;
      if (dwPort >= XBOX_MAX_CONTROLLERS || !pCaps)
          return ERROR_DEVICE_NOT_CONNECTED;

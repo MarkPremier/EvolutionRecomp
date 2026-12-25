@@ -3168,26 +3168,31 @@ static uint32_t history_items(const char *file, uint32_t count)
 /* FrontEnd.hst's "FE Flag" (key 6): 0 in play, otherwise a menu (1 the front
  * end, 2 the intro, 3 the pause menu). The keyboard's Escape is Back there
  * and Start in play (RECOMP_KBM_MENU_MAP) -- and on the pause menu's first
- * screen, where Start resumes and Back does nothing. */
+ * screen, where Start resumes and Back does nothing (mode 2: the arrows and
+ * Enter work as in the other menus). */
 static void follow_menus(void)
 {
-    extern void xbox_KbmSetMenuMode(int on);
+    extern void xbox_KbmSetMenuMode(int mode);
     uint32_t items = history_items("frontend.hst", 6), flag;
     if (!items || !guest_read(items + 5u * 8u, &flag)) return;
     s_in_menu = flag != 0;
-    xbox_KbmSetMenuMode(flag != 0 && !s_pause_menu);
+    xbox_KbmSetMenuMode(!flag ? 0 : s_pause_menu ? 2 : 1);
 }
 
 /* The game's language for Options.hst's item 6 (english, french, german,
  * spanish, italian): its table's (0x2054D0) American, French, German,
  * Spanish, Italian; 0 before the history is read. */
+static void item_write(uint32_t items, int item, int value);
 int video_settings_language(void)
 {
     static const int k_languages[] = {1, 3, 4, 6, 7};
     static int forced = -1;                 /* RECOMP_LANGUAGE, 1 to 5 in that order: for tests */
     uint32_t items = history_items("options.hst", 6), value;
     if (forced < 0) forced = getenv("RECOMP_LANGUAGE") ? atoi(getenv("RECOMP_LANGUAGE")) : 0;
-    if (forced > 0 && forced <= (int)COUNT(k_languages)) return k_languages[forced - 1];
+    if (forced > 0 && forced <= (int)COUNT(k_languages)) {
+        if (items) item_write(items, 6, forced - 1);     /* the screens' own language rules ask it */
+        return k_languages[forced - 1];
+    }
     if (!items || !guest_read(items + 5u * 8u, &value) || value >= (uint32_t)COUNT(k_languages)) return 0;
     return k_languages[value];
 }
