@@ -66,6 +66,8 @@ int video_settings_language(void);
 int video_settings_keep_weapons(void);
 /* Subtitles (issue #39): 0 none, 1 the story's lines, 2 everything said. */
 int video_settings_subtitles(void);
+/* Dialogue: 0 original, 1 from the centre (issue #39). */
+int video_settings_centre_dialogue(void);
 int video_settings_playing(void);
 int video_settings_in_cutscene(void);
 /* Fall damage (issue #40): 0 the game's, 1 half, 2 none. */

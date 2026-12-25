@@ -91,10 +91,10 @@ enum { SET_RESOLUTION, SET_ASPECT, SET_CUTSCENES, SET_DISPLAY, SET_VSYNC, SET_FR
        SET_MOUSE_LOOK, SET_MOUSE_SPEED, SET_FLIGHT_MOUSE, SET_FLIGHT_SPEED, SET_FLIGHT_INVERT,
        SET_CONTROLLER_AIM, SET_LADDER_FREELOOK, SET_LOOK_LIMIT, SET_CLUB_HOLD, SET_KEEP_WEAPONS,
        SET_WEAPON_WHEEL, SET_FALL_DAMAGE, SET_CROSSHAIR, SET_CROSSHAIR_SIZE, SET_AUDIO_OUTPUT, SET_RESAMPLING, SET_SKIP_INTRO,
-       SET_MENUS, SET_RENDERER, SET_EFFECT_ORDER, SET_SUBTITLES, SETTING_COUNT };
+       SET_MENUS, SET_RENDERER, SET_EFFECT_ORDER, SET_SUBTITLES, SET_DIALOGUE, SETTING_COUNT };
 /* PC Settings' rows end here; Fall damage, the crosshair, Skip intro and Menus are
- * on Game Options (add_game_rows), Audio out, Resampling and Subtitles on
- * Sound Options (add_audio_rows). */
+ * on Game Options (add_game_rows), Audio out, Resampling, Subtitles and
+ * Dialogue on Sound Options (add_audio_rows). */
 #define SETTINGS_ROWS_END SET_FALL_DAMAGE
 
 typedef struct VideoSetting {
@@ -207,6 +207,7 @@ static const char *const k_resamplings[] = {"standard", "high"};
 static const char *const k_audio_outputs[] = {"auto", "stereo", "5.1", "7.1", "mono"};
 static const char *const k_speeds[] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "10"};
 static const char *const k_effect_orders[] = {"original", "fixed"};
+static const char *const k_dialogues[] = {"original", "centre"};
 #define COUNT(array) ((int)(sizeof array / sizeof *array))
 
 static const VideoSetting k_settings[SETTING_COUNT] = {
@@ -267,6 +268,9 @@ static const VideoSetting k_settings[SETTING_COUNT] = {
     /* On Sound Options, under Resampling (issue #39): what is said, as text
      * (subtitles.c). Story: the story's lines, not the soldiers' calls. */
     {"subtitles", "subtitles", k_subtitle_names, COUNT(k_subtitle_names), 0},
+    /* The last of Sound Options (issue #39): the story's lines from the
+     * centre (recomp_manual.c, "The voices' marks"). */
+    {"dialogue", "dialogue", k_dialogues, COUNT(k_dialogues), 0},
 };
 
 static int s_values[SETTING_COUNT];
@@ -1019,7 +1023,8 @@ static int values_of(int setting)
 #define GAME_TEXT_EFFECT_ORDER (GAME_TEXT_RENDERER + 1 + COUNT(k_renderers))
 #define GAME_TEXT_WEAPON_WHEEL (GAME_TEXT_EFFECT_ORDER + 1 + COUNT(k_effect_orders))
 #define GAME_TEXT_SUBTITLES (GAME_TEXT_WEAPON_WHEEL + 1 + COUNT(k_switches))
-#define GAME_TEXT_RESTART (GAME_TEXT_SUBTITLES + 1 + COUNT(k_subtitle_names))   /* Video Options' note */
+#define GAME_TEXT_DIALOGUE (GAME_TEXT_SUBTITLES + 1 + COUNT(k_subtitle_names))
+#define GAME_TEXT_RESTART (GAME_TEXT_DIALOGUE + 1 + COUNT(k_dialogues))   /* Video Options' note */
 #define GAME_TEXT_BLANK (GAME_TEXT_RESTART + 1)                             /* (and the note when not shown) */
 #define GAME_TEXT_WHEEL_KEY (GAME_TEXT_BLANK + 1)                           /* PC Controls' last row's label */
 
@@ -1032,7 +1037,8 @@ static int in_game_text(int setting)
            setting == SET_LOD_RANGE || setting == SET_LIGHTING || setting == SET_RESAMPLING ||
            setting == SET_FALL_DAMAGE || setting == SET_CROSSHAIR || setting == SET_CROSSHAIR_SIZE ||
            setting == SET_SKIP_INTRO || setting == SET_MENUS || setting == SET_RENDERER ||
-           setting == SET_EFFECT_ORDER || setting == SET_WEAPON_WHEEL || setting == SET_SUBTITLES;
+           setting == SET_EFFECT_ORDER || setting == SET_WEAPON_WHEEL || setting == SET_SUBTITLES ||
+           setting == SET_DIALOGUE;
 }
 
 static int text_label(int setting)
@@ -1062,6 +1068,7 @@ static int text_label(int setting)
     if (setting == SET_EFFECT_ORDER) return GAME_TEXT_EFFECT_ORDER;
     if (setting == SET_WEAPON_WHEEL) return GAME_TEXT_WEAPON_WHEEL;
     if (setting == SET_SUBTITLES) return GAME_TEXT_SUBTITLES;
+    if (setting == SET_DIALOGUE) return GAME_TEXT_DIALOGUE;
     for (s = 0; s < setting; s++)
         if (!in_game_text(s)) key += 1 + (values_of(s) == s ? k_settings[s].count : 0);
     return key;
@@ -1603,7 +1610,8 @@ static int any_button_starts(Node *screen, const char *unused)
 
 /* Sound Options (the front end's and the pause menu's): Audio out and
  * Resampling as the third and fourth rows under sfx and music volume, where
- * the GameCube release put its sound mode, and Subtitles as the fifth. Each is a copy of the page's
+ * the GameCube release put its sound mode, then Subtitles and
+ * Dialogue; the whole page raised, to make room for them. Each is a copy of the page's
  * hidden aspect ratio row (the console's own, kept off the screen): its
  * label at the volume rows' place and size, a row further below music each,
  * and its value box, a text one, beside it -- both renamed, showing
@@ -1614,10 +1622,15 @@ static const struct { int setting; const char *row, *box, *range; } k_sound_rows
     {SET_AUDIO_OUTPUT, "SelectionMenuWidgetaudio", "audiooutputvalueWidget", "audio out"},
     {SET_RESAMPLING, "SelectionMenuWidgetresample", "resamplingvalueWidget", "resampling"},
     {SET_SUBTITLES, "SelectionMenuWidgetsubtitles", "subtitlesvalueWidget", "subtitles"},
+    {SET_DIALOGUE, "SelectionMenuWidgetdialogue", "dialoguevalueWidget", "dialogue"},
 };
+
+#define SOUND_RAISE 3.5f     /* a row's height: the last stays clear of the "back" prompt */
 
 static int add_audio_rows(Node *screen, const char *unused)
 {
+    static const char *const k_raised[] = {"soundoptions", "SelectionMenuWidgetsfx", "sfxvolumevalueWidget",
+                                           "SelectionMenuWidgetmusic", "musicvolumevalueWidget", "BigHighlightBar"};
     uint32_t at = 0, i, j;
     Node *row = actor_named(screen, "SelectionMenuWidgetaspect", NULL);
     Node *box = actor_named(screen, "aspectratiovalueWidget", NULL);
@@ -1647,6 +1660,14 @@ static int add_audio_rows(Node *screen, const char *unused)
         return 1;
     }
     limit = node_clone(limit);    /* the pattern for each row's range rule */
+    music_at[1] += SOUND_RAISE;
+    sfx_at[1] += SOUND_RAISE;
+    for (i = 0; i < COUNT(k_raised); i++) {
+        Node *raised = actor_named(screen, k_raised[i], NULL);
+        if (!raised || !get_vector(child(raised, "POS"), position)) continue;
+        position[1] += SOUND_RAISE;
+        set_vector(child(raised, "POS"), position);
+    }
     for (i = 0; i < screen->count; i++)
         if (actor_id(screen->children[i]) > id) id = actor_id(screen->children[i]);
 
@@ -1723,7 +1744,7 @@ static int add_audio_rows(Node *screen, const char *unused)
             }
         }
     }
-    fprintf(stderr, "[VIDEO] sound options: Audio out, Resampling and Subtitles added\n");
+    fprintf(stderr, "[VIDEO] sound options: Audio out, Resampling, Subtitles and Dialogue added\n");
     return 1;
 }
 
@@ -3669,6 +3690,7 @@ static void apply_setting(int setting)
     case SET_RENDERER:               /* read at start-up */
     case SET_EFFECT_ORDER:           /* read each frame */
     case SET_SUBTITLES:
+    case SET_DIALOGUE:               /* read each frame */
     case SET_AUDIO_OUTPUT: break;
     case SET_RESAMPLING: mcpx_apu_set_resample_quality(s_values[SET_RESAMPLING]); break;
     }
@@ -3925,6 +3947,9 @@ int video_settings_subtitles(void)
 {
     return s_wheel_font ? s_values[SET_SUBTITLES] : 0;
 }
+
+/* Dialogue: 0 the console's. */
+int video_settings_centre_dialogue(void) { return s_values[SET_DIALOGUE]; }
 
 /* The game itself is on the screen, a cutscene included: no menu, no loading. */
 int video_settings_playing(void)

@@ -83,7 +83,8 @@ def game_functions(root, output):
         (root / "src/weapon_pictures.c").read_text(encoding="utf-8"), encoding="utf-8")
     source = (root / "src/recomp_manual.c").read_text(encoding="utf-8")
     (output / "movie_subtitles_under_test.inc").write_text(
-        source[source.index("#define OVERLAY_KEEP_MS"):source.index("/* ── The weapon wheel (PC Settings")], encoding="utf-8")
+        source[source.index("#define OVERLAY_KEEP_MS"):source.index("/* ── The voices' marks")] +
+        source[source.index("/* How well a line is heard"):source.index("/* ── The weapon wheel (PC Settings")], encoding="utf-8")
     (output / "controller_aim_under_test.inc").write_text(
         function(source, "static float guest_float(") +
         source[source.index("extern void sub_00142280_gen(void);"):source.index("/* ── Native mouse look")],

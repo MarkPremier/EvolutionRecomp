@@ -613,7 +613,8 @@ effect at once and are kept in `turok_settings.ini` beside the exe:
 | Size (crosshair) | tiny, small, medium, full (full by default: a quarter, half, three quarters or all of the game's crosshair; on Game Options) | |
 | Menus | original, wide (original by default; on Game Options, at the end. "original" keeps the front end's menus at 4:3 as on the console; "wide" widens their jungle scene to the screen, its trees, cliffs and plants moved out to the sides rather than stretched, the menus keeping their shape. The scene is built when the game starts: until a restart after changing this, or after changing Aspect ratio with it on, the scene is only as wide as it was built, with black at its sides) | |
 | Resampling | standard, high (standard by default; on the game's Sound Options page, under Audio out; how sounds are converted to 48 kHz, see below) | `RECOMP_APU_RESAMPLE` (`fast`, `high`) |
-| Subtitles | off, story, all (off by default; on the game's Sound Options page, at the end; what is said, as text, see below) | |
+| Subtitles | off, story, all (off by default; on the game's Sound Options page, under Resampling; what is said, as text, see below) | |
+| Dialogue | original, centre (original by default, as on the console; on the game's Sound Options page, at the end; the story's lines from the centre speaker, see below) | |
 | Draw distance | normal, 2x, 4x, 8x (2x by default) | |
 | LOD range | original, 2x, 4x, max (original by default: characters and other models switch to their less detailed versions at the game's own distances. 2x and 4x keep the detailed ones twice or four times as far, max at any distance, for a little frame rate: about 8% at max in the Chapter 1 jungle. A model with only one version does not change; issue #34's distant guard was one, its lighting coarse because the game lights per vertex. `RECOMP_LOD_TRACE=1` logs what the two detail choices see) | |
 | Heat haze | off, xbox, enhanced, gamecube (enhanced by default; off removes distortion; xbox keeps the original effect; enhanced refracts the full-resolution scene with filtered offsets and feathered edges; gamecube recreates the GameCube release's haze, see below) | |
@@ -814,6 +815,12 @@ past the game's square.
   CPU (about 0.7% of a core per playing sound). The change is small: an
   11 kHz sound has nothing above 5.5 kHz either way. It applies as each
   sound next starts.
+- **Dialogue**: with 5.1 or 7.1 the game's story lines come from the
+  front left and right speakers together, or from where the speaker stands.
+  **Centre** gives them to the centre speaker alone, as loud as they were (with
+  stereo, to both sides alike, so only the lines spoken from a place change).
+  The soldiers' calls stay where the soldiers are, and the story videos, whose
+  sound is stereo, are as they were.
 - **Subtitles**: the console game has none, on the disc or on the screen; these
   were written down from its recordings, one line a row, easily corrected:
   English in `src/subtitles_text.inc`, and French, German, Spanish and Italian

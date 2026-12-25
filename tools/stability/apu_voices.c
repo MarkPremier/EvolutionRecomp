@@ -178,6 +178,66 @@ static void test_3d_placement(MCPXAPUState *d)
     puts("PASS: a sound at one side is louder in that ear, and filters read as the title wrote them");
 }
 
+/* A placed voice marked for the centre (mcpx_apu_mark_voices): all of it in
+ * the centre's bin, as loud as it was, its send to the effects kept, and
+ * there without a step; started anew it is where the title puts it again. */
+static void test_marked_voices(MCPXAPUState *d)
+{
+    const uint16_t v = 5;
+    float bins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME], last = 0, step = 0;
+    double placed = 0, centre = 0, left_over = 0, send[2] = {0};
+    uint32_t mark[8] = {1u << 5};
+    setup(d, v, 2048, 1);                                              /* a page: all the test maps */
+    d->regs[NV_PAPU_TVL2D] = 0xFFFF;
+    d->regs[NV_PAPU_TVL3D] = v;
+    for (unsigned i = 0; i < 2048; i++) ((int16_t *)(ram + 0x40000))[i] = (int16_t)(4096 * sin(i * 6.2831853 / 64));
+    fe_method(d, NV1BA0_PIO_SET_HRTF_SUBMIXES, 6 | 8 << 8 | 7 << 16 | 9 << 24);
+    voice_set_mask(d, v, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME0, 0x200);
+    voice_set_mask(d, v, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME1, 0x200);
+    voice_set_mask(d, v, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME2, 0x200);
+    voice_set_mask(d, v, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME3, 0x200);
+    voice_set_mask(d, v, NV_PAVS_VOICE_TAR_VOLC, NV_PAVS_VOICE_TAR_VOLC_VOLUME4, 0x200);
+    voice_set_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V4BIN, 10);
+    fe_method(d, NV1BA0_PIO_SET_CURRENT_HRTF_ENTRY, 3);
+    for (unsigned slot = 0; slot < 15; slot++) fe_method(d, NV1BA0_PIO_SET_HRIR + slot * 4, 0);
+    fe_method(d, NV1BA0_PIO_SET_HRIR, 0x5D | 0x5D << 8);
+    fe_method(d, NV1BA0_PIO_SET_HRIR_X, 0);
+    d->regs[NV_PAPU_FECV] = v;
+    fe_method(d, NV1BA0_PIO_SET_VOICE_TAR_HRTF, 3);
+    mcpx_apu_mark_voices(NULL);
+    for (unsigned frame = 0; frame < 160; frame++) {
+        if (frame == 80) mcpx_apu_mark_voices(mark);
+        memset(bins, 0, sizeof bins);
+        mcpx_apu_vp_frame(d, bins);
+        for (unsigned i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+            if (frame >= 40 && frame < 80) for (int b = 6; b < 10; b++) placed += bins[b][i] * bins[b][i];
+            if (frame >= 40 && frame < 80) send[0] += bins[10][i] * bins[10][i];
+            if (frame >= 120) {
+                centre += bins[2][i] * bins[2][i];
+                for (int b = 6; b < 10; b++) left_over += bins[b][i] * bins[b][i];
+                send[1] += bins[10][i] * bins[10][i];
+            }
+            step = fmaxf(step, fabsf(bins[2][i] - last));
+            last = bins[2][i];
+        }
+    }
+    {
+        if (!(placed > 0) || !(send[0] > 0) || centre < placed * 0.9 || centre > placed * 1.1 || left_over > placed * 1e-6 || fabs(send[0] - send[1]) > send[0] * 0.02) {
+            printf("FAIL: marked for the centre: %.4f placed, %.4f in the centre, %.6f left, send %.4f then %.4f\n",
+                   placed, centre, left_over, send[0], send[1]);
+            exit(1);
+        }
+    }
+    if (step > 0.03f) { printf("FAIL: the centre steps by %.4f\n", step); exit(1); }
+    fe_method(d, NV1BA0_PIO_VOICE_OFF, v);
+    voice_set_mask(d, v, NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE, 1);
+    assert(voice_marked(v));
+    voice_unmark(v);
+    assert(!voice_marked(v));
+    mcpx_apu_mark_voices(NULL);
+    puts("PASS: a voice marked for the centre goes there whole, as loud as it was, without a step");
+}
+
 /* The title turns a sound that is playing down to nothing: it goes there over
  * a block, not in one step, which is a tick. One that starts is at its volume
  * from its first block, and a steady one is left exactly as it is. */
@@ -428,6 +488,7 @@ int main(void)
     test_volume_change(d, v);
     test_stopped_sound(d, v);
     test_3d_placement(d);
+    test_marked_voices(d);
     test_shot_impact_overlap(d);
     test_stale_idle(d);
     for (unsigned voice = 0; voice < MCPX_HW_MAX_VOICES; voice++)

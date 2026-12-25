@@ -47,7 +47,12 @@ int main(void)
     assert(SET_SUBTITLES >= SETTINGS_ROWS_END && strlen(k_settings[SET_SUBTITLES].label) <= 15);
     assert(in_game_text(SET_SUBTITLES) &&
            text_label(SET_SUBTITLES) == text_label(SET_WEAPON_WHEEL) + 1 + k_settings[SET_WEAPON_WHEEL].count);
-    assert(GAME_TEXT_RESTART == text_label(SET_SUBTITLES) + 1 + k_settings[SET_SUBTITLES].count &&
+    /* Dialogue (issue #39): the console's by default, Sound Options' last. */
+    assert(k_settings[SET_DIALOGUE].count == 2 && k_settings[SET_DIALOGUE].fallback == 0 && SET_DIALOGUE >= SETTINGS_ROWS_END);
+    assert(strlen(k_settings[SET_DIALOGUE].label) <= 15 && in_game_text(SET_DIALOGUE));
+    assert(text_label(SET_DIALOGUE) == text_label(SET_SUBTITLES) + 1 + k_settings[SET_SUBTITLES].count);
+    assert(value_index(SET_DIALOGUE, "original") == 0 && value_index(SET_DIALOGUE, "Centre") == 1);
+    assert(GAME_TEXT_RESTART == text_label(SET_DIALOGUE) + 1 + k_settings[SET_DIALOGUE].count &&
            GAME_TEXT_WHEEL_KEY == GAME_TEXT_BLANK + 1 && GAME_TEXT_WHEEL_KEY < 256);
     /* Video Options' rows: Renderer, then every setting before Mouse look once, Effect order after Heat haze. */
     {

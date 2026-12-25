@@ -131,6 +131,7 @@ typedef struct MCPXAPUState MCPXAPUState;
 extern MCPXAPUState *g_apu_state;
 extern int mcpx_apu_voice_idle_begin(MCPXAPUState *d, uint32_t voice);
 extern void mcpx_apu_voice_idle_end(MCPXAPUState *d, uint32_t voice);
+extern void mcpx_apu_mark_voices(const uint32_t centre[8]);
 
 void sub_001B23DD(void)
 {
@@ -162,6 +163,7 @@ void sub_001B23DD(void)
  */
 extern void sub_001B22DA_gen(void);
 extern size_t g_xbox_total_ram;
+static uint32_t s_dsound;                /* DirectSound itself: "The voices' marks" */
 
 /* In RAM, or in its kernel mirror at 0x80000000 (where DirectSound's own
  * allocations sit). */
@@ -176,6 +178,7 @@ void sub_001B22DA(void)
     static const uint32_t heads[] = {0x730u, 0x738u, 0x740u, 0x748u};
     uint32_t self = g_ecx;
     unsigned i;
+    s_dsound = self;
     for (i = 0; i < sizeof heads / sizeof *heads; i++) {
         uint32_t head = self + heads[i], link = TUROK_MEM32(head), steps = 0;
         while (link != head && dsound_link_ok(link) && steps++ < 4096u) link = TUROK_MEM32(link);
@@ -2957,12 +2960,14 @@ void sub_001642A0(void)
  * functions below, and the menu pointer runs. */
 extern void sub_0002F580_gen(void);
 static void subtitles(void);   /* below */
+static void mark_voices(void);
 
 void sub_0002F580(void)
 {
     sub_0002F580_gen();
     video_settings_mouse_look();
     subtitles();
+    mark_voices();
 }
 
 /* ── Draw distance (sub_0003C9E0) ──────────────────────────────
@@ -3949,6 +3954,84 @@ static uint32_t recording_playing(uint32_t sound, int depth)
             if ((part = TUROK_MEM32(parts)) != 0 && (part = recording_playing(part, depth + 1)) != 0) return part;
     }
     return 0;
+}
+
+/* ── The voices' marks (Sound Options, off by default; issue #39) ──
+ *
+ * Dialogue's "centre" gives the story's lines, those Subtitles shows as such,
+ * to the centre speaker, and the emulated chip knows only voices: 256. So once
+ * a frame each playing line's voice is looked up -- its DirectSound buffer is
+ * at +0x20 of what is at its +0x10 or, for one streamed from the disc (kind
+ * 0x20: the story's lines, the music), the stream is at the end of its data's
+ * +8, +8, +0; either has DirectSound's voice at +4, whose place in
+ * DirectSound's table (+0x330) is the chip's number -- and the chip is told
+ * (mcpx_apu_mark_voices). One too far off to be heard has none. */
+static void mark_sound(uint32_t sound, uint32_t *bits)
+{
+    static const uint32_t k_buffer[] = {0x10u, 0x20u, 4u}, k_stream[] = {8u, 8u, 8u, 0u, 4u};
+    const int streamed = TUROK_MEM32(TUROK_MEM32(sound + 8u) + 0x18u) == 0x20u;
+    const uint32_t *path = streamed ? k_stream : k_buffer;
+    uint32_t voice = sound, i;
+    if (!s_dsound) return;
+    for (i = 0; i < (streamed ? 5u : 3u); i++)
+        if (!dsound_link_ok(voice = TUROK_MEM32(voice + path[i]))) return;
+    for (i = 0; i < 256u; i++)
+        if (TUROK_MEM32(s_dsound + 0x330u + 4u * i) == voice) { bits[i / 32u] |= 1u << (i % 32u); return; }
+}
+
+/* Every recording a sound is playing, its parts walked as above. */
+static void mark_playing(uint32_t sound, int depth, uint32_t *centre)
+{
+    uint32_t data = TUROK_MEM32(sound + 8u), kind, state = TUROK_MEM32(sound + 0x48u);
+    if (!data || TUROK_MEM32(data) != 0xAu) return;
+    kind = TUROK_MEM32(data + 0x18u);
+    if (kind == 0 || kind == 0x20u) {
+        if (state < 4u || state > 7u) return;
+        if (subtitles_wanted(TUROK_MEM32(data + 4u), 1)) mark_sound(sound, centre);
+    } else if ((kind >= 0x80u && kind <= 0x83u) || kind == 0x87u) {
+        uint32_t object = TUROK_MEM32(data + 0x2Cu), parts = TUROK_MEM32(sound + 0x44u), before, count, step;
+        if (!object || !parts || depth > 4) return;
+        before = sound_method(object, 0x98u);
+        count = sound_method(object, 0x90u);
+        if (count > 256u) return;
+        step = (before + 1u + (kind == 0x81u || kind == 0x82u || kind == 0x87u)) * 4u;
+        for (parts += before * 8u; count > 0; count--, parts += step)
+            if (TUROK_MEM32(parts)) mark_playing(TUROK_MEM32(parts), depth + 1, centre);
+    }
+}
+
+/* Once a frame (sub_0002F580). */
+static void mark_voices(void)
+{
+    static int marked;
+    uint32_t engine = TUROK_MEM32(SOUND_ENGINE), list = engine + 0x213Cu, node, centre[8] = {0};
+    uint32_t eax = g_eax, ecx = g_ecx, edx = g_edx;
+    int guard;
+    if (!engine || !video_settings_centre_dialogue()) {
+        if (marked) mcpx_apu_mark_voices(NULL);
+        marked = 0;
+        return;
+    }
+    for (node = TUROK_MEM32(list), guard = 0; node && node != list && guard < 4096; node = TUROK_MEM32(node), guard++) {
+        uint32_t sound = TUROK_MEM32(node + 8u), data = TUROK_MEM32(sound + 8u), state = TUROK_MEM32(sound + 0x48u);
+        if (state < 4u || state > 7u || !data) continue;
+        if (TUROK_MEM32(data + 0x24u) == SPEECH_GROUP) mark_playing(sound, 0, centre);
+    }
+    g_eax = eax; g_ecx = ecx; g_edx = edx;
+    mcpx_apu_mark_voices(centre);
+    marked = 1;
+    {
+        static int trace = -1;
+        static uint32_t told[8];
+        if (trace < 0) trace = getenv("RECOMP_DIALOGUE_TRACE") != NULL;
+        if (trace && memcmp(told, centre, sizeof centre)) {
+            int i;
+            memcpy(told, centre, sizeof centre);
+            fprintf(stderr, "[DIALOGUE] from the centre:");
+            for (i = 0; i < 256; i++) if (centre[i / 32] >> (i % 32) & 1u) fprintf(stderr, " %d", i);
+            fprintf(stderr, "\n");
+        }
+    }
 }
 
 /* How well a line is heard, 0 to 1: one not placed in the world (a cutscene's,
