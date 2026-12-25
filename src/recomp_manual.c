@@ -265,6 +265,7 @@ void sub_001AE520(void)
  * guaranteed. KickOff's other cases (the device flag 0x2000 path and the
  * synchronous-debug wait on [0x1A1AD4]) run the original. */
 extern void sub_001984B0_gen(void);
+extern int native_d3d_kick(void);
 extern void sub_00198480_gen(void);
 extern void sub_0019D580_gen(void);
 
@@ -349,6 +350,7 @@ void sub_0019D580(void)
 /* BlockOnTime (sub_00198650, stdcall: GPU time, flags) with a watcher that
  * releases a wait whose wake-up was lost: d3d_wait.c. */
 extern void sub_00198650_gen(void);
+extern int native_d3d_block(uint32_t time);
 extern int d3d_wait_begin(uint32_t time, uint32_t outer[3]);
 extern void d3d_wait_end(const uint32_t outer[3]);
 
@@ -360,6 +362,7 @@ void sub_00198650(void)
 {
     uint32_t outer[3];
     int watched;
+    if (native_d3d_block(TUROK_MEM32(g_esp + 4u))) { g_esp += 12u; return; }
 #ifndef _WIN32
     d3d_wait_paced(TUROK_MEM32(g_esp + 4u));
 #endif
@@ -379,6 +382,7 @@ void sub_001984B0(void)
     uint32_t dev = g_ecx;
     uint32_t flags = TUROK_MEM32(dev + 8u);
 
+    if (native_d3d_kick()) { g_esp += 4u; return; }
     if ((flags & 0x2000u) || TUROK_MEM32(0x001A1AD4u)) {
         sub_001984B0_gen();
         return;
@@ -8089,6 +8093,17 @@ static void lifted_run(const char *name, void (*native)(void), void (*original)(
     }
 }
 
+/* The same for Direct3D's functions, which native_d3d.c defines: this is what
+ * it calls for the library's own code. */
+#define LIFTED_D3D(addr)                                                                     \
+    extern void sub_##addr##_gen(void);                                                      \
+    void sub_##addr##_library(void)                                                          \
+    {                                                                                        \
+        static unsigned calls;                                                               \
+        void (*native)(void) = LIFTED_NATIVE_##addr;                                         \
+        if (native && s_lifted_direct > 0) { native(); return; }                             \
+        lifted_run("sub_" #addr, native, sub_##addr##_gen, &calls);                          \
+    }
 #define LIFTED_LEAF(addr)                                                                    \
     extern void sub_##addr##_gen(void);                                                      \
     void sub_##addr(void)                                                                    \
@@ -8840,16 +8855,16 @@ LIFTED_LEAF(0008DB20)
 LIFTED_LEAF(0019A230)
 LIFTED_LEAF(0019B360)
 LIFTED_LEAF(001975E0)
-LIFTED_LEAF(00195170)
-LIFTED_LEAF(001973B0)
-LIFTED_LEAF(00197B60)
-LIFTED_LEAF(001975A0)
-LIFTED_LEAF(0019B2E0)
-LIFTED_LEAF(00194980)
-LIFTED_LEAF(001924B0)
-LIFTED_LEAF(00192C00)
-LIFTED_LEAF(00196340)
-LIFTED_LEAF(00192EF0)
+LIFTED_D3D(00195170)
+LIFTED_D3D(001973B0)
+LIFTED_D3D(00197B60)
+LIFTED_D3D(001975A0)
+LIFTED_D3D(0019B2E0)
+LIFTED_D3D(00194980)
+LIFTED_D3D(001924B0)
+LIFTED_D3D(00192C00)
+LIFTED_D3D(00196340)
+LIFTED_D3D(00192EF0)
 LIFTED_LEAF(00192540)
 LIFTED_LEAF(001930B0)
 LIFTED_LEAF(0019B0E0)
@@ -8886,3 +8901,72 @@ void sub_0003C9E0_lifted(void)
     static unsigned calls;
     lifted_run("sub_0003C9E0", LIFTED_NATIVE_0003C9E0, sub_0003C9E0_gen, &calls);
 }
+
+/* Direct3D, native_d3d.c: defined there, listed here for the recompiler
+ * (tools/recomp/manual_scan.py), which then names its own code sub_X_gen. */
+#define NATIVE_D3D(addr)
+NATIVE_D3D(00192810)
+NATIVE_D3D(00192850)
+NATIVE_D3D(00192890)
+NATIVE_D3D(001928E0)
+NATIVE_D3D(00192950)
+NATIVE_D3D(00192990)
+NATIVE_D3D(001929D0)
+NATIVE_D3D(00192A30)
+NATIVE_D3D(00192AA0)
+NATIVE_D3D(00192BA0)
+NATIVE_D3D(00192C50)
+NATIVE_D3D(00192CB0)
+NATIVE_D3D(00192D20)
+NATIVE_D3D(00192D70)
+NATIVE_D3D(00192E80)
+NATIVE_D3D(00192F30)
+NATIVE_D3D(001933D0)
+NATIVE_D3D(00193920)
+NATIVE_D3D(001939B0)
+NATIVE_D3D(00193A40)
+NATIVE_D3D(00193AB0)
+NATIVE_D3D(00193AE0)
+NATIVE_D3D(00193B50)
+NATIVE_D3D(00193BC0)
+NATIVE_D3D(00193BE0)
+NATIVE_D3D(00193C00)
+NATIVE_D3D(00193CA0)
+NATIVE_D3D(00193D20)
+NATIVE_D3D(00193D70)
+NATIVE_D3D(001947C0)
+NATIVE_D3D(00194D40)
+NATIVE_D3D(001952F0)
+NATIVE_D3D(00195330)
+NATIVE_D3D(001953D0)
+NATIVE_D3D(00195430)
+NATIVE_D3D(00195500)
+NATIVE_D3D(001956A0)
+NATIVE_D3D(001956F0)
+NATIVE_D3D(00195D80)
+NATIVE_D3D(00196160)
+NATIVE_D3D(001965F0)
+NATIVE_D3D(00196700)
+NATIVE_D3D(001967E0)
+NATIVE_D3D(00196940)
+NATIVE_D3D(001969E0)
+NATIVE_D3D(00197410)
+NATIVE_D3D(00197770)
+NATIVE_D3D(001979D0)
+NATIVE_D3D(00197DD0)
+NATIVE_D3D(00197FA0)
+NATIVE_D3D(00198120)
+NATIVE_D3D(001985A0)
+NATIVE_D3D(00198790)
+NATIVE_D3D(00198960)
+NATIVE_D3D(00198980)
+NATIVE_D3D(00198A00)
+NATIVE_D3D(0019DE73)
+NATIVE_D3D(0019DED6)
+NATIVE_D3D(0019E0EB)
+NATIVE_D3D(0019E1BA)
+NATIVE_D3D(0019E2B5)
+NATIVE_D3D(0019E2E8)
+NATIVE_D3D(0019E3B6)
+NATIVE_D3D(0019E7C8)
+#undef NATIVE_D3D

@@ -23899,10 +23899,18 @@ index 4779275..71c6f5f 100644
   * Get controller capabilities.
   */
 diff --git a/src/kernel/CMakeLists.txt b/src/kernel/CMakeLists.txt
-index a1d3ccb..f9ec483 100644
+index a1d3ccb..0ae3028 100644
 --- a/src/kernel/CMakeLists.txt
 +++ b/src/kernel/CMakeLists.txt
-@@ -41,9 +41,25 @@ target_include_directories(xbox_kernel PUBLIC
+@@ -25,6 +25,7 @@ set(KERNEL_SOURCES
+     recomp_trace.c
+     nv2a_pb_scan.c
+     nv2a_pb_exec.c
++    gpu_queue.c
+     nv2a_vsh_interp.c
+     nv2a_combiner.c
+ )
+@@ -41,9 +42,25 @@ target_include_directories(xbox_kernel PUBLIC
  )
  
  if(WIN32)
@@ -23930,7 +23938,7 @@ index a1d3ccb..f9ec483 100644
      # platform is an INTERFACE target on Windows: it contributes the src/
      # include path that "platform/xbox_winnt.h" resolves against.
      target_link_libraries(xbox_kernel PUBLIC platform kernel32 bcrypt)
-@@ -52,14 +68,40 @@ else()
+@@ -52,14 +69,40 @@ else()
      # Linux: platform layer (POSIX host primitives) + OpenSSL for crypto.
      find_package(OpenSSL REQUIRED)
      target_link_libraries(xbox_kernel PUBLIC platform OpenSSL::Crypto)
@@ -24560,6 +24568,1061 @@ index 0000000..9401d7a
 +ID3D11Resource *handle(Texture *texture) { return reinterpret_cast<ID3D11Resource *>(texture); }
 +}  /* namespace d3d12 */
 +}  /* namespace gfx */
+diff --git a/src/kernel/gpu_queue.c b/src/kernel/gpu_queue.c
+new file mode 100644
+index 0000000..5afcc1a
+--- /dev/null
++++ b/src/kernel/gpu_queue.c
+@@ -0,0 +1,283 @@
++/* The host's graphics queue (gpu_queue.h): a ring of records, one writer and
++ * one reader. */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "kernel.h"                     /* threads and events, on either system */
++#include "gpu_queue.h"
++
++/* The title may run a frame and a bit ahead: a busy frame of Turok Evolution
++ * records some 2 MB. */
++#define RING_BYTES (32u * 1024u * 1024u)
++/* The writer shows its progress this often without being asked, so the render
++ * thread draws along with it rather than after it. */
++#define SHOW_BYTES (16u * 1024u)
++
++#if defined(_MSC_VER)
++#define LOAD64(p)     ((uint64_t)ReadAcquire64((volatile LONG64 const *)(p)))
++#define STORE64(p, v) WriteRelease64((volatile LONG64 *)(p), (LONG64)(v))
++#define LOAD32(p)     ((uint32_t)ReadAcquire((volatile LONG const *)(p)))
++#define STORE32(p, v) WriteRelease((volatile LONG *)(p), (LONG)(v))
++#define FENCE()       MemoryBarrier()
++#else
++#define LOAD64(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
++#define STORE64(p, v) __atomic_store_n((p), (uint64_t)(v), __ATOMIC_RELEASE)
++#define LOAD32(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
++#define STORE32(p, v) __atomic_store_n((p), (uint32_t)(v), __ATOMIC_RELEASE)
++#define FENCE()       __atomic_thread_fence(__ATOMIC_SEQ_CST)
++#endif
++
++static uint8_t *s_ring;
++static int s_use;
++
++/* The writer's own line, the reader's own line, and what each shows the other:
++ * positions count bytes ever written, the ring offset is the remainder. */
++static struct { uint64_t at, shown, limit; uint32_t serial; uint8_t pad[36]; } w;
++static struct { uint64_t at; uint8_t pad[56]; } r;
++static volatile uint64_t s_written;     static uint8_t pad0[56];
++static volatile uint64_t s_read;        static uint8_t pad1[56];
++static volatile uint32_t s_done;
++static volatile uint32_t s_reader_sleeps, s_writer_sleeps;
++static HANDLE s_more, s_less;
++
++int xbox_GpuQueueUse(void) { return s_use; }
++
++static DWORD WINAPI render_thread(LPVOID unused)
++{
++    (void)unused;
++    gpu_queue_run();
++    return 0;
++}
++
++int xbox_GpuStart(int use)
++{
++    if (s_use || use == GPU_QUEUE_OFF) return s_use == use;
++    (void)pad0; (void)pad1;
++    s_ring = (uint8_t *)malloc(RING_BYTES);
++    s_more = CreateEventA(NULL, FALSE, FALSE, NULL);
++    s_less = CreateEventA(NULL, FALSE, FALSE, NULL);
++    if (!s_ring || !s_more || !s_less) {
++        fprintf(stderr, "[GPU] the graphics queue could not be made\n");
++        return 0;
++    }
++    w.limit = RING_BYTES;
++    s_use = use;
++    if (use == GPU_QUEUE_DRAW) {
++        HANDLE thread = CreateThread(NULL, 0, render_thread, NULL, 0, NULL);
++        if (!thread) {
++            fprintf(stderr, "[GPU] the render thread could not be started\n");
++            s_use = GPU_QUEUE_OFF;
++            return 0;
++        }
++        CloseHandle(thread);
++    }
++    fprintf(stderr, "[GPU] native graphics queue: %s\n", use == GPU_QUEUE_DRAW ? "drawing" : "comparing");
++    return 1;
++}
++
++/* ---- writer ---- */
++
++static void show(void)
++{
++    if (w.shown == w.at) return;
++    w.shown = w.at;
++    STORE64(&s_written, w.at);
++    FENCE();                                /* the store before the look at the sleeper */
++    if (LOAD32(&s_reader_sleeps)) SetEvent(s_more);
++}
++
++void xbox_GpuFlush(void) { if (s_use) show(); }
++
++/* Until the reader is at `position` or past it. */
++static void wait_read(uint64_t position)
++{
++    unsigned spins = 0;
++    show();
++    while (LOAD64(&s_read) < position) {
++        if (spins++ < 200) { YieldProcessor(); continue; }
++        STORE32(&s_writer_sleeps, 1);
++        FENCE();
++        if (LOAD64(&s_read) < position) WaitForSingleObject(s_less, 2);
++        STORE32(&s_writer_sleeps, 0);
++    }
++}
++
++/* Room for one record of `payload` bytes, written in place; it counts once
++ * the next record is asked for or the writer shows its progress, both of
++ * which come after the caller has filled it. */
++static uint32_t *record(uint32_t op, uint32_t payload)
++{
++    uint32_t bytes = (uint32_t)sizeof(GpuRecord) + ((payload + 3u) & ~3u);
++    uint32_t offset;
++    GpuRecord *out;
++    if (w.at - w.shown >= SHOW_BYTES || s_use == GPU_QUEUE_COMPARE) show();
++    if (bytes > RING_BYTES / 4u) {
++        fprintf(stderr, "[GPU] a record of %u bytes does not fit the queue\n", bytes);
++        abort();
++    }
++    offset = (uint32_t)(w.at % RING_BYTES);
++    if (offset + bytes + sizeof(GpuRecord) > RING_BYTES) {     /* start again at the front */
++        uint32_t rest = RING_BYTES - offset;
++        if (w.at + rest > w.limit) {
++            wait_read(w.at + rest - RING_BYTES);
++            w.limit = LOAD64(&s_read) + RING_BYTES;
++        }
++        out = (GpuRecord *)(s_ring + offset);
++        out->op = GPU_OP_SKIP;
++        out->bytes = rest;
++        w.at += rest;
++        offset = 0;
++    }
++    if (w.at + bytes > w.limit) {
++        w.limit = LOAD64(&s_read) + RING_BYTES;
++        if (w.at + bytes > w.limit) {
++            wait_read(w.at + bytes - RING_BYTES);
++            w.limit = LOAD64(&s_read) + RING_BYTES;
++        }
++    }
++    out = (GpuRecord *)(s_ring + offset);
++    out->op = op;
++    out->bytes = bytes;
++    w.at += bytes;
++    return out->data;
++}
++
++void xbox_GpuSet32(size_t offset, uint32_t value)
++{
++    uint32_t *data = record(GPU_OP_PUT, 8);
++    data[0] = (uint32_t)offset;
++    data[1] = value;
++}
++
++void xbox_GpuPut(size_t offset, const void *source, size_t bytes)
++{
++    uint32_t *data = record(GPU_OP_PUT, 4u + (uint32_t)bytes);
++    data[0] = (uint32_t)offset;
++    memcpy(data + 1, source, bytes);
++}
++
++void xbox_GpuProgram(uint32_t slot, const uint32_t *words, uint32_t count)
++{
++    uint32_t *data = record(GPU_OP_PROGRAM, 8u + count * 16u);
++    data[0] = slot;
++    data[1] = count;
++    memcpy(data + 2, words, count * 16u);
++}
++
++void xbox_GpuDraw(uint32_t primitive, uint32_t first, uint32_t count)
++{
++    uint32_t *data = record(GPU_OP_DRAW, 12);
++    data[0] = primitive;
++    data[1] = first;
++    data[2] = count;
++}
++
++void xbox_GpuDrawIndexed(uint32_t primitive, const uint16_t *indices, uint32_t count)
++{
++    uint32_t *data = record(GPU_OP_DRAW_INDEXED, 8u + count * 2u);
++    data[0] = primitive;
++    data[1] = count;
++    memcpy(data + 2, indices, count * 2u);
++}
++
++void xbox_GpuDrawInline(uint32_t primitive, const void *vertices, uint32_t dwords)
++{
++    uint32_t *data = record(GPU_OP_DRAW_INLINE, 8u + dwords * 4u);
++    data[0] = primitive;
++    data[1] = dwords;
++    memcpy(data + 2, vertices, dwords * 4u);
++}
++
++void xbox_GpuDrawList(uint32_t address, uint32_t bytes)
++{
++    uint32_t *data = record(GPU_OP_DRAW_LIST, 8);
++    data[0] = address;
++    data[1] = bytes;
++}
++
++void xbox_GpuClear(uint32_t flags)  { record(GPU_OP_CLEAR, 4)[0] = flags; }
++void xbox_GpuMarker(uint32_t value) { record(GPU_OP_MARKER, 4)[0] = value; }
++
++void xbox_GpuCopy(uint32_t to, uint32_t to_pitch, uint32_t from, uint32_t from_pitch,
++                  uint32_t row_bytes, uint32_t rows)
++{
++    uint32_t *data = record(GPU_OP_COPY, 24);
++    data[0] = to;   data[1] = to_pitch;
++    data[2] = from; data[3] = from_pitch;
++    data[4] = row_bytes;
++    data[5] = rows;
++}
++
++void xbox_GpuPresent(void)
++{
++    record(GPU_OP_PRESENT, 0);
++    show();
++}
++
++uint32_t xbox_GpuFence(void)
++{
++    uint32_t serial = ++w.serial;
++    record(GPU_OP_FENCE, 4)[0] = serial;
++    return serial;
++}
++
++uint32_t xbox_GpuDone(void) { return LOAD32(&s_done); }
++
++void xbox_GpuWait(uint32_t serial)
++{
++    unsigned spins = 0;
++    if ((int32_t)(LOAD32(&s_done) - serial) >= 0) return;
++    show();
++    while ((int32_t)(LOAD32(&s_done) - serial) < 0) {
++        if (spins++ < 200) { YieldProcessor(); continue; }
++        STORE32(&s_writer_sleeps, 1);
++        FENCE();
++        if ((int32_t)(LOAD32(&s_done) - serial) < 0) WaitForSingleObject(s_less, 2);
++        STORE32(&s_writer_sleeps, 0);
++    }
++}
++
++/* ---- reader ---- */
++
++const GpuRecord *gpu_queue_next(int wait)
++{
++    static uint64_t seen;
++    const GpuRecord *next;
++    for (;;) {
++        if (r.at == seen) {
++            unsigned spins = 0;
++            while ((seen = LOAD64(&s_written)) == r.at) {
++                if (!wait) return NULL;
++                if (spins++ < 400) { YieldProcessor(); continue; }
++                STORE32(&s_reader_sleeps, 1);
++                FENCE();
++                if (LOAD64(&s_written) == r.at) WaitForSingleObject(s_more, 2);
++                STORE32(&s_reader_sleeps, 0);
++            }
++        }
++        next = (const GpuRecord *)(s_ring + (uint32_t)(r.at % RING_BYTES));
++        if (next->op != GPU_OP_SKIP) return next;
++        gpu_queue_took(next);
++    }
++}
++
++void gpu_queue_took(const GpuRecord *record)
++{
++    static uint64_t shown;
++    r.at += record->bytes;
++    /* Often enough that a waiting writer never waits long, not for every
++     * four-byte record. */
++    if (r.at - shown >= 64u * 1024u || LOAD32(&s_writer_sleeps)) {
++        shown = r.at;
++        STORE64(&s_read, r.at);
++        FENCE();
++        if (LOAD32(&s_writer_sleeps)) SetEvent(s_less);
++    }
++}
++
++void gpu_queue_reached(uint32_t serial)
++{
++    STORE32(&s_done, serial);
++    FENCE();
++    if (LOAD32(&s_writer_sleeps)) SetEvent(s_less);
++}
+diff --git a/src/kernel/gpu_queue.h b/src/kernel/gpu_queue.h
+new file mode 100644
+index 0000000..2e8bf95
+--- /dev/null
++++ b/src/kernel/gpu_queue.h
+@@ -0,0 +1,95 @@
++/*
++ * The host's graphics queue: what a title's native graphics library hands to
++ * the render thread.
++ *
++ * A title whose Direct3D library runs as recompiled code writes the graphics
++ * chip's command stream, and the kernel layer reads that stream back
++ * (nv2a_pb_scan.c, nv2a_pb_exec.c). A title that replaces the library with
++ * native functions uses this instead: state goes straight into the fields of
++ * GpuState (gpu_state.h), and a draw, a clear or a present is one record. There
++ * is no command encoding, no channel, no interrupt and no register behind it.
++ *
++ * One thread records, the render thread reads, in order. Vertices in buffers
++ * and textures stay where the title keeps them and are read when the draw is
++ * made, so a title must not change them before then: it waits on the serial it
++ * recorded after the last use (xbox_GpuFence, xbox_GpuWait).
++ *
++ * xbox_GpuStart picks one of two uses:
++ *   GPU_QUEUE_DRAW     the render thread is started and draws the queue.
++ *   GPU_QUEUE_COMPARE  the title still sends its commands to the chip as well;
++ *                      at every draw, clear and present those make, the queue
++ *                      is run up to its own next one and the two states are
++ *                      compared. Nothing is drawn from the queue.
++ */
++#ifndef XBOXRECOMP_GPU_QUEUE_H
++#define XBOXRECOMP_GPU_QUEUE_H
++
++#include <stddef.h>
++#include <stdint.h>
++#include "gpu_state.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum { GPU_QUEUE_OFF, GPU_QUEUE_DRAW, GPU_QUEUE_COMPARE };
++
++int  xbox_GpuStart(int use);
++int  xbox_GpuQueueUse(void);
++
++/* Where the bytes behind an address the title gives its graphics library are. */
++uint32_t xbox_GpuAddress(uint32_t physical);
++
++/* `bytes` (a multiple of 4) at `offset` in GpuState. */
++void xbox_GpuPut(size_t offset, const void *data, size_t bytes);
++void xbox_GpuSet32(size_t offset, uint32_t value);
++#define GPU_SET(field, value)       xbox_GpuSet32(offsetof(GpuState, field), (uint32_t)(value))
++#define GPU_PUT(field, data, bytes) xbox_GpuPut(offsetof(GpuState, field), (data), (bytes))
++
++/* `count` vertex program instructions (4 words each) from `slot` on. */
++void xbox_GpuProgram(uint32_t slot, const uint32_t *words, uint32_t count);
++
++/* Draws, with the primitive types of the chip and of Xbox Direct3D (1 points
++ * to 10 polygon). */
++void xbox_GpuDraw(uint32_t primitive, uint32_t first, uint32_t count);
++void xbox_GpuDrawIndexed(uint32_t primitive, const uint16_t *indices, uint32_t count);
++/* Vertices copied into the queue; the attributes set describe one of them. */
++void xbox_GpuDrawInline(uint32_t primitive, const void *vertices, uint32_t dwords);
++/* A list of draws the title has in memory, ready made: guest address, bytes. */
++void xbox_GpuDrawList(uint32_t address, uint32_t bytes);
++
++void xbox_GpuClear(uint32_t flags);
++void xbox_GpuMarker(uint32_t value);
++/* A copy between surfaces: guest addresses, bytes a row, rows. */
++void xbox_GpuCopy(uint32_t to, uint32_t to_pitch, uint32_t from, uint32_t from_pitch,
++                  uint32_t row_bytes, uint32_t rows);
++/* The frame is finished: show it. */
++void xbox_GpuPresent(void);
++
++/* A serial that xbox_GpuDone reaches when everything recorded so far has been
++ * drawn from. xbox_GpuWait returns at once if it already has. */
++uint32_t xbox_GpuFence(void);
++uint32_t xbox_GpuDone(void);
++void     xbox_GpuWait(uint32_t serial);
++/* Everything recorded so far may be read by the render thread now. */
++void xbox_GpuFlush(void);
++
++/* The reader's side (nv2a_pb_exec.c). */
++enum {
++    GPU_OP_SKIP, GPU_OP_PUT, GPU_OP_PROGRAM, GPU_OP_DRAW, GPU_OP_DRAW_INDEXED,
++    GPU_OP_DRAW_INLINE, GPU_OP_DRAW_LIST, GPU_OP_CLEAR, GPU_OP_MARKER,
++    GPU_OP_COPY, GPU_OP_PRESENT, GPU_OP_FENCE
++};
++typedef struct GpuRecord {
++    uint32_t op, bytes;                 /* bytes: all of it, header included */
++    uint32_t data[];
++} GpuRecord;
++const GpuRecord *gpu_queue_next(int wait);   /* NULL: nothing yet (or, waiting, asked to stop) */
++void gpu_queue_took(const GpuRecord *record);
++void gpu_queue_reached(uint32_t serial);
++void gpu_queue_run(void);                    /* the render thread, in nv2a_pb_exec.c */
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/src/kernel/gpu_queue_run.inl b/src/kernel/gpu_queue_run.inl
+new file mode 100644
+index 0000000..d93875b
+--- /dev/null
++++ b/src/kernel/gpu_queue_run.inl
+@@ -0,0 +1,469 @@
++/*
++ * The render thread's half of the graphics queue (gpu_queue.h), part of
++ * nv2a_pb_exec.c: it draws with that file's batch builder and surface code.
++ */
++
++/* One batch as the queue describes it. */
++typedef struct QueueBatch {
++    uint32_t prim;
++    uint32_t *idx;
++    uint32_t count, capacity;
++    const uint32_t *vertices;           /* its own vertices, or NULL: from the arrays */
++    uint32_t dwords;
++} QueueBatch;
++static QueueBatch s_batch;
++
++/* A ready-made list being gone through: one draw at a time. */
++static struct { uint32_t at, end; } s_list;
++
++static uint32_t *batch_room(uint32_t more)
++{
++    uint64_t need = (uint64_t)s_batch.count + more;
++    if (need > s_batch.capacity) {
++        uint32_t capacity = s_batch.capacity ? s_batch.capacity : 65536u;
++        uint32_t *grown;
++        while (capacity < need) capacity *= 2u;
++        grown = (uint32_t *)realloc(s_batch.idx, (size_t)capacity * sizeof *grown);
++        if (!grown) {
++            fprintf(stderr, "[GPU] no memory for %u indices\n", capacity);
++            fflush(stderr);
++            _Exit(EXIT_FAILURE);
++        }
++        s_batch.idx = grown;
++        s_batch.capacity = capacity;
++    }
++    return s_batch.idx + s_batch.count;
++}
++
++static void batch_range(uint32_t first, uint32_t count)
++{
++    uint32_t *out = batch_room(count), i;
++    for (i = 0; i < count; i++) out[i] = first + i;
++    s_batch.count += count;
++}
++
++static void batch_indices(const uint16_t *indices, uint32_t count)
++{
++    uint32_t *out = batch_room(count), i = 0;
++    const __m128i zero = _mm_setzero_si128();
++    for (; i + 8 <= count; i += 8) {
++        __m128i v = _mm_loadu_si128((const __m128i *)(indices + i));
++        _mm_storeu_si128((__m128i *)(out + i), _mm_unpacklo_epi16(v, zero));
++        _mm_storeu_si128((__m128i *)(out + i + 4), _mm_unpackhi_epi16(v, zero));
++    }
++    for (; i < count; i++) out[i] = indices[i];
++    s_batch.count += count;
++}
++
++/* The models' draw lists come ready made on the title's disc, in the form
++ * its own library stored them: packets of a header (how many words, which
++ * kind) and the words. Only draws are in them. 1: s_batch is the next one. */
++static int list_next(void)
++{
++    const uint8_t *memory = (const uint8_t *)xbox_GetMemoryOffset();
++    s_batch.prim = 0;
++    s_batch.count = 0;
++    s_batch.vertices = NULL;
++    while (s_list.at < s_list.end) {
++        uint32_t head = *(const uint32_t *)(memory + s_list.at);
++        uint32_t words = (head >> 18) & 0x7FFu, kind = head & 0x1FFCu, i;
++        const uint32_t *data = (const uint32_t *)(memory + s_list.at + 4u);
++        if ((head & 0xA0030003u) || s_list.at + 4u + words * 4u > s_list.end) {
++            static unsigned said;
++            if (said++ < 8)
++                fprintf(stderr, "[GPU] draw list: %08X at %08X is not one of its packets\n", head, s_list.at);
++            break;
++        }
++        s_list.at += 4u + words * 4u;
++        switch (kind) {
++        case NV097_SET_BEGIN_END:
++            if (!words) break;
++            if (data[0]) { s_batch.prim = data[0]; s_batch.count = 0; }
++            else if (s_batch.prim) return 1;
++            break;
++        case NV097_ARRAY_ELEMENT16: batch_indices((const uint16_t *)data, words * 2u); break;
++        case NV097_ARRAY_ELEMENT32: memcpy(batch_room(words), data, words * 4u); s_batch.count += words; break;
++        case NV097_DRAW_ARRAYS:
++            for (i = 0; i < words; i++) batch_range(data[i] & 0xFFFFFFu, (data[i] >> 24) + 1u);
++            break;
++        case 0x0100: case 0x1710: break;                       /* padding */
++        default: {
++            static unsigned said;
++            if (said++ < 16)
++                fprintf(stderr, "[GPU] draw list: packet %04X (%u words, first %08X) at %08X is not a draw\n",
++                        kind, words, words ? data[0] : 0u, s_list.at - 4u - words * 4u);
++            break;
++        }
++        }
++    }
++    s_list.at = s_list.end = 0;
++    return 0;
++}
++
++/* What a record does to the state; 0 for one that is an event of its own. */
++static int queue_state(GpuState *state, const GpuRecord *record)
++{
++    const uint32_t *data = record->data;
++    switch (record->op) {
++    case GPU_OP_PUT:
++        memcpy((uint8_t *)state + data[0], data + 1, record->bytes - sizeof *record - 4u);
++        return 1;
++    case GPU_OP_PROGRAM: {
++        uint32_t i;
++        memcpy(state->vp_program[data[0]], data + 2, data[1] * 16u);
++        for (i = 0; i < data[1]; i++) state->vp_valid[data[0] + i] = 15u;
++        state->vp_words += data[1] * 4u;
++        return 1;
++    }
++    case GPU_OP_FENCE: gpu_queue_reached(data[0]); return 1;
++    default: return 0;
++    }
++}
++
++/* s_batch from a draw's record. */
++static void queue_batch(const GpuRecord *record)
++{
++    const uint32_t *data = record->data;
++    s_batch.prim = data[0];
++    s_batch.count = 0;
++    s_batch.vertices = NULL;
++    if (record->op == GPU_OP_DRAW) batch_range(data[1], data[2]);
++    else if (record->op == GPU_OP_DRAW_INDEXED) batch_indices((const uint16_t *)(data + 2), data[1]);
++    else { s_batch.vertices = data + 2; s_batch.dwords = data[1]; }
++}
++
++/* Draw s_batch with s_gpu's state. */
++static void queue_draw(void)
++{
++    s_gpu.prim = s_batch.prim;
++    s_gpu.batch_array32_count = 0;
++    s_gpu.imm_count = 0;
++    s_gpu.idx_count = 0;
++    if (s_batch.vertices) {
++        s_gpu.inline_count = s_batch.dwords < NV_MAX_INLINE ? s_batch.dwords : NV_MAX_INLINE;
++        memcpy(s_gpu.inline_buf, s_batch.vertices, (size_t)s_gpu.inline_count * 4u);
++        draw_inline_array();
++        s_gpu.inline_count = 0;
++    } else {
++        uint32_t *own = s_gpu.idx, own_capacity = s_gpu.idx_capacity;
++        s_gpu.inline_count = 0;
++        s_gpu.idx = s_batch.idx;
++        s_gpu.idx_count = s_batch.count;
++        s_gpu.idx_capacity = s_batch.capacity;
++        draw_primitive();
++        s_gpu.idx = own;
++        s_gpu.idx_capacity = own_capacity;
++        s_gpu.idx_count = 0;
++    }
++    s_gpu.prim = 0;
++}
++
++uint32_t xbox_GpuAddress(uint32_t physical) { return dma_resolve(physical); }
++
++void gpu_queue_run(void)
++{
++    gpu_front_init();
++    for (;;) {
++        const GpuRecord *record = gpu_queue_next(1);
++        if (!record) return;
++        if (!queue_state(&s_gpu, record)) {
++            const uint32_t *data = record->data;
++            switch (record->op) {
++            case GPU_OP_DRAW: case GPU_OP_DRAW_INDEXED: case GPU_OP_DRAW_INLINE:
++                queue_batch(record);
++                queue_draw();
++                break;
++            case GPU_OP_DRAW_LIST:
++                s_list.at = data[0];
++                s_list.end = data[0] + data[1];
++                while (list_next()) queue_draw();
++                break;
++            case GPU_OP_CLEAR:   clear_surface(data[0]); break;
++            case GPU_OP_MARKER:  nv2a_gpu_host_marker(data[0]); break;
++            case GPU_OP_COPY:    surface_copy(data[0], data[1], data[2], data[3], data[4], data[5]); break;
++            case GPU_OP_PRESENT: present_frame(); break;
++            default: break;
++            }
++        }
++        gpu_queue_took(record);
++    }
++}
++
++/* ---- the comparison (GPU_QUEUE_COMPARE) ---- */
++
++/* The state as the queue has it; s_gpu is what the chip's commands made. */
++static GpuState *s_want;
++static uint64_t s_compared, s_differing;
++
++enum { FIELD_HEX, FIELD_FLOAT };
++typedef struct { const char *name; size_t offset, bytes; int kind; } CompareField;
++#define FH(f) { #f, offsetof(GpuState, f), sizeof ((GpuState *)0)->f, FIELD_HEX }
++#define FF(f) { #f, offsetof(GpuState, f), sizeof ((GpuState *)0)->f, FIELD_FLOAT }
++
++static const CompareField SURFACE_FIELDS[] = {
++    FH(color_offset), FH(depth_offset), FH(pitch), FH(depth_pitch), FH(format), FH(control0),
++    FH(clip_x), FH(clip_w), FH(clip_y), FH(clip_h),
++};
++static const CompareField CLEAR_FIELDS[] = {
++    FH(clear_color), FH(depth_clear), FH(clear_rect_x), FH(clear_rect_w), FH(clear_rect_y), FH(clear_rect_h),
++};
++static const CompareField DRAW_FIELDS[] = {
++    FH(window_clip_type), FH(window_clip_horizontal), FH(window_clip_vertical),
++    FH(shader_stage_program), FH(shader_clip_mode), FH(shader_other_stage_input), FH(shader_dot_mapping),
++    FF(shader_eye_vector), FH(combiners.control), FH(combiners.final_input),
++    FF(combiners.fog_color), FH(transform_execution_mode), FH(vp_start),
++    FH(shade_mode), FH(alpha_enable), FH(alpha_func), FH(alpha_ref), FH(shadow_func),
++    FH(depth_enable), FH(depth_func), FH(depth_mask), FH(zmin_max_control),
++    FF(depth_clip_min), FF(depth_clip_max), FH(fog_enable), FH(fog_mode), FF(fog_parameters),
++    FH(fog_gen_mode), FF(fog_plane), FH(stencil_enable), FH(stencil_func), FH(stencil_ref),
++    FH(stencil_read_mask), FH(stencil_write_mask), FH(stencil_fail), FH(stencil_depth_fail),
++    FH(stencil_pass), FH(cull_enable), FH(cull_face), FH(front_face), FH(polygon_front),
++    FH(polygon_back), FH(point_size), FH(polygon_offset_enable), FF(polygon_offset_scale),
++    FF(polygon_offset_bias), FH(blend_enable), FH(blend_sfactor), FH(blend_dfactor),
++    FH(blend_equation), FH(blend_constant), FH(color_mask),
++};
++static const CompareField FIXED_FIELDS[] = {
++    FH(lighting_enable), FH(specular_enable), FH(light_enable_mask), FH(color_material), FH(light_control),
++    FH(normalization_enable), FH(skin_mode), FH(texgen_view_model), FH(texgen), FH(texture_matrix_enable),
++};
++static const CompareField LIT_FIELDS[] = {
++    FF(material_alpha), FF(specular_power), FF(scene_ambient), FF(material_emission),
++};
++#undef FH
++#undef FF
++
++/* The first few of each field, and which draw. */
++static void compare_said(const char *what, uint32_t index, uint32_t chip, uint32_t queue, int kind)
++{
++    static struct { const char *what; uint32_t count; } seen[256];
++    static uint32_t seen_count;
++    uint32_t i;
++    float a, b;
++    for (i = 0; i < seen_count && seen[i].what != what; i++) {}
++    if (i == seen_count) {
++        if (seen_count == 256) return;
++        seen[seen_count++].what = what;
++    }
++    if (seen[i].count++ >= 6 && (seen[i].count & (seen[i].count - 1u))) return;
++    memcpy(&a, &chip, 4);
++    memcpy(&b, &queue, 4);
++    if (kind == FIELD_FLOAT)
++        fprintf(stderr, "[GPU-COMPARE] event %llu frame %u: %s[%u] chip %.9g queue %.9g (%u)\n",
++                (unsigned long long)s_compared, s_gpu.flips, what, index, a, b, seen[i].count);
++    else
++        fprintf(stderr, "[GPU-COMPARE] event %llu frame %u: %s[%u] chip %08X queue %08X (%u)\n",
++                (unsigned long long)s_compared, s_gpu.flips, what, index, chip, queue, seen[i].count);
++}
++
++/* The same but for how the two sides rounded. */
++static int compare_close(uint32_t a, uint32_t b)
++{
++    float x, y, size;
++    memcpy(&x, &a, 4);
++    memcpy(&y, &b, 4);
++    size = fabsf(x) > fabsf(y) ? fabsf(x) : fabsf(y);
++    return fabsf(x - y) <= size * 1e-4f + 1e-5f;
++}
++
++static int compare_words(const char *name, const void *chip, const void *queue, size_t bytes, int kind)
++{
++    const uint32_t *a = (const uint32_t *)chip, *b = (const uint32_t *)queue;
++    uint32_t i;
++    if (!memcmp(a, b, bytes)) return 0;
++    for (i = 0; i < bytes / 4u; i++)
++        if (a[i] != b[i] && !(kind == FIELD_FLOAT && compare_close(a[i], b[i]))) { compare_said(name, i, a[i], b[i], kind); return 1; }
++    return 0;
++}
++
++static int compare_fields(const CompareField *fields, size_t count)
++{
++    size_t i;
++    int wrong = 0;
++    for (i = 0; i < count; i++)
++        wrong |= compare_words(fields[i].name, (const uint8_t *)&s_gpu + fields[i].offset,
++                               (const uint8_t *)s_want + fields[i].offset, fields[i].bytes, fields[i].kind);
++    return wrong;
++}
++#define COMPARE(list) compare_fields(list, sizeof list / sizeof *list)
++
++/* Run the queue up to its next event, which should be of the kind `op` (any
++ * draw is GPU_OP_DRAW). 1: it is, and *out is its record, still in the queue
++ * unless a list made it. */
++static int compare_advance(uint32_t op, const GpuRecord **out)
++{
++    static unsigned missing, order;
++    if (!s_want) {
++        s_want = (GpuState *)calloc(1, sizeof *s_want);
++        if (!s_want) { fprintf(stderr, "[GPU] no memory to compare\n"); _Exit(EXIT_FAILURE); }
++        s_want->blend_equation = 0x8006; s_want->color_mask = 0x01010101u;
++        s_want->cull_face = 0x405; s_want->front_face = 0x900;
++        s_want->polygon_front = s_want->polygon_back = 0x1B02;
++        s_want->point_size = 8; s_want->specular_power = 1.0f;
++    }
++    *out = NULL;
++    for (;;) {
++        const GpuRecord *record;
++        uint32_t kind;
++        if (s_list.end) {
++            if (list_next()) { if (op == GPU_OP_DRAW) return 1; continue; }
++        }
++        record = gpu_queue_next(0);
++        if (!record) {
++            if (missing++ < 16)
++                fprintf(stderr, "[GPU-COMPARE] event %llu frame %u: the queue has nothing for the chip's %s\n",
++                        (unsigned long long)s_compared, s_gpu.flips,
++                        op == GPU_OP_DRAW ? "draw" : op == GPU_OP_CLEAR ? "clear" : "present");
++            return 0;
++        }
++        if (queue_state(s_want, record) || record->op == GPU_OP_MARKER || record->op == GPU_OP_COPY) {
++            gpu_queue_took(record);
++            continue;
++        }
++        if (record->op == GPU_OP_DRAW_LIST) {
++            s_list.at = record->data[0];
++            s_list.end = record->data[0] + record->data[1];
++            gpu_queue_took(record);
++            continue;
++        }
++        kind = record->op == GPU_OP_DRAW_INDEXED || record->op == GPU_OP_DRAW_INLINE ? GPU_OP_DRAW : record->op;
++        if (kind == op) { *out = record; return 1; }
++        if (order++ < 32)
++            fprintf(stderr, "[GPU-COMPARE] event %llu frame %u: the chip has %u, the queue %u\n",
++                    (unsigned long long)s_compared, s_gpu.flips, op, kind);
++        gpu_queue_took(record);
++    }
++}
++
++static void compare_finish(const GpuRecord *record, int wrong)
++{
++    if (record) gpu_queue_took(record);
++    s_compared++;
++    s_differing += wrong != 0;
++    if ((s_compared & 0x3FFFu) == 0)
++        fprintf(stderr, "[GPU-COMPARE] %llu events, %llu differing, frame %u\n",
++                (unsigned long long)s_compared, (unsigned long long)s_differing, s_gpu.flips);
++}
++
++static void compare_draw(void)
++{
++    const GpuRecord *record;
++    uint32_t i, stage, stages;
++    int wrong = 0;
++    if (!compare_advance(GPU_OP_DRAW, &record)) { compare_finish(NULL, 1); return; }
++    if (record) queue_batch(record);
++    if (s_batch.prim != s_gpu.prim) { compare_said("primitive", 0, s_gpu.prim, s_batch.prim, FIELD_HEX); wrong = 1; }
++    if ((s_batch.vertices != NULL) != (s_gpu.inline_active != 0)) {
++        compare_said("inline", 0, s_gpu.inline_active, s_batch.vertices != NULL, FIELD_HEX);
++        wrong = 1;
++    } else if (s_batch.vertices) {
++        if (s_batch.dwords != s_gpu.inline_count) {
++            compare_said("inline words", 0, s_gpu.inline_count, s_batch.dwords, FIELD_HEX);
++            wrong = 1;
++        } else wrong |= compare_words("inline data", s_gpu.inline_buf, s_batch.vertices, (size_t)s_batch.dwords * 4u, FIELD_HEX);
++    } else if (s_batch.count != s_gpu.idx_count) {
++        compare_said("index count", 0, s_gpu.idx_count, s_batch.count, FIELD_HEX);
++        wrong = 1;
++    } else wrong |= compare_words("indices", s_gpu.idx, s_batch.idx, (size_t)s_batch.count * 4u, FIELD_HEX);
++    for (i = 0; i < NV_VERTEX_ATTRS; i++) {
++        const VertexAttr *a = &s_gpu.attr[i], *b = &s_want->attr[i];
++        if (a->size != b->size) { compare_said("array size", i, a->size, b->size, FIELD_HEX); wrong = 1; }
++        if (!a->size) continue;
++        if (a->type != b->type) { compare_said("array type", i, a->type, b->type, FIELD_HEX); wrong = 1; }
++        if (s_gpu.inline_active) continue;
++        if (a->offset != b->offset) { compare_said("array address", i, a->offset, b->offset, FIELD_HEX); wrong = 1; }
++        if (a->stride != b->stride) { compare_said("array stride", i, a->stride, b->stride, FIELD_HEX); wrong = 1; }
++    }
++    if (s_gpu.uniform_valid != s_want->uniform_valid) {
++        compare_said("constant attributes", 0, s_gpu.uniform_valid, s_want->uniform_valid, FIELD_HEX);
++        wrong = 1;
++    }
++    for (i = 0; i < NV_VERTEX_ATTRS; i++)
++        if (s_gpu.uniform_valid & s_want->uniform_valid & (1u << i))
++            wrong |= compare_words("constant attribute", s_gpu.uniform_attr[i], s_want->uniform_attr[i], 16, FIELD_FLOAT);
++    wrong |= COMPARE(SURFACE_FIELDS) | COMPARE(DRAW_FIELDS);
++    stages = s_gpu.combiners.control & 15u;
++    for (i = 0; i < stages && i < 8; i++) {
++        wrong |= compare_words("combiner rgb in", &s_gpu.combiners.rgb_input[i], &s_want->combiners.rgb_input[i], 4, FIELD_HEX);
++        wrong |= compare_words("combiner rgb out", &s_gpu.combiners.rgb_output[i], &s_want->combiners.rgb_output[i], 4, FIELD_HEX);
++        wrong |= compare_words("combiner alpha in", &s_gpu.combiners.alpha_input[i], &s_want->combiners.alpha_input[i], 4, FIELD_HEX);
++        wrong |= compare_words("combiner alpha out", &s_gpu.combiners.alpha_output[i], &s_want->combiners.alpha_output[i], 4, FIELD_HEX);
++        wrong |= compare_words("combiner constants", s_gpu.combiners.factors[i], s_want->combiners.factors[i], 32, FIELD_FLOAT);
++    }
++    wrong |= compare_words("final constants", s_gpu.combiners.factors[8], s_want->combiners.factors[8], 32, FIELD_FLOAT);
++    for (stage = 0; stage < 4; stage++) {
++        const Texture *a = stage ? &s_gpu.extra_tex[stage - 1] : &s_gpu.tex;
++        const Texture *b = stage ? &s_want->extra_tex[stage - 1] : &s_want->tex;
++        static const struct { const char *name; size_t offset; } T[] = {
++#define T1(f) { "texture " #f, offsetof(Texture, f) }
++            T1(control0), T1(offset), T1(raw_format), T1(width), T1(height), T1(addr_u), T1(addr_v), T1(addr_w),
++            T1(filter), T1(border_color), T1(color_key), T1(valid),
++#undef T1
++        };
++        if (!((s_gpu.shader_stage_program >> (stage * 5)) & 31u)) continue;
++        for (i = 0; i < sizeof T / sizeof *T; i++) {
++            uint32_t x, y;
++            memcpy(&x, (const uint8_t *)a + T[i].offset, 4);
++            memcpy(&y, (const uint8_t *)b + T[i].offset, 4);
++            if (x != y) { compare_said(T[i].name, stage, x, y, FIELD_HEX); wrong = 1; }
++            if (!i && !(x & 0x40000000u)) break;                   /* the stage is off */
++        }
++        if (!tex_size_from_format(a->color) && a->pitch != b->pitch) {
++            compare_said("texture pitch", stage, a->pitch, b->pitch, FIELD_HEX);
++            wrong = 1;
++        }
++        wrong |= compare_words("texture bump", a->bump_matrix, b->bump_matrix, 24, FIELD_FLOAT);
++    }
++    if ((s_gpu.transform_execution_mode & 3u) == 2u) {
++        uint32_t slot;
++        for (slot = s_gpu.vp_start; slot < 136; slot++) {
++            if (compare_words("vertex program", s_gpu.vp_program[slot], s_want->vp_program[slot], 16, FIELD_HEX)) { wrong = 1; break; }
++            if (s_gpu.vp_program[slot][3] & 1u) break;
++        }
++        for (i = 0; i < 192; i++)
++            if (memcmp(s_gpu.vp_constants[i], s_want->vp_constants[i], 16)) {
++                static const char *const component[4] = {"constant x", "constant y", "constant z", "constant w"};
++                uint32_t c, differs = 0;
++                for (c = 0; c < 4; c++) {
++                    uint32_t x, y;
++                    memcpy(&x, &s_gpu.vp_constants[i][c], 4);
++                    memcpy(&y, &s_want->vp_constants[i][c], 4);
++                    if (x != y && !compare_close(x, y)) { compare_said(component[c], i, x, y, FIELD_FLOAT); differs = 1; break; }
++                }
++                if (!differs) continue;
++                wrong = 1;
++                break;
++            }
++    } else {
++        wrong |= COMPARE(FIXED_FIELDS);
++        wrong |= compare_words("fixed constants", s_gpu.vp_constants, s_want->vp_constants, 60 * 16, FIELD_FLOAT);
++        if (s_gpu.lighting_enable) {
++            wrong |= COMPARE(LIT_FIELDS);
++            for (i = 0; i < 8; i++) {
++                if (!((s_gpu.light_enable_mask >> (i * 2)) & 3u)) continue;
++#define L1(f, n) wrong |= compare_words(#f, s_gpu.f[i], s_want->f[i], (n) * 4, FIELD_FLOAT)
++                L1(light_ambient, 3); L1(light_diffuse, 3); L1(light_specular, 3);
++                L1(light_local_position, 4); L1(light_local_attenuation, 3);
++                L1(light_infinite_direction, 3); L1(light_infinite_half_vector, 3); L1(light_spot_direction, 4);
++#undef L1
++            }
++        }
++    }
++    compare_finish(record, wrong);
++}
++
++static void compare_clear(uint32_t flags)
++{
++    const GpuRecord *record;
++    int wrong = 0;
++    if (!compare_advance(GPU_OP_CLEAR, &record)) { compare_finish(NULL, 1); return; }
++    if (record->data[0] != flags) { compare_said("clear flags", 0, flags, record->data[0], FIELD_HEX); wrong = 1; }
++    wrong |= COMPARE(SURFACE_FIELDS) | COMPARE(CLEAR_FIELDS);
++    compare_finish(record, wrong);
++}
++
++static void compare_present(void)
++{
++    const GpuRecord *record;
++    int found = compare_advance(GPU_OP_PRESENT, &record);
++    compare_finish(found ? record : NULL, !found);
++}
+diff --git a/src/kernel/gpu_state.h b/src/kernel/gpu_state.h
+new file mode 100644
+index 0000000..a9f3c26
+--- /dev/null
++++ b/src/kernel/gpu_state.h
+@@ -0,0 +1,184 @@
++/*
++ * The state a batch is drawn with, and the batch itself.
++ *
++ * One structure, two ways to fill it: the pushbuffer decoder (nv2a_pb_exec.c)
++ * for a title that writes the graphics chip's commands, and the host queue
++ * (gpu_queue.h) for one whose graphics library is native code and that never
++ * writes any. What draws from it is the same for both.
++ */
++#ifndef XBOXRECOMP_GPU_STATE_H
++#define XBOXRECOMP_GPU_STATE_H
++
++#include <stdint.h>
++#include "../d3d/nv2a_shader_cpu.h"
++
++/* One immediate vertex, as this file packs it for the shared draw path:
++ * position float4, diffuse D3DCOLOR, texcoord0 float2. */
++#define IMM_VERTEX_DWORDS 7
++
++/* One vertex attribute stream, as the title describes it. Attribute 0 is
++ * position; the rest are colours, texture coordinates and so on. */
++typedef struct VertexAttr {
++    uint32_t offset;      /* guest address of element 0 */
++    uint32_t type;        /* NV097 data type nibble */
++    uint32_t size;        /* components per element */
++    uint32_t stride;      /* bytes between elements */
++} VertexAttr;
++
++#define NV_VERTEX_ATTRS 16
++#define NV_VERTEX_CACHE_SIZE 4096
++/* Dwords of INLINE_ARRAY per batch. The NV2A has no such limit: at 4096 a
++ * batch of particle quads stopped at 682 vertices and the rest were dropped
++ * unseen -- Turok's blood splats, which Keep decals lets pile up, vanished
++ * by where the camera looked. 1 MB holds 43690 such vertices, within the
++ * backend's NV2A_GPU_MAX_VERTICES. */
++#define NV_MAX_INLINE   (1u << 18)
++#define NV_MAX_IMMEDIATE 4096          /* dwords of immediate-mode vertices per batch */
++
++/* Texture stage 0, decoded from what the title programmed.
++ *
++ * Only stage 0: it is the only one the dashboard configures, and a stage
++ * nothing writes to is a stage nothing can be sampled from. The rest arrive
++ * as unhandled methods and are counted as such, which is how the next title
++ * that needs them will say so. */
++typedef struct {
++    uint32_t offset;                    /* resolved guest address of texel (0,0) */
++    uint32_t raw_offset;                /* address as written by the pushbuffer */
++    uint32_t width, height;             /* from IMAGE_RECT               */
++    uint32_t pitch;                     /* bytes per row, from CONTROL1  */
++    uint32_t color;                     /* NV097 colour-format code      */
++    uint32_t raw_format;
++    uint32_t addr_u, addr_v;            /* wrap mode per axis            */
++    uint32_t addr_w, filter, control0, control0_valid, border_color;
++    uint32_t color_key;
++    float bump_matrix[4], bump_scale, bump_offset;
++    int      valid;
++} Texture;
++
++typedef struct GpuState {
++    VertexAttr attr[NV_VERTEX_ATTRS];
++    float uniform_attr[NV_VERTEX_ATTRS][4];
++    uint32_t uniform_valid;
++    uint32_t   prim;                    /* SET_BEGIN_END parameter, 0 = ended */
++    uint32_t   *idx;
++    uint32_t   idx_count, idx_capacity, max_index_count;
++    uint32_t   batch_array32_count;
++    uint64_t   array16_indices, array32_indices, draw_array_indices, wide_indices;
++    uint64_t   native_array32_batches;
++    /* INLINE_ARRAY payload: vertices written straight into the pushbuffer
++     * instead of into a buffer the title points at. Same vertex format, a
++     * different place to read them from. */
++    uint32_t   inline_buf[NV_MAX_INLINE];
++    uint32_t   inline_count;
++    /* Current values of the immediate-mode attributes, and how many complete
++     * vertices they have produced in this batch. */
++    float      imm_pos[4];
++    uint32_t   imm_diffuse;
++    float      imm_tex[2];
++    uint32_t   imm_count;
++    float      imm_attributes[NV_MAX_IMMEDIATE / IMM_VERTEX_DWORDS][NV_VERTEX_ATTRS][4];
++    int        immediate_active;
++    int        inline_active;
++    uint32_t   draws, verts, nonzero_draws;
++    float      min_x, max_x, min_y, max_y;
++    uint32_t color_offset, color_base, pitch, format;
++    /* The surface the last batch actually drew into. A double-buffered title
++     * has already pointed color_offset at the next buffer and cleared it by
++     * the time the flip arrives, so dumping the current one dumps the frame
++     * that has not been drawn yet -- which is how a correctly rendered
++     * sequence came out as 12 black BMPs. */
++    uint32_t drawn_offset;
++    /* The pitch and height of that surface when it was drawn. By the flip the
++     * title has usually set up the next frame's surface, and its pitch is not
++     * this one's: Turok draws its 1280x480 scene, resolves it into the
++     * 640x480 display buffer, then rebinds the scene surface before
++     * FLIP_STALL. Presenting the display buffer at the scene's 5120-byte
++     * pitch showed its top half doubled with alternate rows garbled. */
++    uint32_t drawn_pitch, drawn_height;
++    uint64_t pixels;
++    uint32_t pixel_max;   /* brightest value any pixel write carried */
++    uint32_t clip_x, clip_w, clip_y, clip_h;
++    uint32_t window_clip_valid, window_clip_type;
++    uint32_t window_clip_horizontal[8], window_clip_vertical[8];
++    uint32_t clear_color;
++    /* Clear rectangle (SET_CLEAR_RECT_*): the region CLEAR_SURFACE is meant to
++     * touch. Recorded, not applied -- the software clear uses the surface clip,
++     * which the title sets to the same region when it matters.
++     * ponytail: honour clear_rect_* here if a title is ever seen clearing a
++     * sub-region it expects the rest of the surface to survive. */
++    uint32_t clear_rect_x, clear_rect_w, clear_rect_y, clear_rect_h;
++    /* Benign render state captured so it is classified rather than counted.
++     * The software rasteriser does not act on any of it. */
++    uint32_t anti_alias_control, swath_width, stipple_enable, occlude_zstencil_en;
++    uint32_t point_params_enable, point_smooth_enable, dither_enable;
++    uint32_t transform_cxt_write_en;
++    uint32_t clears, unhandled_total;
++    /* A flush is a full GPU->CPU readback, so which guest event drives it says
++     * where to make it cheaper. See nv2a_pb_exec_report. */
++    uint32_t flush_flip, flush_semaphore, flush_wait_idle, flush_fence,
++             flush_clear, flush_raster, flush_report, flush_present;
++    uint32_t semaphore_context, semaphore_offset;
++    uint32_t report_context;
++    uint64_t report_timestamp;
++    uint32_t flip_read, flip_write, flip_modulo, flips;
++    uint32_t tris_drawn, tris_skipped_offscreen, batches_untransformed;
++    /* Why a batch came out flat. "Untextured" has two causes that look
++     * identical on screen and want opposite fixes: the batch carried no
++     * texture coordinates, or it did and the stage was not usable. */
++    uint32_t batches_textured, batches_no_uv, batches_no_tex;
++    uint32_t blend_enable, blend_sfactor, blend_dfactor;
++    uint32_t blend_equation, blend_constant, color_mask;
++    uint32_t combiner_control, shader_stage_program, transform_execution_mode;
++    uint32_t shader_clip_mode, shader_other_stage_input;
++    uint32_t shader_dot_mapping;
++    float shader_eye_vector[3];
++    uint32_t shader_eye_vector_valid;
++    uint32_t vp_program[136][4], vp_valid[136];
++    float vp_constants[192][4], viewport_offset[4], viewport_scale[4];
++    uint32_t vp_load, vp_start, constant_load, vp_words, constant_words;
++    Nv2aCpuCombiners combiners;
++    uint32_t shade_mode, alpha_enable, alpha_func, alpha_ref;
++    uint32_t shadow_func;          /* SET_SHADOW_DEPTH_FUNC, for shadow-map stages */
++    uint32_t depth_offset, depth_pitch, depth_clear, depth_enable, depth_func, depth_mask, control0;
++    uint32_t zmin_max_control, depth_range_valid;
++    float depth_clip_min, depth_clip_max;
++    uint32_t fog_enable, fog_mode;
++    float fog_parameters[3];
++    uint32_t fog_gen_mode;
++    float fog_plane[4];
++    uint32_t stencil_enable, stencil_func, stencil_ref, stencil_read_mask, stencil_write_mask;
++    uint32_t stencil_fail, stencil_depth_fail, stencil_pass;
++    uint32_t cull_enable, cull_face, front_face, polygon_front, polygon_back, point_size;
++    uint32_t polygon_offset_enable;
++    float polygon_offset_scale, polygon_offset_bias;
++    uint32_t depth_rejected, depth_written;
++    /* Fixed-function lighting. Only consulted when transform_execution_mode
++     * selects the fixed-function transform (not a vertex program); vertex
++     * programs light via microcode instead. */
++    uint32_t lighting_enable, specular_enable, light_enable_mask, color_material, light_control;
++    uint32_t normalization_enable, skin_mode, texgen_view_model;
++    uint32_t texgen[4][4], texture_matrix_enable[4];
++    float material_alpha, specular_power;
++    float specular_params[6];
++    float scene_ambient[4], material_emission[4];
++    float light_ambient[8][4], light_diffuse[8][4], light_specular[8][4];
++    float light_local_position[8][4];    /* xyz = position, w = range */
++    float light_local_attenuation[8][4]; /* xyz = constant/linear/quadratic coefficients */
++    float light_infinite_direction[8][4];
++    float light_infinite_half_vector[8][4];
++    float light_spot_direction[8][4];    /* xyz = direction, w = spot cone parameter */
++    uint32_t shader_vertices, shader_failures, shader_pixels;
++    uint32_t composite_valid;
++    float transform_data[4];
++    uint32_t state_shader_runs, state_shader_failures;
++    double raster_seconds;
++    uint64_t gpu_attribute_fetches, gpu_attribute_skips, gpu_zero_bytes_saved;
++    uint64_t gpu_memset_bytes, gpu_unique_vertices;
++    double gpu_prepare_seconds, gpu_submit_seconds;
++    uint32_t gpu_batches, cpu_batches;
++    int combiners_configured;
++    Texture extra_tex[3];
++    Texture  tex;
++} GpuState;
++
++#endif
 diff --git a/src/kernel/kernel.h b/src/kernel/kernel.h
 index 9f71e6b..91741ed 100644
 --- a/src/kernel/kernel.h
@@ -24604,7 +25667,7 @@ index 9f71e6b..91741ed 100644
  int     xbox_IrqlEnterInterrupt(int level);     /* around host-run ISRs and DPCs */
  void    xbox_IrqlLeaveInterrupt(int saved);
 diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
-index 2f6660a..cab7ab3 100644
+index 2f6660a..f67ccb9 100644
 --- a/src/kernel/kernel_bridge.c
 +++ b/src/kernel/kernel_bridge.c
 @@ -382,12 +382,16 @@ static BOOL CALLBACK kernel_audio_guard_init(PINIT_ONCE once, PVOID parameter,
@@ -24683,7 +25746,7 @@ index 2f6660a..cab7ab3 100644
      /* g_eax is whatever the routine returned, which is this call's result. */
  }
  
-@@ -2366,33 +2387,139 @@ static int kernel_raise_interrupt(uint32_t vector)
+@@ -2366,33 +2387,169 @@ static int kernel_raise_interrupt(uint32_t vector)
   * the mode AvSetDisplayMode was given, which is recorded a few files away.
   */
  #define XBOX_NV2A_REG_BASE     0xFD000000u
@@ -24778,6 +25841,32 @@ index 2f6660a..cab7ab3 100644
 +        InterlockedExchange(&g_vblank_rate_request, (LONG)(hz * 1000.0 + 0.5));
 +}
 +
++/* The routine a title's native graphics library wants at every blank, instead
++ * of the chip's interrupt: there is no chip then, no registers to say what
++ * happened and no ISR or DPC to read them. It runs where the DPC would, on the
++ * timer thread with its guest stack, at DISPATCH_LEVEL. */
++static void (*volatile s_vblank_routine)(void);
++static volatile LONG s_vblank_waiting;
++
++static int kernel_start_timer(void);
++
++int xbox_SetVblankRoutine(void (*routine)(void))
++{
++    s_vblank_routine = routine;
++    return kernel_start_timer();
++}
++
++static void kernel_vblank_routine(void)
++{
++    void (*routine)(void) = s_vblank_routine;
++    int irql;
++    if (!InterlockedExchange(&s_vblank_waiting, 0) || !routine)
++        return;
++    irql = xbox_IrqlEnterInterrupt(2);
++    routine();
++    xbox_IrqlLeaveInterrupt(irql);
++}
++
  static void kernel_vblank_tick(void)
  {
      static int enabled = -1;
@@ -24828,6 +25917,10 @@ index 2f6660a..cab7ab3 100644
 +    g_vblank_last_raised = now.QuadPart;
 +    InterlockedIncrement(&g_vblank_count);
  
++    if (s_vblank_routine) {
++        InterlockedExchange(&s_vblank_waiting, 1);   /* one, like a queued DPC */
++        return;
++    }
      if (!xbox_GetConnectedInterrupt(NV2A_VECTOR))
          return;
  
@@ -24837,7 +25930,7 @@ index 2f6660a..cab7ab3 100644
  
      {
          static unsigned n;
-@@ -2910,12 +3037,26 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
+@@ -2910,12 +3067,27 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
          long long now;
          int i;
  
@@ -24861,10 +25954,11 @@ index 2f6660a..cab7ab3 100644
 +        /* And not alongside the audio ISR (which only try-enters this): DirectSound's DPC
 +         * and ISR edit the same voice lists, which one CPU never interleaves. */
 +        xbox_GuestAudioGuardEnter();
++        kernel_vblank_routine();
          kernel_drain_dpcs();   /* deferred work, before due timers */
          now = (long long)GetTickCount64();
  
-@@ -2949,6 +3090,8 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
+@@ -2949,6 +3121,8 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
                  }
              }
          }
@@ -24873,7 +25967,7 @@ index 2f6660a..cab7ab3 100644
      }
  }
  
-@@ -3184,20 +3327,61 @@ static void bridge_write_iostatus(uint32_t ios_va, NTSTATUS status, uint32_t inf
+@@ -3184,20 +3358,61 @@ static void bridge_write_iostatus(uint32_t ios_va, NTSTATUS status, uint32_t inf
  #define BRIDGE_HANDLE_MASK 0x00FFFFFFu
  #define BRIDGE_HANDLE_MAX  16384
  static HANDLE s_handle_table[BRIDGE_HANDLE_MAX];
@@ -24946,7 +26040,7 @@ index 2f6660a..cab7ab3 100644
  }
  
  /* Store a native HANDLE into a 32-bit Xbox memory slot (as a token). */
-@@ -3211,10 +3395,8 @@ static void bridge_write_handle(uint32_t handle_va, HANDLE h)
+@@ -3211,10 +3426,8 @@ static void bridge_write_handle(uint32_t handle_va, HANDLE h)
  static HANDLE bridge_read_handle(uint32_t va)
  {
      uint32_t token = BRIDGE_MEM32(va);
@@ -24959,7 +26053,7 @@ index 2f6660a..cab7ab3 100644
      /* Untagged value: synthetic/dummy handle -- pass through unchanged. */
      return (HANDLE)(uintptr_t)token;
  }
-@@ -3234,10 +3416,8 @@ static HANDLE bridge_read_handle(uint32_t va)
+@@ -3234,10 +3447,8 @@ static HANDLE bridge_read_handle(uint32_t va)
   * which surfaced as "couldn't open or create saved game file". */
  static HANDLE bridge_resolve_handle(uint32_t token)
  {
@@ -24972,7 +26066,7 @@ index 2f6660a..cab7ab3 100644
      /* Pseudo-handles (NtCurrentProcess() = -1, NtCurrentThread() = -2) are
       * negative. Zero-extending them on a 64-bit host yields 0x00000000FFFFFFFE,
       * which Win32 rejects: X-Men Legends' CRT duplicates NtCurrentThread()
-@@ -3250,14 +3430,8 @@ static HANDLE bridge_resolve_handle(uint32_t token)
+@@ -3250,14 +3461,8 @@ static HANDLE bridge_resolve_handle(uint32_t token)
  
  static HANDLE bridge_take_handle(uint32_t token)
  {
@@ -24989,7 +26083,7 @@ index 2f6660a..cab7ab3 100644
      return NULL;   /* untagged -> not a table handle, do not close */
  }
  
-@@ -3784,6 +3958,25 @@ static int bridge_async_io_enabled(void)
+@@ -3784,6 +3989,25 @@ static int bridge_async_io_enabled(void)
      return on;
  }
  
@@ -25015,7 +26109,7 @@ index 2f6660a..cab7ab3 100644
  /* ── NtReadFile (ordinal 219, 8 args = 32 bytes) ──────── */
  static void bridge_NtReadFile(void)
  {
-@@ -3807,13 +4000,32 @@ static void bridge_NtReadFile(void)
+@@ -3807,13 +4031,32 @@ static void bridge_NtReadFile(void)
          off.HighPart = (LONG)BRIDGE_MEM32(offset_va + 4);
          poff = &off;
      }
@@ -25052,7 +26146,7 @@ index 2f6660a..cab7ab3 100644
          const uint8_t *p = (const uint8_t *)XBOX_TO_NATIVE(buffer_va);
          uint32_t got = (uint32_t)ios.Information;
          /* The offset matters as much as the length. A title streaming a pack
-@@ -5485,14 +5697,15 @@ static void bridge_RtlUnicodeStringToAnsiString(void)
+@@ -5485,14 +5728,15 @@ static void bridge_RtlUnicodeStringToAnsiString(void)
   * Xbox NtDuplicateObject has one process, and the handle table is ours: a
   * by-value source token in, a 4-byte guest slot for the duplicated target.
   * The source resolves through the table, DuplicateHandle produces a real
@@ -25073,7 +26167,7 @@ index 2f6660a..cab7ab3 100644
      HANDLE dup = NULL;
      DWORD opts = 0;
  
-@@ -5500,6 +5713,10 @@ static void bridge_NtDuplicateObject(void)
+@@ -5500,6 +5744,10 @@ static void bridge_NtDuplicateObject(void)
          g_eax = 0xC000000Du;   /* STATUS_INVALID_PARAMETER */
          return;
      }
@@ -25084,7 +26178,7 @@ index 2f6660a..cab7ab3 100644
      if (STACK_ARG(2) & 0x1) opts |= DUPLICATE_CLOSE_SOURCE;
      if (STACK_ARG(2) & 0x2) opts |= DUPLICATE_SAME_ACCESS;
  
-@@ -5515,7 +5732,23 @@ static void bridge_NtDuplicateObject(void)
+@@ -5515,7 +5763,23 @@ static void bridge_NtDuplicateObject(void)
          g_eax = 0xC0000001u;   /* STATUS_UNSUCCESSFUL */
          return;
      }
@@ -25109,7 +26203,7 @@ index 2f6660a..cab7ab3 100644
      g_eax = 0;
  }
  
-@@ -9849,10 +10082,15 @@ static void kernel_thunk_dispatch_body(void)
+@@ -9849,10 +10113,15 @@ static void kernel_thunk_dispatch_body(void)
      }
  
      {
@@ -32635,10 +33729,10 @@ index 0000000..bfb7176
 +}  /* namespace gfx */
 diff --git a/src/kernel/nv2a_gpu.cpp b/src/kernel/nv2a_gpu.cpp
 new file mode 100644
-index 0000000..db63ea8
+index 0000000..04234fe
 --- /dev/null
 +++ b/src/kernel/nv2a_gpu.cpp
-@@ -0,0 +1,8495 @@
+@@ -0,0 +1,8528 @@
 +#include "nv2a_gpu.h"
 +#include <d3d11.h>
 +#include <d3d11_1.h>
@@ -36148,10 +37242,14 @@ index 0000000..db63ea8
 + * pushbuffer: the executor ran the cleared words as commands, skipped to PUT
 + * past fence releases, and the game waited on them forever.
 + *
-+ * So a dirty surface not used for two frames whose guest RAM no longer holds
-+ * what was last published there belongs to someone else now: forget its GPU
-+ * content (the next use uploads RAM) rather than publish it. A live target is
-+ * used every frame and never reaches the comparison.
++ * So a dirty surface not used this frame whose guest RAM no longer holds what
++ * was last published there belongs to someone else now: forget its GPU content
++ * (the next use uploads RAM) rather than publish it. The last frame's count
++ * too: a level change frees the old level's targets and fills their memory
++ * between one flip and the next, and the new level's first texture upload from
++ * there published the old picture over it. Turok Evolution's heat-haze copy of
++ * the level before replaced a texture's record that way, some 17 levels into a
++ * run: junk texture pointers, then a crash in the title's heap.
 + *
 + * A target never published has no snapshot, and used to be published blind.
 + * Turok Evolution's 256x256 heat-haze copy is one: drawn and sampled on the
@@ -36163,7 +37261,7 @@ index 0000000..db63ea8
 +template<typename SurfaceType>
 +static bool abandoned_surface(SurfaceType &surface, uint32_t bytes)
 +{
-+    if (!surface.dirty || surface_frame_serial - surface.used_frame < 2) return false;
++    if (!surface.dirty || surface_frame_serial == surface.used_frame) return false;
 +    bool reused = false;
 +    if (surface.snapshot_valid) {
 +        size_t row_bytes = (size_t)surface.width * bytes;
@@ -39912,13 +41010,15 @@ index 0000000..db63ea8
 + * also records its pixels' distance (w), the nearest kept, and how solid it
 + * is there, built up layer over layer, in a target of its own;
 + * while the second goes, a particle's pixels behind that by more than a few
-+ * percent fade (NV_SEE_THROUGH in the shader). The title draws the first part
++ * percent fade (NV_SEE_THROUGH in the shader). What the mist and falls put over
++ * the picture, and how much of it they let through, is kept too (tint), so a
++ * particle behind them can be blended as if they had come after it. The title draws the first part
 + * twice, its water taken the first time and the rest the second (only). */
 +static struct {
 +    int window;      /* 1: the see-through world drawing; 2: the particles after it */
 +    int only;        /* 1: only its water is drawn now; 2: only the rest; 0: all */
 +    bool written;    /* the target holds this frame's distances */
-+    gfx::Ref<gfx::Texture> target;
++    gfx::Ref<gfx::Texture> target, tint;
 +    uint32_t width, height;
 +    gfx::Ref<gfx::Shader> uncombined[16];
 +    bool uncombined_failed[16];
@@ -39946,13 +41046,19 @@ index 0000000..db63ea8
 +        desc.format = gfx::Format::RGBA16F;   /* the mist and the water, NV_SEE_THROUGH */
 +        desc.usage = gfx::Sampled | gfx::RenderTarget;
 +        see_through.target = gpu->create_texture(desc);
++        see_through.tint = gpu->create_texture(desc);
 +        see_through.width = width; see_through.height = height;
 +        see_through.written = false;
-+        if (!see_through.target) return false;
++        if (!see_through.target || !see_through.tint) {
++            see_through.target = nullptr;
++            return false;
++        }
 +    }
 +    if (!see_through.written) {
 +        const float far_away[4] = {65504.0f, 65504.0f, 1, 0};
 +        gctx->clear_color(see_through.target.get(), far_away);
++        const float nothing[4] = {0, 0, 0, 1};
++        gctx->clear_color(see_through.tint.get(), nothing);
 +        see_through.written = true;
 +    }
 +    return true;
@@ -40719,11 +41825,12 @@ index 0000000..db63ea8
 +         * is in front; the rest there goes as it is, solid things aside. */
 +        bool volume_fog = ((state->stage_program >> 15) & 31u) == 2u;
 +        if (see_through.window == 1 && !see_opaque) see_record = (by_alpha ? 1 : 2) + (volume_fog ? 0 : 5);
-+        if (see_through.written && (volume_fog || see_opaque || see_through.window == 2) && !state->textures[3].cube &&
++        if (see_through.written && (volume_fog || see_opaque || see_through.window == 2) && !state->textures[3].cube && !state->textures[2].cube &&
 +                see_through.target && see_through.width == target_width && see_through.height == target_height) {
 +            /* An opaque draw among the particles (a gib, a shard): blended by
 +             * the fade alone, so in front of the water it is as it was. */
 +            uint32_t mode = see_opaque ? 5 : (by_alpha ? 3 : 4) + (see_through.window == 1 ? 8 : 0);
++            if (mode == 3 || mode == 4) mode += state->blend_destination == 1u ? 5 : 0;   /* it only adds light */
 +            gfx::Shader *faded = uncombined ? see_through_uncombined(mode)
 +                                            : get_pixel_shader(*state, constants.window_clip_control[0] | mode << 8,
 +                                                               conservative_depth, light_slot);
@@ -40771,6 +41878,7 @@ index 0000000..db63ea8
 +    }
 +    if (see_fade) {
 +        resources[7] = see_through.target.get();
++        resources[6] = see_through.tint.get();
 +        if (!see_through.faded++)
 +            std::fprintf(stderr, "[GPU] see-through fade: first particle drawn faded behind water or mist\n");
 +    }
@@ -40834,10 +41942,6 @@ index 0000000..db63ea8
 +                                           : get_pixel_shader(*state, constants.window_clip_control[0] | see_record << 8,
 +                                                              conservative_depth, light_slot);
 +        if (recorder && recorder != generic_pixel_shader.get() && see_through_target(target_width, target_height)) {
-+            if (see_fade) {   /* the target it was faded by is now drawn to */
-+                resources[7] = nullptr;
-+                gctx->set_textures(0, 12, resources);
-+            }
 +            /* What solid ground hides is not recorded (but for a multisampled
 +             * depth buffer, which this target cannot be drawn with). */
 +            bool tested = depth_target && depth_target == depth->texture.get();
@@ -40845,6 +41949,32 @@ index 0000000..db63ea8
 +            if (tested) {
 +                hidden = depth_state;
 +                hidden.depth_write = hidden.stencil_enable = false;
++            }
++            gctx->set_stand_in(nullptr);
++            gctx->set_viewport(viewport);
++            gctx->set_scissor({(int32_t)clip.left, (int32_t)clip.top, (int32_t)clip.right, (int32_t)clip.bottom});
++            if (see_record <= 2) {
++                /* Mist and falls: first their colour as they put it over the
++                 * picture, over nothing, with what they let through in alpha. */
++                if (see_fade) {   /* the water it is dimmed by is still read */
++                    resources[6] = nullptr;
++                    gctx->set_textures(0, 12, resources);
++                }
++                gfx::BlendDesc over = blending;
++                over.source_alpha = gfx::Blend::Zero;
++                over.destination_alpha = blending.destination == gfx::Blend::InvSrcAlpha ? gfx::Blend::InvSrcAlpha
++                                                                                          : gfx::Blend::One;
++                over.operation_alpha = gfx::BlendOp::Add;
++                over.write_mask = 15;
++                gctx->set_targets(see_through.tint.get(), tested ? depth_target : nullptr);
++                gctx->set_depth(hidden, 0);
++                gctx->set_blend(over, blend_color);
++                if (state->indices) gctx->draw_indexed(state->index_count, 0, 0);
++                else gctx->draw(count, 0);
++            }
++            if (see_fade) {   /* the target it was dimmed by is now drawn to */
++                resources[7] = resources[6] = nullptr;
++                gctx->set_textures(0, 12, resources);
 +            }
 +            gctx->set_targets(see_through.target.get(), tested ? depth_target : nullptr);
 +            gctx->set_depth(hidden, 0);
@@ -40857,9 +41987,6 @@ index 0000000..db63ea8
 +            nearest.write_mask = 15;
 +            gctx->set_blend(nearest);
 +            gctx->set_shader(gfx::Stage::Pixel, recorder);
-+            gctx->set_stand_in(nullptr);
-+            gctx->set_viewport(viewport);
-+            gctx->set_scissor({(int32_t)clip.left, (int32_t)clip.top, (int32_t)clip.right, (int32_t)clip.bottom});
 +            if (state->indices) gctx->draw_indexed(state->index_count, 0, 0);
 +            else gctx->draw(count, 0);
 +            if (!see_through.recorded++)
@@ -44820,7 +45947,7 @@ index 0000000..5aa75f1
 +HRESULT nv2a_native_blob(size_t size, ID3DBlob **blob);
 +#define D3DCreateBlob nv2a_native_blob
 diff --git a/src/kernel/nv2a_gpu_shader.h b/src/kernel/nv2a_gpu_shader.h
-index e27083f..9c15890 100644
+index e27083f..1bc2469 100644
 --- a/src/kernel/nv2a_gpu_shader.h
 +++ b/src/kernel/nv2a_gpu_shader.h
 @@ -30,7 +30,17 @@ cbuffer State : register(b0) {
@@ -44841,7 +45968,7 @@ index e27083f..9c15890 100644
  #ifndef NV_WINDOW_CLIP_MODE
  #define NV_WINDOW_CLIP_MODE windowClipControl.x
  #endif
-@@ -55,9 +65,39 @@ static const uint4 compiledTextureSigns=NV_TEXTURE_SIGNS;
+@@ -55,9 +65,46 @@ static const uint4 compiledTextureSigns=NV_TEXTURE_SIGNS;
  Texture2D image0 : register(t0); Texture2D image1 : register(t1);
  Texture2D image2 : register(t2); Texture2D image3 : register(t3);
  TextureCube cube0 : register(t4); TextureCube cube1 : register(t5);
@@ -44858,8 +45985,13 @@ index e27083f..9c15890 100644
 +   Mist and falls (1 and 2) are kept apart from water (6 and 7, otherwise the
 +   same); 11 and 12 are 3 and 4 for the mist itself, drawn after the water:
 +   dimmed only by the water in front of it, by as much as that hides, as if
-+   the water had come after it.
-+   Those borrow stage 3's cube slot, so a draw with a cube there never fades
++   the water had come after it. 8 and 9 are 3 and 4 for a particle that only
++   adds light.
++   Behind mist or falls a draw is blended as if it had come before them: they
++   put the colour F over what is behind and let the part T of it through
++   (seeThroughTint, F and T), so a colour C behind them shows as F + T * C.
++   Dimming each draw instead let many puffs of a cloud add up to a solid one.
++   Those borrow stage 2's and 3's cube slots, so a draw with a cube there never fades
 +   (its volume slot is the soft particles' fog). */
 +#ifndef NV_SEE_THROUGH
 +#define NV_SEE_THROUGH 0
@@ -44867,10 +45999,12 @@ index e27083f..9c15890 100644
 +#ifndef NV_SEE_FADE
 +#define NV_SEE_FADE 0.15
 +#endif
-+#define NV_SEE_FADES ((NV_SEE_THROUGH>=3 && NV_SEE_THROUGH<=5) || NV_SEE_THROUGH>=11)
++#define NV_SEE_FADES ((NV_SEE_THROUGH>=3 && NV_SEE_THROUGH<=5) || NV_SEE_THROUGH>=8)
 +#if NV_SEE_FADES
 +Texture2D<float4> seeThroughW : register(t7);
-+#define cube3 cube2
++Texture2D<float4> seeThroughTint : register(t6);
++#define cube3 cube1
++#define cube2 cube1
 +#else
 +TextureCube cube3 : register(t7);
 +#endif
@@ -44883,7 +46017,7 @@ index e27083f..9c15890 100644
  SamplerState sampler0 : register(s0); SamplerState sampler1 : register(s1);
  SamplerState sampler2 : register(s2); SamplerState sampler3 : register(s3);
  struct Vertex {
-@@ -74,6 +114,14 @@ struct Pixel {
+@@ -74,6 +121,14 @@ struct Pixel {
   noperspective float depthZ:TEXCOORD5;
   float fog:TEXCOORD6;
   nointerpolation float depthSlope:TEXCOORD7;
@@ -44898,7 +46032,7 @@ index e27083f..9c15890 100644
  };
  float fog_factor(float distance) {
   if(textureControl.z==0)return 1;
-@@ -93,6 +141,74 @@ float4 guest_multiply(float4 left,float4 right) {
+@@ -93,6 +148,74 @@ float4 guest_multiply(float4 left,float4 right) {
   return float4(left.x==0||right.x==0?0:left.x*right.x,left.y==0||right.y==0?0:left.y*right.y,
                 left.z==0||right.z==0?0:left.z*right.z,left.w==0||right.w==0?0:left.w*right.w);
  }
@@ -44973,7 +46107,7 @@ index e27083f..9c15890 100644
  float guest_clip_w(float value) {
   if(!isfinite(value))return value;
   float magnitude=clamp(abs(value),5.421010862427522e-20,1.8446744073709552e19);
-@@ -106,6 +222,37 @@ float4 fixed_matrix(float4 value,uint firstRow) {
+@@ -106,6 +229,37 @@ float4 fixed_matrix(float4 value,uint firstRow) {
   }
   return result;
  }
@@ -45011,7 +46145,7 @@ index e27083f..9c15890 100644
  void fixed_eye_transform(Vertex input,out float4 position,out float3 normal) {
   uint mode=lightControl.z;
   uint count=mode==0?1:(mode+3)/2;
-@@ -136,10 +283,16 @@ float4 fixed_texcoord(float4 coordinate,uint stage,float4 objectPosition,float4
+@@ -136,10 +290,16 @@ float4 fixed_texcoord(float4 coordinate,uint stage,float4 objectPosition,float4
  #ifndef NV_FIXED_TRANSFORM
  #define NV_FIXED_TRANSFORM misc.z
  #endif
@@ -45029,7 +46163,7 @@ index e27083f..9c15890 100644
    float4 eyeSpacePosition;
    float3 eyeSpaceNormal;
    fixed_eye_transform(input,eyeSpacePosition,eyeSpaceNormal);
-@@ -221,6 +374,7 @@ Pixel vs_main(Vertex input) {
+@@ -221,6 +381,7 @@ Pixel vs_main(Vertex input) {
    transformed.xyz/=transformed.w;
    transformed.xy+=vertexConstants[59].xy;
    input.position=transformed;
@@ -45037,7 +46171,7 @@ index e27083f..9c15890 100644
   }
   input.position.w=guest_clip_w(input.position.w);
   output.position=float4((2*input.position.x/viewport.x-1)*input.position.w,
-@@ -230,10 +384,17 @@ Pixel vs_main(Vertex input) {
+@@ -230,10 +391,17 @@ Pixel vs_main(Vertex input) {
   output.tex0=input.tex0; output.tex1=input.tex1; output.tex2=input.tex2; output.tex3=input.tex3;
   output.depthW=input.position.w;
   output.depthZ=input.position.z;
@@ -45055,7 +46189,7 @@ index e27083f..9c15890 100644
  )HLSL" R"HLSL(
  [maxvertexcount(3)]
  void gs_main(triangle Pixel vertices[3],inout TriangleStream<Pixel> stream) {
-@@ -254,8 +415,41 @@ void gs_main(triangle Pixel vertices[3],inout TriangleStream<Pixel> stream) {
+@@ -254,8 +422,41 @@ void gs_main(triangle Pixel vertices[3],inout TriangleStream<Pixel> stream) {
    if(plane.z!=0)slope=max(abs(plane.x),abs(plane.y))/abs(plane.z);
    if(!isfinite(slope))slope=0;
   }
@@ -45097,7 +46231,7 @@ index e27083f..9c15890 100644
    result.depthSlope=slope;
    if(misc.w!=0) {result.diffuse=vertices[2].diffuse;result.specular=vertices[2].specular;}
    stream.Append(result);
-@@ -322,7 +516,47 @@ bool compare_alpha(uint function,uint incoming,uint reference) {
+@@ -322,7 +523,47 @@ bool compare_alpha(uint function,uint incoming,uint reference) {
   case 0x206:return incoming>=reference; default:return true;
   }
  }
@@ -45146,7 +46280,7 @@ index e27083f..9c15890 100644
  void window_clip_pixel(float2 position) {
   if(NV_WINDOW_CLIP_MODE!=0) {
    float2 coordinate=position-0.5;
-@@ -336,30 +570,105 @@ void window_clip_pixel(float2 position) {
+@@ -336,30 +577,115 @@ void window_clip_pixel(float2 position) {
   }
  }
  PixelOutput finish_pixel(float4 color,Pixel input,bool frontFacing) {
@@ -45241,9 +46375,19 @@ index e27083f..9c15890 100644
 +  keep=lerp(1,front.b,behind);
 +#else
 +  behind*=smoothstep(0,0.6,1-front.b);
-+  if(input.depthW>0 && front.r>0 && front.r<65000)
-+   behind=max(behind,saturate((input.depthW-front.r*1.01)/(front.r*0.03+1e-3))*smoothstep(0,0.6,front.a));
 +  keep=lerp(1,NV_SEE_FADE,behind);
++  if(input.depthW>0 && front.r>0 && front.r<65000) {
++   float under=saturate((input.depthW-front.r*1.01)/(front.r*0.03+1e-3));
++   float4 tint=seeThroughTint.Load(int3(input.position.xy,0));
++   tint=lerp(float4(0,0,0,1),float4(tint.rgb,saturate(tint.a)),under);
++#if NV_SEE_THROUGH==4
++   tint.rgb*=output.color.a;   /* its colour is already times its alpha */
++#elif NV_SEE_THROUGH>=8
++   tint.rgb=0;
++#endif
++   output.color.rgb=output.color.rgb*tint.a+tint.rgb;
++   behind=max(behind,under*smoothstep(0,0.6,front.a));   /* for NV_SEE_DEBUG */
++  }
 +#endif
 +#ifdef NV_SEE_DEBUG
 +  /* RECOMP_SEE_THROUGH_DEBUG=1: what fades shown magenta, unfaded */
@@ -45255,14 +46399,14 @@ index e27083f..9c15890 100644
 +#else
 +  output.color.a*=keep;
 +#endif
-+#if NV_SEE_THROUGH==4 || NV_SEE_THROUGH==12
++#if NV_SEE_THROUGH==4 || NV_SEE_THROUGH==9 || NV_SEE_THROUGH==12
 +  output.color.rgb*=keep;
 +#endif
 + }
  #endif
   return output;
  }
-@@ -400,13 +709,131 @@ float4 texture_color_sign(float4 color,uint mask) {
+@@ -400,13 +726,131 @@ float4 texture_color_sign(float4 color,uint mask) {
   if(mask&1)color.a=2*color.a-1;
   return color;
  }
@@ -45394,7 +46538,7 @@ index e27083f..9c15890 100644
    float4 coordinate=coordinates[stage]; float4 value=float4(0,0,0,1);
    if(mode==4)value=coordinate;
    if(mode==9 || mode==11 || mode==12 || mode==14 || mode==17 || mode==18) {
-@@ -444,14 +871,48 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -444,14 +888,48 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
          uint sourceSign=TEXTURE_SIGN(sourceStage);
          if(sourceSign&8)perturbation.x=registers[8+sourceStage].b;
          if(sourceSign&4)perturbation.y=registers[8+sourceStage].g;
@@ -45445,7 +46589,7 @@ index e27083f..9c15890 100644
    float2 gradientX=ddx(uv),gradientY=ddy(uv);
    if(textureFlags&4)uv.x=saturate(uv.x);
    if(textureFlags&8)uv.y=saturate(uv.y);
-@@ -471,8 +932,95 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -471,8 +949,95 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
    default:value=cube3.Sample(sampler3,direction);break;
     }
    }
@@ -45543,7 +46687,7 @@ index e27083f..9c15890 100644
     float3 gradientX=ddx(uvw),gradientY=ddy(uvw);
     if(textureFlags&4)uvw.x=saturate(uvw.x);
     if(textureFlags&8)uvw.y=saturate(uvw.y);
-@@ -517,6 +1065,9 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -517,6 +1082,9 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
    store(registers,COMBINER_STAGES[stage].z,false,rgbAB,rgbCD,rgbSum);
    store(registers,COMBINER_STAGES[stage].w,true,alphaAB,alphaCD,alphaSum);
   }
@@ -45553,7 +46697,7 @@ index e27083f..9c15890 100644
   registers[1]=factors[16];registers[2]=factors[17];
   float4 specular=registers[5],temporary=registers[12];
   if(NV_FINAL1&0x40)specular=1-specular;
-@@ -524,12 +1075,16 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -524,12 +1092,16 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
   registers[14]=specular+temporary; if(NV_FINAL1&0x80)registers[14]=saturate(registers[14]);
   registers[15]=mapped(registers,NV_FINAL1>>24,false)*mapped(registers,NV_FINAL1>>16,false);
   registers[14].a=0;registers[15].a=0;
@@ -45574,10 +46718,10 @@ index e27083f..9c15890 100644
 \ No newline at end of file
 +#endif
 diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
-index d7c0f20..4475592 100644
+index d7c0f20..b770696 100644
 --- a/src/kernel/nv2a_pb_exec.c
 +++ b/src/kernel/nv2a_pb_exec.c
-@@ -31,19 +31,24 @@
+@@ -31,19 +31,25 @@
  #include <stdlib.h>
  #include <string.h>
  #include <time.h>
@@ -45591,8 +46735,10 @@ index d7c0f20..4475592 100644
  /* The swizzle decoder the D3D8 layer already uses -- one implementation of
   * Morton order, not a second one that can disagree with it. */
  #include "../d3d/d3d8_swizzle.h"
- #include "../d3d/nv2a_shader_cpu.h"
+-#include "../d3d/nv2a_shader_cpu.h"
 -#ifdef _WIN32
++#include "gpu_state.h"
++#include "gpu_queue.h"
 +#if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
  #include "nv2a_gpu.h"
  #endif
@@ -45604,7 +46750,7 @@ index d7c0f20..4475592 100644
      nv2a_gpu_flush();
  #endif
  }
-@@ -54,7 +59,7 @@ void nv2a_pb_exec_flush(void)
+@@ -54,7 +60,7 @@ void nv2a_pb_exec_flush(void)
   *
   * Safe because the texture path no longer re-uploads a dirty surface from guest
   * RAM: refresh_surface is skipped while the surface holds unpublishsed GPU
@@ -45613,7 +46759,7 @@ index d7c0f20..4475592 100644
   * the title at the video->menu transition; with it, the menu runs ~30-35 FPS
   * instead of ~12-18. Set RECOMP_SYNC_LIGHT=0 to restore full publication on
   * every ordering event. */
-@@ -70,7 +75,7 @@ static int pb_sync_light(void)
+@@ -70,7 +76,7 @@ static int pb_sync_light(void)
  
  static void pb_flush_ordering(void)
  {
@@ -45622,7 +46768,7 @@ index d7c0f20..4475592 100644
      if (pb_sync_light()) { nv2a_gpu_wait(); return; }
  #endif
      nv2a_pb_exec_flush();
-@@ -117,6 +122,43 @@ static int pb_surf_trace(void)
+@@ -117,6 +123,43 @@ static int pb_surf_trace(void)
  extern ptrdiff_t xbox_GetMemoryOffset(void);
  extern void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch);
  extern void xbox_FramebufferWindowStart(void);
@@ -45666,7 +46812,7 @@ index d7c0f20..4475592 100644
  extern uint32_t g_xbox_image_lo, g_xbox_image_hi;
  
  /* Would writing this surface land on the title's own image?
-@@ -168,7 +210,26 @@ static int surface_hits_image(uint32_t base, uint32_t bytes)
+@@ -168,7 +211,26 @@ static int surface_hits_image(uint32_t base, uint32_t bytes)
   * contiguous-block scan it drives is. Printed by nv2a_pb_exec_report. */
  static double s_dma_seconds;
  static unsigned long long s_dma_calls;
@@ -45694,53 +46840,174 @@ index d7c0f20..4475592 100644
  
  static uint32_t dma_resolve_impl(uint32_t offset)
  {
-@@ -382,7 +443,13 @@ typedef struct {
+@@ -365,162 +427,13 @@ static int surface_write_refused(uint32_t base, uint32_t bytes, const char *what
+ #define NV097_SET_VERTEX_DATA4F_M         0x1A00   /* + attr*16, 4 floats */
+ #define NV097_SET_VERTEX_DATA4UB          0x1940
  
- #define NV_VERTEX_ATTRS 16
- #define NV_VERTEX_CACHE_SIZE 4096
+-/* One immediate vertex, as this file packs it for the shared draw path:
+- * position float4, diffuse D3DCOLOR, texcoord0 float2. */
+-#define IMM_VERTEX_DWORDS 7
+-
+ #define NV097_CLEAR_COLOR_MASK            0xF0   /* R,G,B,A bits */
+ 
+-/* One vertex attribute stream, as the title describes it. Attribute 0 is
+- * position; the rest are colours, texture coordinates and so on. */
+-typedef struct {
+-    uint32_t offset;      /* guest address of element 0 */
+-    uint32_t type;        /* NV097 data type nibble */
+-    uint32_t size;        /* components per element */
+-    uint32_t stride;      /* bytes between elements */
+-} VertexAttr;
++static GpuState s_gpu = {.cull_face = 0x405, .front_face = 0x900, .polygon_front = 0x1B02, .polygon_back = 0x1B02, .point_size = 8, .specular_power = 1.0f};
+ 
+-#define NV_VERTEX_ATTRS 16
+-#define NV_VERTEX_CACHE_SIZE 4096
 -#define NV_MAX_INLINE   4096            /* dwords of INLINE_ARRAY per batch */
-+/* Dwords of INLINE_ARRAY per batch. The NV2A has no such limit: at 4096 a
-+ * batch of particle quads stopped at 682 vertices and the rest were dropped
-+ * unseen -- Turok's blood splats, which Keep decals lets pile up, vanished
-+ * by where the camera looked. 1 MB holds 43690 such vertices, within the
-+ * backend's NV2A_GPU_MAX_VERTICES. */
-+#define NV_MAX_INLINE   (1u << 18)
-+#define NV_MAX_IMMEDIATE 4096          /* dwords of immediate-mode vertices per batch */
- 
- /* Texture stage 0, decoded from what the title programmed.
-  *
-@@ -425,7 +492,7 @@ static struct {
-     uint32_t   imm_diffuse;
-     float      imm_tex[2];
-     uint32_t   imm_count;
+-
+-/* Texture stage 0, decoded from what the title programmed.
+- *
+- * Only stage 0: it is the only one the dashboard configures, and a stage
+- * nothing writes to is a stage nothing can be sampled from. The rest arrive
+- * as unhandled methods and are counted as such, which is how the next title
+- * that needs them will say so. */
+-typedef struct {
+-    uint32_t offset;                    /* resolved guest address of texel (0,0) */
+-    uint32_t raw_offset;                /* address as written by the pushbuffer */
+-    uint32_t width, height;             /* from IMAGE_RECT               */
+-    uint32_t pitch;                     /* bytes per row, from CONTROL1  */
+-    uint32_t color;                     /* NV097 colour-format code      */
+-    uint32_t raw_format;
+-    uint32_t addr_u, addr_v;            /* wrap mode per axis            */
+-    uint32_t addr_w, filter, control0, control0_valid, border_color;
+-    uint32_t color_key;
+-    float bump_matrix[4], bump_scale, bump_offset;
+-    int      valid;
+-} Texture;
+-
+-static struct {
+-    VertexAttr attr[NV_VERTEX_ATTRS];
+-    float uniform_attr[NV_VERTEX_ATTRS][4];
+-    uint32_t uniform_valid;
+-    uint32_t   prim;                    /* SET_BEGIN_END parameter, 0 = ended */
+-    uint32_t   *idx;
+-    uint32_t   idx_count, idx_capacity, max_index_count;
+-    uint32_t   batch_array32_count;
+-    uint64_t   array16_indices, array32_indices, draw_array_indices, wide_indices;
+-    uint64_t   native_array32_batches;
+-    /* INLINE_ARRAY payload: vertices written straight into the pushbuffer
+-     * instead of into a buffer the title points at. Same vertex format, a
+-     * different place to read them from. */
+-    uint32_t   inline_buf[NV_MAX_INLINE];
+-    uint32_t   inline_count;
+-    /* Current values of the immediate-mode attributes, and how many complete
+-     * vertices they have produced in this batch. */
+-    float      imm_pos[4];
+-    uint32_t   imm_diffuse;
+-    float      imm_tex[2];
+-    uint32_t   imm_count;
 -    float      imm_attributes[NV_MAX_INLINE / IMM_VERTEX_DWORDS][NV_VERTEX_ATTRS][4];
-+    float      imm_attributes[NV_MAX_IMMEDIATE / IMM_VERTEX_DWORDS][NV_VERTEX_ATTRS][4];
-     int        immediate_active;
-     int        inline_active;
-     uint32_t   draws, verts, nonzero_draws;
-@@ -437,6 +504,13 @@ static struct {
-      * that has not been drawn yet -- which is how a correctly rendered
-      * sequence came out as 12 black BMPs. */
-     uint32_t drawn_offset;
-+    /* The pitch and height of that surface when it was drawn. By the flip the
-+     * title has usually set up the next frame's surface, and its pitch is not
-+     * this one's: Turok draws its 1280x480 scene, resolves it into the
-+     * 640x480 display buffer, then rebinds the scene surface before
-+     * FLIP_STALL. Presenting the display buffer at the scene's 5120-byte
-+     * pitch showed its top half doubled with alternate rows garbled. */
-+    uint32_t drawn_pitch, drawn_height;
-     uint64_t pixels;
-     uint32_t pixel_max;   /* brightest value any pixel write carried */
-     uint32_t clip_x, clip_w, clip_y, clip_h;
-@@ -480,6 +554,7 @@ static struct {
-     uint32_t vp_load, vp_start, constant_load, vp_words, constant_words;
-     Nv2aCpuCombiners combiners;
-     uint32_t shade_mode, alpha_enable, alpha_func, alpha_ref;
-+    uint32_t shadow_func;          /* SET_SHADOW_DEPTH_FUNC, for shadow-map stages */
-     uint32_t depth_offset, depth_pitch, depth_clear, depth_enable, depth_func, depth_mask, control0;
-     uint32_t zmin_max_control, depth_range_valid;
-     float depth_clip_min, depth_clip_max;
-@@ -612,59 +687,15 @@ failure:
+-    int        immediate_active;
+-    int        inline_active;
+-    uint32_t   draws, verts, nonzero_draws;
+-    float      min_x, max_x, min_y, max_y;
+-    uint32_t color_offset, color_base, pitch, format;
+-    /* The surface the last batch actually drew into. A double-buffered title
+-     * has already pointed color_offset at the next buffer and cleared it by
+-     * the time the flip arrives, so dumping the current one dumps the frame
+-     * that has not been drawn yet -- which is how a correctly rendered
+-     * sequence came out as 12 black BMPs. */
+-    uint32_t drawn_offset;
+-    uint64_t pixels;
+-    uint32_t pixel_max;   /* brightest value any pixel write carried */
+-    uint32_t clip_x, clip_w, clip_y, clip_h;
+-    uint32_t window_clip_valid, window_clip_type;
+-    uint32_t window_clip_horizontal[8], window_clip_vertical[8];
+-    uint32_t clear_color;
+-    /* Clear rectangle (SET_CLEAR_RECT_*): the region CLEAR_SURFACE is meant to
+-     * touch. Recorded, not applied -- the software clear uses the surface clip,
+-     * which the title sets to the same region when it matters.
+-     * ponytail: honour clear_rect_* here if a title is ever seen clearing a
+-     * sub-region it expects the rest of the surface to survive. */
+-    uint32_t clear_rect_x, clear_rect_w, clear_rect_y, clear_rect_h;
+-    /* Benign render state captured so it is classified rather than counted.
+-     * The software rasteriser does not act on any of it. */
+-    uint32_t anti_alias_control, swath_width, stipple_enable, occlude_zstencil_en;
+-    uint32_t point_params_enable, point_smooth_enable, dither_enable;
+-    uint32_t transform_cxt_write_en;
+-    uint32_t clears, unhandled_total;
+-    /* A flush is a full GPU->CPU readback, so which guest event drives it says
+-     * where to make it cheaper. See nv2a_pb_exec_report. */
+-    uint32_t flush_flip, flush_semaphore, flush_wait_idle, flush_fence,
+-             flush_clear, flush_raster, flush_report, flush_present;
+-    uint32_t semaphore_context, semaphore_offset;
+-    uint32_t report_context;
+-    uint64_t report_timestamp;
+-    uint32_t flip_read, flip_write, flip_modulo, flips;
+-    uint32_t tris_drawn, tris_skipped_offscreen, batches_untransformed;
+-    /* Why a batch came out flat. "Untextured" has two causes that look
+-     * identical on screen and want opposite fixes: the batch carried no
+-     * texture coordinates, or it did and the stage was not usable. */
+-    uint32_t batches_textured, batches_no_uv, batches_no_tex;
+-    uint32_t blend_enable, blend_sfactor, blend_dfactor;
+-    uint32_t blend_equation, blend_constant, color_mask;
+-    uint32_t combiner_control, shader_stage_program, transform_execution_mode;
+-    uint32_t shader_clip_mode, shader_other_stage_input;
+-    uint32_t shader_dot_mapping;
+-    float shader_eye_vector[3];
+-    uint32_t shader_eye_vector_valid;
+-    uint32_t vp_program[136][4], vp_valid[136];
+-    float vp_constants[192][4], viewport_offset[4], viewport_scale[4];
+-    uint32_t vp_load, vp_start, constant_load, vp_words, constant_words;
+-    Nv2aCpuCombiners combiners;
+-    uint32_t shade_mode, alpha_enable, alpha_func, alpha_ref;
+-    uint32_t depth_offset, depth_pitch, depth_clear, depth_enable, depth_func, depth_mask, control0;
+-    uint32_t zmin_max_control, depth_range_valid;
+-    float depth_clip_min, depth_clip_max;
+-    uint32_t fog_enable, fog_mode;
+-    float fog_parameters[3];
+-    uint32_t fog_gen_mode;
+-    float fog_plane[4];
+-    uint32_t stencil_enable, stencil_func, stencil_ref, stencil_read_mask, stencil_write_mask;
+-    uint32_t stencil_fail, stencil_depth_fail, stencil_pass;
+-    uint32_t cull_enable, cull_face, front_face, polygon_front, polygon_back, point_size;
+-    uint32_t polygon_offset_enable;
+-    float polygon_offset_scale, polygon_offset_bias;
+-    uint32_t depth_rejected, depth_written;
+-    /* Fixed-function lighting. Only consulted when transform_execution_mode
+-     * selects the fixed-function transform (not a vertex program); vertex
+-     * programs light via microcode instead. */
+-    uint32_t lighting_enable, specular_enable, light_enable_mask, color_material, light_control;
+-    uint32_t normalization_enable, skin_mode, texgen_view_model;
+-    uint32_t texgen[4][4], texture_matrix_enable[4];
+-    float material_alpha, specular_power;
+-    float specular_params[6];
+-    float scene_ambient[4], material_emission[4];
+-    float light_ambient[8][4], light_diffuse[8][4], light_specular[8][4];
+-    float light_local_position[8][4];    /* xyz = position, w = range */
+-    float light_local_attenuation[8][4]; /* xyz = constant/linear/quadratic coefficients */
+-    float light_infinite_direction[8][4];
+-    float light_infinite_half_vector[8][4];
+-    float light_spot_direction[8][4];    /* xyz = direction, w = spot cone parameter */
+-    uint32_t shader_vertices, shader_failures, shader_pixels;
+-    uint32_t composite_valid;
+-    float transform_data[4];
+-    uint32_t state_shader_runs, state_shader_failures;
+-    double raster_seconds;
+-    uint64_t gpu_attribute_fetches, gpu_attribute_skips, gpu_zero_bytes_saved;
+-    uint64_t gpu_memset_bytes, gpu_unique_vertices;
+-    double gpu_prepare_seconds, gpu_submit_seconds;
+-    uint32_t gpu_batches, cpu_batches;
+-    int combiners_configured;
+-    Texture extra_tex[3];
+-    Texture  tex;
+-} s_gpu = {.cull_face = 0x405, .front_face = 0x900, .polygon_front = 0x1B02, .polygon_back = 0x1B02, .point_size = 8, .specular_power = 1.0f};
++static void compare_draw(void);          /* gpu_queue_run.inl */
++static void compare_clear(uint32_t flags);
++static void compare_present(void);
+ 
+ /* Mirrored for the flip-stall sampler in xbox_memory_layout.c: that sampler
+  * watches for a completed present, which is exactly what s_gpu.flips counts. */
+@@ -612,59 +525,15 @@ failure:
      _Exit(EXIT_FAILURE);
  }
  
@@ -45809,7 +47076,7 @@ index d7c0f20..4475592 100644
  
  /* Every texture-stage register, as the title last set it.
   * Texturing is not implemented yet; knowing which formats and sizes a title
-@@ -843,7 +874,7 @@ static Nv2aImageBlit s_blit;
+@@ -843,7 +712,7 @@ static Nv2aImageBlit s_blit;
  static unsigned s_blit_shown;
  static uint64_t s_blit_runs, s_blit_big;   /* total / >=1920-wide (back-buffer refraction) */
  
@@ -45818,7 +47085,7 @@ index d7c0f20..4475592 100644
   * cloak*.xvu/.xpu shader is loaded (only happens when the ability engages).
   * Edge-latched so a test can wait for "[CLOAK] active" after triggering it;
   * "[CLOAK] idle" follows a couple of flips later (shaders load once, so idle
-@@ -976,7 +1007,9 @@ static void image_blit_run(void)
+@@ -976,7 +845,9 @@ static void image_blit_run(void)
      /* The source is guest RAM: if the renderer still holds it in a D3D11
       * surface (published only on flip), pull it back before reading, or a
       * mid-frame CopyRects reads a stale/black image (loading-screen bg). */
@@ -45828,7 +47095,7 @@ index d7c0f20..4475592 100644
  
      if (s_blit_shown++ < 8)
          fprintf(stderr, "[BLIT] op=%u fmt=0x%X src=0x%08X+0x%X p%u dst=0x%08X+0x%X p%u"
-@@ -1007,7 +1040,9 @@ static void image_blit_run(void)
+@@ -1007,7 +878,9 @@ static void image_blit_run(void)
          return;
      }
      /* The destination is guest RAM: refresh any cached surface it mirrors. */
@@ -45838,7 +47105,7 @@ index d7c0f20..4475592 100644
      s_blit_runs++;
      if (s_blit.width >= 1920u) s_blit_big++;
  }
-@@ -1046,8 +1081,7 @@ static int benign_state_method(uint32_t method)
+@@ -1046,8 +919,7 @@ static int benign_state_method(uint32_t method)
      case 0x17C4:  /* SET_LIGHT_MODEL_TWO_SIDE_ENABLE  */
      case 0x1D80:  /* UNK1D80                          */
      case 0x1E68:  /* SET_SHADOW_ZSLOPE_THRESHOLD      */
@@ -45848,7 +47115,7 @@ index d7c0f20..4475592 100644
      default:
          return 0;
      }
-@@ -1251,7 +1285,260 @@ static void raster_triangle(const float a[2], const float b[2],
+@@ -1251,7 +1123,260 @@ static void raster_triangle(const float a[2], const float b[2],
                              const float c[2], uint32_t argb,
                              const float uv[3][2], const Nv2aCpuVertex varying[3]);
  
@@ -46109,7 +47376,7 @@ index d7c0f20..4475592 100644
  static int gpu_clear_surface(uint32_t param)
  {
      static int enabled = -1;
-@@ -1264,13 +1551,37 @@ static int gpu_clear_surface(uint32_t param)
+@@ -1264,13 +1389,37 @@ static int gpu_clear_surface(uint32_t param)
      }
      if (!enabled || s_gpu.clip_x || s_gpu.clip_y || !s_gpu.clip_w || !s_gpu.clip_h)
          return 0;
@@ -46149,7 +47416,7 @@ index d7c0f20..4475592 100644
      if (param & NV097_CLEAR_COLOR_MASK) {
          uint32_t base = dma_resolve(s_gpu.color_offset);
          if (!s_gpu.color_offset || !state.pitch || !state.bytes_per_pixel ||
-@@ -1291,6 +1602,7 @@ static int gpu_clear_surface(uint32_t param)
+@@ -1291,6 +1440,7 @@ static int gpu_clear_surface(uint32_t param)
          fprintf(stderr, "  [GPU] native clear failed: flags 0x%08X, color 0x%08X, depth 0x%08X\n",
                  param, s_gpu.color_offset, s_gpu.depth_offset);
          fflush(stderr);
@@ -46157,7 +47424,7 @@ index d7c0f20..4475592 100644
          exit(EXIT_FAILURE);
      }
      return result;
-@@ -1302,25 +1614,35 @@ static void clear_surface(uint32_t param)
+@@ -1302,25 +1452,36 @@ static void clear_surface(uint32_t param)
      uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
      uint32_t bpp = surface_bpp();
      uint32_t y, x, width;
@@ -46165,6 +47432,7 @@ index d7c0f20..4475592 100644
      int native_clear = 0;
  
 -#ifdef _WIN32
++    if (xbox_GpuQueueUse() == GPU_QUEUE_COMPARE) compare_clear(param);
 +    cpu_surface_scale(&sx, &sy);
 +    clip_x = s_gpu.clip_x * sx; clip_w = s_gpu.clip_w * sx;
 +    clip_y = s_gpu.clip_y * sy; clip_h = s_gpu.clip_h * sy;
@@ -46200,7 +47468,7 @@ index d7c0f20..4475592 100644
                      } else {
                          uint32_t previous = ((uint32_t *)row)[x];
                          uint32_t mask = ((param & 1u) ? 0xFFFFFF00u : 0u) | ((param & 2u) ? 255u : 0u);
-@@ -1332,24 +1654,24 @@ static void clear_surface(uint32_t param)
+@@ -1332,24 +1493,24 @@ static void clear_surface(uint32_t param)
      }
      if (!(param & NV097_CLEAR_COLOR_MASK))
          return;                            /* depth/stencil only */
@@ -46232,7 +47500,7 @@ index d7c0f20..4475592 100644
              for (x = 0; x < width; x++)
                  p[x] = s_gpu.clear_color;
          } else if (bpp == 2) {
-@@ -1358,7 +1680,7 @@ static void clear_surface(uint32_t param)
+@@ -1358,7 +1519,7 @@ static void clear_surface(uint32_t param)
              uint16_t v = (uint16_t)(((s_gpu.clear_color >> 8) & 0xF800)
                                    | ((s_gpu.clear_color >> 5) & 0x07E0)
                                    | ((s_gpu.clear_color >> 3) & 0x001F));
@@ -46241,7 +47509,7 @@ index d7c0f20..4475592 100644
              for (x = 0; x < width; x++)
                  p[x] = v;
          }
-@@ -1805,12 +2127,19 @@ static void dump_texture_bmp(uint32_t seq)
+@@ -1805,12 +1966,19 @@ static void dump_texture_bmp(uint32_t seq)
   * playback rate. */
  static uint8_t *s_surface;          /* host address of surface row 0 */
  static uint8_t *s_depth_surface;
@@ -46262,7 +47530,7 @@ index d7c0f20..4475592 100644
          return 0;
      s_surface = (uint8_t *)mem + base;
      return 1;
-@@ -1828,6 +2157,8 @@ static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
+@@ -1828,6 +1996,8 @@ static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
      s_gpu.pixels++;
      if ((argb & 0x00FFFFFFu) > (s_gpu.pixel_max & 0x00FFFFFFu))
          s_gpu.pixel_max = argb;
@@ -46271,7 +47539,7 @@ index d7c0f20..4475592 100644
      row = s_surface + (size_t)y * s_gpu.pitch;
  
      if (s_gpu.blend_enable || s_gpu.color_mask != 0x01010101u) {
-@@ -1858,15 +2189,31 @@ static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
+@@ -1858,16 +2028,33 @@ static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
          }
      }
  
@@ -46294,10 +47562,12 @@ index d7c0f20..4475592 100644
      }
  }
  
+-static void present_pvideo_overlay(uint32_t destination)
 +/* Whether the overlay is on: present_pvideo_overlay then paints the movie
 + * into the guest-RAM frame, so that frame has to take the CPU route. */
 +static int pvideo_overlay_active(void)
 +{
++    if (xbox_GpuQueueUse() == GPU_QUEUE_DRAW) return 0;     /* no chip: a movie is a draw like any other */
 +    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
 +    const volatile uint32_t *regs = (const volatile uint32_t *)(mem + 0xFD008000u);
 +    uint32_t buffer = regs[0x700 / 4];
@@ -46306,10 +47576,24 @@ index d7c0f20..4475592 100644
 +        && ((regs[0x958 / 4 + slot] >> 16) & 3u) == 1u;
 +}
 +
- static void present_pvideo_overlay(uint32_t destination)
++static void present_pvideo_overlay_registers(uint32_t destination)
  {
      const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
-@@ -2029,15 +2376,21 @@ static int depth_pass(uint8_t *mem, int x, int y, const Nv2aCpuVertex vertices[3
+     const volatile uint32_t *regs = (const volatile uint32_t *)(mem + 0xFD008000u);
+@@ -1938,6 +2125,12 @@ static void present_pvideo_overlay(uint32_t destination)
+                 source, width, height, out_width, out_height, out_x, out_y);
+ }
+ 
++static void present_pvideo_overlay(uint32_t destination)
++{
++    if (xbox_GpuQueueUse() != GPU_QUEUE_DRAW)
++        present_pvideo_overlay_registers(destination);
++}
++
+ /* Half-space fill. Barycentric edge functions rather than scanline slopes:
+  * the same test decides both windings, so a title that emits clockwise
+  * triangles does not silently render nothing. */
+@@ -2029,15 +2222,21 @@ static int depth_pass(uint8_t *mem, int x, int y, const Nv2aCpuVertex vertices[3
      if (!nv_cpu_finite(depth)) return 0;
      incoming = (uint32_t)nv_cpu_clamp(depth, 0.0f, (float)maximum);
      (void)mem;
@@ -46334,7 +47618,7 @@ index d7c0f20..4475592 100644
          s_gpu.depth_written++;
      }
      return 1;
-@@ -2114,9 +2467,9 @@ static void raster_triangle(const float a[2], const float b[2],
+@@ -2114,9 +2313,9 @@ static void raster_triangle(const float a[2], const float b[2],
          uint32_t format = (s_gpu.format >> 4) & 15u;
          uint32_t bytes = format == 1 ? 2u : format == 2 ? 4u : 0u;
          uint32_t base = dma_resolve(s_gpu.depth_offset);
@@ -46346,7 +47630,7 @@ index d7c0f20..4475592 100644
              s_gpu.shader_failures++;
              return;
          }
-@@ -2211,7 +2564,7 @@ static void raster_triangle(const float a[2], const float b[2],
+@@ -2211,7 +2410,7 @@ static void raster_triangle(const float a[2], const float b[2],
          }
      }
      s_gpu.tris_drawn++;
@@ -46355,7 +47639,7 @@ index d7c0f20..4475592 100644
  }
  
  /* Attribute 3 is diffuse colour in every NV2A layout that sets one. Absent it,
-@@ -2518,7 +2871,7 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
+@@ -2518,7 +2717,7 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
                      textured ? (const float (*)[2])uv : NULL, vertices);
  }
  
@@ -46364,7 +47648,7 @@ index d7c0f20..4475592 100644
  static int gpu_decode_texture(void *context, uint32_t horizontal, uint32_t vertical, uint32_t *color)
  {
      return sample_texture_bound((const Texture *)context, horizontal, vertical, color);
-@@ -2598,31 +2951,312 @@ static int gpu_decode_volume_texture(void *context, uint32_t level, uint32_t hor
+@@ -2598,31 +2797,312 @@ static int gpu_decode_volume_texture(void *context, uint32_t level, uint32_t hor
      return sample_texture_bound(&texture, horizontal, vertical, color);
  }
  
@@ -46688,7 +47972,7 @@ index d7c0f20..4475592 100644
  }
  
  static int gpu_append_primitive(Nv2aGpuDraw *state, uint32_t *count, const uint32_t *indices, uint32_t vertex_count)
-@@ -2645,16 +3279,27 @@ static int gpu_append_primitive(Nv2aGpuDraw *state, uint32_t *count, const uint3
+@@ -2645,16 +3125,27 @@ static int gpu_append_primitive(Nv2aGpuDraw *state, uint32_t *count, const uint3
          const VertexAttr *tattr0 = texcoord_attr();
          uint32_t fetch_mask = program ? (gpu_attribute_mask & 0xFFFFu) : 0u;
  
@@ -46721,7 +48005,7 @@ index d7c0f20..4475592 100644
              gpu_indices[gpu_index_count++] = *count;
              destination = &gpu_vertices[(*count)++];
              s_gpu.gpu_unique_vertices++;
-@@ -2663,16 +3308,20 @@ static int gpu_append_primitive(Nv2aGpuDraw *state, uint32_t *count, const uint3
+@@ -2663,16 +3154,20 @@ static int gpu_append_primitive(Nv2aGpuDraw *state, uint32_t *count, const uint3
                   * it does are overwritten by the fetch below. The named fields
                   * (diffuse/specular/texture/...) are unused on this path, so a
                   * whole-struct memset is pure waste. */
@@ -46751,7 +48035,7 @@ index d7c0f20..4475592 100644
                  memcpy(destination->position, destination->attributes[0], sizeof destination->position);
              } else {
                  memset(destination, 0, offsetof(Nv2aGpuVertex, attributes));
-@@ -2739,12 +3388,37 @@ static int gpu_append_triangle(Nv2aGpuDraw *state, uint32_t *count, uint32_t fir
+@@ -2739,12 +3234,37 @@ static int gpu_append_triangle(Nv2aGpuDraw *state, uint32_t *count, uint32_t fir
  
  static int gpu_batch_rejected(const char *reason)
  {
@@ -46790,7 +48074,7 @@ index d7c0f20..4475592 100644
  static int gpu_raster_batch(void)
  {
      uint8_t *memory = (uint8_t *)xbox_GetMemoryOffset();
-@@ -2769,16 +3443,30 @@ static int gpu_raster_batch(void)
+@@ -2769,16 +3289,30 @@ static int gpu_raster_batch(void)
          gpu_indices = grown; gpu_index_capacity = index_capacity;
      }
      gpu_begin_chunk();
@@ -46828,7 +48112,7 @@ index d7c0f20..4475592 100644
      state.stage_program = s_gpu.shader_stage_program; state.combiners = s_gpu.combiners;
      state.shader_clip_mode = s_gpu.shader_clip_mode;
      state.shader_other_stage_input = s_gpu.shader_other_stage_input;
-@@ -2788,14 +3476,29 @@ static int gpu_raster_batch(void)
+@@ -2788,14 +3322,29 @@ static int gpu_raster_batch(void)
      if ((s_gpu.transform_execution_mode & 3u) == 2u) {
          state.vertex_program = s_gpu.vp_program; state.vertex_valid = s_gpu.vp_valid;
          state.vertex_constants = s_gpu.vp_constants; state.vertex_start = s_gpu.vp_start;
@@ -46861,7 +48145,7 @@ index d7c0f20..4475592 100644
      } else if ((s_gpu.transform_execution_mode & 3u) == 0u && s_gpu.composite_valid == 0xFFFFu) {
          state.fixed_transform = 1; state.vertex_constants = s_gpu.vp_constants;
          state.lighting_enable = s_gpu.lighting_enable; state.specular_enable = s_gpu.specular_enable;
-@@ -2869,6 +3572,45 @@ static int gpu_raster_batch(void)
+@@ -2869,6 +3418,45 @@ static int gpu_raster_batch(void)
          if (!texture->valid) return gpu_batch_rejected("invalid texture binding");
          if (((texture->raw_format >> 4) & 15u) == 3u)
              binding->depth = 1u << (texture->raw_format >> 28);
@@ -46907,7 +48191,7 @@ index d7c0f20..4475592 100644
          if ((mode == 2) != (binding->depth != 0) || (binding->depth && (texture->raw_format & 4u)))
              return gpu_batch_rejected("projective volume texture dimensionality");
          binding->source = memory + texture->offset; binding->width = texture->width; binding->height = texture->height;
-@@ -2916,7 +3658,7 @@ static int gpu_raster_batch(void)
+@@ -2916,7 +3504,7 @@ static int gpu_raster_batch(void)
          bytes = face_bytes;
          if (texture->raw_format & 4u) {
              if (texture->width != texture->height || binding->linear) {
@@ -46916,7 +48200,7 @@ index d7c0f20..4475592 100644
                          stage, texture->raw_format, texture->color, texture->width, texture->height, texture->pitch, texture->offset);
                  return gpu_batch_rejected("cube texture format or dimensions");
              }
-@@ -2937,6 +3679,27 @@ static int gpu_raster_batch(void)
+@@ -2937,6 +3525,27 @@ static int gpu_raster_batch(void)
          if (!bytes || (uint64_t)physical_alias(texture->offset) + bytes > XBOX_CONTIG_SIZE) return gpu_batch_rejected("texture memory extent");
          binding->source_bytes = (uint32_t)bytes;
      }
@@ -46944,7 +48228,7 @@ index d7c0f20..4475592 100644
      switch (s_gpu.prim) {
      case NV_PRIM_POINTS:
          for (index = 0; index < s_gpu.idx_count; index++)
-@@ -2979,6 +3742,8 @@ static int gpu_raster_batch(void)
+@@ -2979,6 +3588,8 @@ static int gpu_raster_batch(void)
          break;
      default: return 0;
      }
@@ -46953,7 +48237,7 @@ index d7c0f20..4475592 100644
      if (!gpu_submit_chunk(&state, &count)) return 0;
      if (s_gpu.batch_array32_count && s_gpu.gpu_batches != prior_batches) s_gpu.native_array32_batches++;
      return 1;
-@@ -2988,6 +3753,7 @@ static int gpu_submit_chunk(Nv2aGpuDraw *state, uint32_t *count)
+@@ -2988,6 +3599,7 @@ static int gpu_submit_chunk(Nv2aGpuDraw *state, uint32_t *count)
  {
      uint32_t index;
      if (!*count) return 1;
@@ -46961,7 +48245,7 @@ index d7c0f20..4475592 100644
      state->indices = gpu_indices; state->index_count = gpu_index_count;
      double started = gpu_clock_seconds();
      int drawn = nv2a_gpu_draw(state, gpu_vertices, *count);
-@@ -2998,7 +3764,7 @@ static int gpu_submit_chunk(Nv2aGpuDraw *state, uint32_t *count)
+@@ -2998,7 +3610,7 @@ static int gpu_submit_chunk(Nv2aGpuDraw *state, uint32_t *count)
          for (index = 0; index < shown; index++) if (seen[index] == key) return 0;
          if (shown < 16) {
              seen[shown++] = key;
@@ -46970,7 +48254,7 @@ index d7c0f20..4475592 100644
                  state->stage_program, state->combiners.control, state->depth_enable, state->depth_function, state->control0,
                  state->blend_enable, state->blend_source, state->blend_destination, state->blend_equation,
                  state->textures[0].format, state->textures[1].format,
-@@ -3008,15 +3774,20 @@ static int gpu_submit_chunk(Nv2aGpuDraw *state, uint32_t *count)
+@@ -3008,15 +3620,20 @@ static int gpu_submit_chunk(Nv2aGpuDraw *state, uint32_t *count)
      }
      s_gpu.gpu_batches++;
      if (state->topology == NV2A_GPU_TOPOLOGY_TRIANGLES) s_gpu.tris_drawn += gpu_index_count / 3;
@@ -46993,7 +48277,7 @@ index d7c0f20..4475592 100644
      uint32_t i;
  #endif
  
-@@ -3048,7 +3819,189 @@ static void raster_batch(void)
+@@ -3048,7 +3665,189 @@ static void raster_batch(void)
          }
      }
  
@@ -47183,7 +48467,7 @@ index d7c0f20..4475592 100644
      double started = gpu_clock_seconds();
      double prior_submit = s_gpu.gpu_submit_seconds;
      int rendered = gpu_raster_batch();
-@@ -3057,10 +4010,10 @@ static void raster_batch(void)
+@@ -3057,10 +3856,10 @@ static void raster_batch(void)
      {
          static uint32_t unsupported_shown;
          if (unsupported_shown++ < 32) {
@@ -47196,7 +48480,15 @@ index d7c0f20..4475592 100644
                      i, (s_gpu.shader_stage_program >> (i * 5)) & 31u, texture->raw_format,
                      texture->control0, texture->offset, texture->width, texture->height, texture->pitch, texture->valid);
              }
-@@ -3149,11 +4102,22 @@ static void draw_primitive(void)
+@@ -3128,6 +3927,7 @@ static void draw_primitive(void)
+ 
+     if (!s_gpu.prim || !s_gpu.idx_count)
+         return;
++    if (xbox_GpuQueueUse() == GPU_QUEUE_COMPARE) compare_draw();
+     s_gpu.draws++;
+     if ((s_gpu.draws % 200) == 0 && pb_verbose_trace())
+         fprintf(stderr, "  [GPU] draw #%u\n", s_gpu.draws);
+@@ -3149,11 +3949,22 @@ static void draw_primitive(void)
          }
      }
  
@@ -47219,7 +48511,7 @@ index d7c0f20..4475592 100644
  
      if (pb_verbose_trace()) {
          static int shown;
-@@ -3365,7 +4329,7 @@ static void imm_emit_vertex(void)
+@@ -3365,7 +4176,7 @@ static void imm_emit_vertex(void)
  {
      uint32_t at = s_gpu.imm_count * IMM_VERTEX_DWORDS;
  
@@ -47228,7 +48520,7 @@ index d7c0f20..4475592 100644
          return;
      for (uint32_t attribute = 0; attribute < NV_VERTEX_ATTRS; attribute++) {
          float *value = s_gpu.imm_attributes[s_gpu.imm_count][attribute];
-@@ -3556,6 +4520,151 @@ void nv2a_pb_exec_indices(uint32_t method, const uint32_t *parameters, uint32_t
+@@ -3556,6 +4367,310 @@ void nv2a_pb_exec_indices(uint32_t method, const uint32_t *parameters, uint32_t
      }
  }
  
@@ -47377,10 +48669,169 @@ index d7c0f20..4475592 100644
 +    return 0;
 +}
 +
++/* The window gets the frame just finished (a flip, or a native present). */
++static void show_drawn_surface(void)
++{
++    /* Hand the window a copy of the frame just finished.
++     *
++     * The buffer the title has finished is the one the last batch drew
++     * into, which is what drawn_offset holds and why it exists: by the
++     * flip, color_offset has already moved to the next buffer. Copying
++     * here, rather than letting the window read guest memory on its own
++     * clock, is what stops it showing a surface the rasteriser is still
++     * writing.
++     *
++     * Only that surface is published (nv2a_gpu_flip): a flip needs the
++     * presented buffer in guest RAM, not every dirty surface. Publishing
++     * all of them per flip was most of the sync cost and is what forced a
++     * per-frame re-decode of render-to-texture surfaces. */
++    if (s_gpu.pitch) {
++        extern void xbox_FramebufferWindowPresent(uint32_t, uint32_t);
++        int drawn = s_gpu.drawn_offset != 0;
++        uint32_t done = drawn ? s_gpu.drawn_offset : s_gpu.color_offset;
++        uint32_t pitch = drawn && s_gpu.drawn_pitch ? s_gpu.drawn_pitch : s_gpu.pitch;
++        uint32_t present_h = drawn ? s_gpu.drawn_height : 0;
++        /* RECOMP_PRESENT_SCANOUT: present the buffer AvSetDisplayMode
++         * registered, which is what the CRTC scans out, rather than the
++         * surface the last draw hit. Turok's last draw before a flip goes
++         * to its 1280x480 scene buffer on some frames and to the 640x480
++         * display buffer on others, and alternating between the two read
++         * as flicker. Opt-in: a title that flips between two front
++         * buffers by rewriting PCRTC_START needs the drawn-surface rule. */
++        {
++            static int scanout = -1;
++            uint32_t scan_pitch = 0, scan;
++            if (scanout < 0) {
++                const char *e = getenv("RECOMP_PRESENT_SCANOUT");
++                scanout = e && *e && *e != '0';
++            }
++            if (scanout && (scan = xbox_GetDisplayFramebuffer(&scan_pitch)) != 0 && scan_pitch) {
++                uint32_t phys = scan & 0x0FFFFFFFu;
++                if (!drawn || (s_gpu.drawn_offset & 0x0FFFFFFFu) != phys)
++                    present_h = 480u;   /* the display buffer's own rows */
++                drawn = 1;
++                done = phys;
++                pitch = scan_pitch;
++            }
++        }
++#if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
++        void *window = present_window();
++        int shown_direct = 0;
++        /* Straight from the GPU surface into the window's swap chain:
++         * no publish, no GPU wait, no CPU conversion. Not for a frame
++         * the movie overlay paints into guest RAM, or one a capture or
++         * dump wants converted on the CPU. */
++#ifdef RECOMP_GPU_NATIVE
++        extern void xbox_FramebufferWindowFrameStats(uint32_t draws);
++        xbox_FramebufferWindowFrameStats(s_gpu.draws);
++#endif
++        if (done && window && !xbox_FramebufferWantsPixels() && !pvideo_overlay_active()) {
++            uint32_t h = present_h ? present_h : s_gpu.clip_y + s_gpu.clip_h;
++            uint32_t frame_w, frame_h;
++            xbox_FramebufferSize(&frame_w, &frame_h);
++            if (nv2a_gpu_present_surface(window, (uint8_t *)xbox_GetMemoryOffset() + dma_resolve(done),
++                                         pitch, h, frame_w, frame_h, present_interval())) {
++                static int announced;
++                if (!announced++)
++                    fprintf(stderr, "[GPU] flip %u: shown from the GPU surface (0x%08X pitch %u)\n",
++                            s_gpu.flips, done, pitch);
++                xbox_FramebufferSetDirectPresent();
++                xbox_FramebufferWindowSet(dma_resolve(done), pitch);
++                xbox_FramebufferFrameShown();
++                shown_direct = 1;
++            }
++        }
++        if (shown_direct) {
++            /* shown above */
++        } else if (done) {
++            uint32_t show = done;
++            if (lazy_flip()) {
++                uint8_t *base = (uint8_t *)xbox_GetMemoryOffset() + dma_resolve(done);
++                uint32_t h = present_h ? present_h : s_gpu.clip_y + s_gpu.clip_h;
++                /* With RECOMP_ASYNC_FLIP the call returns the previous
++                 * frame's buffer (published without a GPU wait); the window
++                 * shows that, one frame behind. */
++                show = nv2a_gpu_flip(base, (size_t)pitch * (h ? h : 1u),
++                                     done, pitch);
++                if (!show) show = done;
++            } else {
++                nv2a_pb_exec_flush();
++            }
++            present_pvideo_overlay(show);
++            xbox_FramebufferWindowSet(dma_resolve(show), pitch);
++            xbox_FramebufferWindowPresent(dma_resolve(show), pitch);
++            if (window) {
++                /* Converted on the CPU; the swap chain still shows it. */
++                uint32_t frame_w, frame_h;
++                const uint32_t *pixels = xbox_FramebufferPixels(&frame_w, &frame_h);
++                static unsigned cpu_frames;
++                if (pixels && nv2a_gpu_present_pixels(window, pixels, frame_w, frame_h, present_interval())) {
++                    xbox_FramebufferSetDirectPresent();
++                    /* 1, 10, 100...: a steady stream here is a surface
++                     * the direct route never finds. */
++                    if (++cpu_frames == 1 || cpu_frames == 10 || cpu_frames == 100 || cpu_frames % 1000 == 0)
++                        fprintf(stderr, "[GPU] flip %u: shown from CPU pixels (%u so far; overlay %d)\n",
++                                s_gpu.flips, cpu_frames, pvideo_overlay_active());
++                }
++            }
++        } else {
++            nv2a_pb_exec_flush();
++        }
++#else
++        if (done) {
++            extern void xbox_FramebufferWindowSetAA(uint32_t sy);
++            extern void xbox_FramebufferWindowFrameStats(uint32_t draws);
++            uint32_t sx, sy;
++            surface_aa_scale(&sx, &sy);
++            xbox_FramebufferWindowSetAA(present_h >= 960u ? sy : 1u);
++            if (pitch == s_gpu.pitch)
++                present_pvideo_overlay(done);
++            xbox_FramebufferWindowFrameStats(s_gpu.draws);
++            xbox_FramebufferWindowSet(dma_resolve(done), pitch);
++            xbox_FramebufferWindowPresent(dma_resolve(done), pitch);
++        }
++#endif
++    } else {
++        nv2a_pb_exec_flush();
++    }
++}
++
++/* What every way into this file starts from. */
++static void gpu_front_init(void)
++{
++    s_gpu.blend_equation = 0x8006;
++    s_gpu.color_mask = 0x01010101u;
++    s_gpu.min_x = s_gpu.min_y = 1e30f;
++    s_gpu.max_x = s_gpu.max_y = -1e30f;
++}
++
++/* A native present: the frame the queue's draws made is finished. */
++static void present_frame(void)
++{
++    s_gpu.flips++;
++    g_present_flips = s_gpu.flips;
++    flip_fps_cap();
++    cloak_marker_idle();
++    xbox_Nv2aFrameCounterFlip();
++    nv2a_gpu_check_lost();
++    show_drawn_surface();
++}
++
++/* A copy between two surfaces of the title, in guest memory. */
++static void surface_copy(uint32_t to, uint32_t to_pitch, uint32_t from, uint32_t from_pitch,
++                         uint32_t row_bytes, uint32_t rows)
++{
++    uint8_t *memory = (uint8_t *)xbox_GetMemoryOffset();
++    uint32_t y;
++    nv2a_pb_exec_flush();
++    for (y = 0; y < rows; y++)
++        memmove(memory + to + (size_t)y * to_pitch, memory + from + (size_t)y * from_pitch, row_bytes);
++}
++
  void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
  {
      static int inited;
-@@ -3563,6 +4672,12 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -3563,14 +4678,17 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      g_pb_ring[g_pb_ring_pos & 7u].method = method;
      g_pb_ring[g_pb_ring_pos & 7u].param = param;
      g_pb_ring_pos++;
@@ -47393,7 +48844,16 @@ index d7c0f20..4475592 100644
      static int verbose;
      if (!inited) {
          inited = 1;
-@@ -3615,6 +4730,65 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+         verbose = pb_verbose_trace();
+-        s_gpu.blend_equation = 0x8006;
+-        s_gpu.color_mask = 0x01010101u;
+-        s_gpu.min_x = s_gpu.min_y = 1e30f;
+-        s_gpu.max_x = s_gpu.max_y = -1e30f;
++        gpu_front_init();
+     }
+     /* Bring-up: the first parameters each surface method carries. A wrong
+      * pitch or clip is indistinguishable from a method never arriving unless
+@@ -3615,6 +4733,65 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                      subch, method, param);
      }
  
@@ -47459,7 +48919,7 @@ index d7c0f20..4475592 100644
      if (xbox_Nv2aNativeFencesEnabled() && subch < 8) {
          if (method == 0) {
              uint32_t instance;
-@@ -3702,8 +4876,34 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -3702,8 +4879,34 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          extern void xbox_Nv2aAcknowledgeHandshakes(void);
          if (!param)
              return;
@@ -47494,7 +48954,7 @@ index d7c0f20..4475592 100644
              /* Deferred: the routine can wait on the GPU (this thread), so the
               * synchronous form deadlocks -- see kernel_bridge. Never dropping it
               * (re-issue until queued, stall on the 0xC-0xE pushbuffer fixups) is
-@@ -3817,9 +5017,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -3817,9 +5020,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          s_gpu.window_clip_valid = 1;
          return;
      }
@@ -47506,7 +48966,7 @@ index d7c0f20..4475592 100644
      if (method == 0x0340) { s_gpu.alpha_ref = param & 255u; return; }
      if (method == 0x034C) { s_gpu.blend_constant = param; return; }
      if (method == 0x0350) { s_gpu.blend_equation = param; return; }
-@@ -3892,7 +5094,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -3892,7 +5097,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                  static unsigned warned;
                  s_gpu.specular_power = 1.0f;
                  if (!warned++)
@@ -47515,7 +48975,7 @@ index d7c0f20..4475592 100644
              }
          }
          return;
-@@ -3943,11 +5145,26 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -3943,11 +5148,26 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          memcpy(&s_gpu.fog_plane[(method - 0x09D0) >> 2], &param, sizeof param);
          return;
      }
@@ -47543,7 +49003,7 @@ index d7c0f20..4475592 100644
          else if (offset == 0x38u) memcpy(&texture->bump_scale, &param, sizeof param);
          else if (offset == 0x3Cu) memcpy(&texture->bump_offset, &param, sizeof param);
          else { note_unhandled(subch, method, param); return; }
-@@ -4000,10 +5217,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4000,10 +5220,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          float attributes[16][4] = {{0}};
          memcpy(attributes[0], s_gpu.transform_data, sizeof s_gpu.transform_data);
          s_gpu.state_shader_runs++;
@@ -47556,7 +49016,7 @@ index d7c0f20..4475592 100644
              fflush(stderr);
              _Exit(EXIT_FAILURE);
          }
-@@ -4018,28 +5235,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4018,28 +5238,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      #endif
          return;
      }
@@ -47588,7 +49048,7 @@ index d7c0f20..4475592 100644
      if (method >= 0x0A20 && method < 0x0A30) {
          uint32_t component = (method - 0x0A20) >> 2;
          memcpy(&s_gpu.viewport_offset[component], &param, 4);
-@@ -4093,16 +5293,12 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4093,16 +5296,12 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                      method, param);
          return;
      }
@@ -47607,144 +49067,67 @@ index d7c0f20..4475592 100644
      case NV097_SET_SURFACE_CLIP_HORIZONTAL:
          s_gpu.clip_x = param & 0xFFFF;
          s_gpu.clip_w = (param >> 16) & 0xFFFF;
-@@ -4253,6 +5449,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4253,6 +5452,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          return;
  
      case NV097_FLIP_STALL:
++        if (xbox_GpuQueueUse() == GPU_QUEUE_COMPARE) compare_present();
 +        flip_fps_cap();
          s_gpu.flush_flip++;
          cloak_marker_idle();
          /* The stall ends when the buffer being read is the one just finished.
-@@ -4261,6 +5458,9 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4261,46 +5462,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          /* And this is a completed swap, which is what a title's own swap
           * counter counts -- see xbox_Nv2aFrameCounterFlip. */
          xbox_Nv2aFrameCounterFlip();
-+#if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
-+        nv2a_gpu_check_lost();
-+#endif
-         /* Hand the window a copy of the frame just finished.
-          *
-          * The buffer the title has finished is the one the last batch drew
-@@ -4276,28 +5476,110 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
-          * per-frame re-decode of render-to-texture surfaces. */
-         if (s_gpu.pitch) {
-             extern void xbox_FramebufferWindowPresent(uint32_t, uint32_t);
+-        /* Hand the window a copy of the frame just finished.
+-         *
+-         * The buffer the title has finished is the one the last batch drew
+-         * into, which is what drawn_offset holds and why it exists: by the
+-         * flip, color_offset has already moved to the next buffer. Copying
+-         * here, rather than letting the window read guest memory on its own
+-         * clock, is what stops it showing a surface the rasteriser is still
+-         * writing.
+-         *
+-         * Only that surface is published (nv2a_gpu_flip): a flip needs the
+-         * presented buffer in guest RAM, not every dirty surface. Publishing
+-         * all of them per flip was most of the sync cost and is what forced a
+-         * per-frame re-decode of render-to-texture surfaces. */
+-        if (s_gpu.pitch) {
+-            extern void xbox_FramebufferWindowPresent(uint32_t, uint32_t);
 -            uint32_t done = s_gpu.drawn_offset ? s_gpu.drawn_offset
 -                                               : s_gpu.color_offset;
 -            if (done) {
-+            int drawn = s_gpu.drawn_offset != 0;
-+            uint32_t done = drawn ? s_gpu.drawn_offset : s_gpu.color_offset;
-+            uint32_t pitch = drawn && s_gpu.drawn_pitch ? s_gpu.drawn_pitch : s_gpu.pitch;
-+            uint32_t present_h = drawn ? s_gpu.drawn_height : 0;
-+            /* RECOMP_PRESENT_SCANOUT: present the buffer AvSetDisplayMode
-+             * registered, which is what the CRTC scans out, rather than the
-+             * surface the last draw hit. Turok's last draw before a flip goes
-+             * to its 1280x480 scene buffer on some frames and to the 640x480
-+             * display buffer on others, and alternating between the two read
-+             * as flicker. Opt-in: a title that flips between two front
-+             * buffers by rewriting PCRTC_START needs the drawn-surface rule. */
-+            {
-+                static int scanout = -1;
-+                uint32_t scan_pitch = 0, scan;
-+                if (scanout < 0) {
-+                    const char *e = getenv("RECOMP_PRESENT_SCANOUT");
-+                    scanout = e && *e && *e != '0';
-+                }
-+                if (scanout && (scan = xbox_GetDisplayFramebuffer(&scan_pitch)) != 0 && scan_pitch) {
-+                    uint32_t phys = scan & 0x0FFFFFFFu;
-+                    if (!drawn || (s_gpu.drawn_offset & 0x0FFFFFFFu) != phys)
-+                        present_h = 480u;   /* the display buffer's own rows */
-+                    drawn = 1;
-+                    done = phys;
-+                    pitch = scan_pitch;
-+                }
-+            }
-+#if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
-+            void *window = present_window();
-+            int shown_direct = 0;
-+            /* Straight from the GPU surface into the window's swap chain:
-+             * no publish, no GPU wait, no CPU conversion. Not for a frame
-+             * the movie overlay paints into guest RAM, or one a capture or
-+             * dump wants converted on the CPU. */
-+#ifdef RECOMP_GPU_NATIVE
-+            extern void xbox_FramebufferWindowFrameStats(uint32_t draws);
-+            xbox_FramebufferWindowFrameStats(s_gpu.draws);
-+#endif
-+            if (done && window && !xbox_FramebufferWantsPixels() && !pvideo_overlay_active()) {
-+                uint32_t h = present_h ? present_h : s_gpu.clip_y + s_gpu.clip_h;
-+                uint32_t frame_w, frame_h;
-+                xbox_FramebufferSize(&frame_w, &frame_h);
-+                if (nv2a_gpu_present_surface(window, (uint8_t *)xbox_GetMemoryOffset() + dma_resolve(done),
-+                                             pitch, h, frame_w, frame_h, present_interval())) {
-+                    static int announced;
-+                    if (!announced++)
-+                        fprintf(stderr, "[GPU] flip %u: shown from the GPU surface (0x%08X pitch %u)\n",
-+                                s_gpu.flips, done, pitch);
-+                    xbox_FramebufferSetDirectPresent();
-+                    xbox_FramebufferWindowSet(dma_resolve(done), pitch);
-+                    xbox_FramebufferFrameShown();
-+                    shown_direct = 1;
-+                }
-+            }
-+            if (shown_direct) {
-+                /* shown above */
-+            } else if (done) {
-                 uint32_t show = done;
-                 if (lazy_flip()) {
-                     uint8_t *base = (uint8_t *)xbox_GetMemoryOffset() + dma_resolve(done);
+-                uint32_t show = done;
+-                if (lazy_flip()) {
+-                    uint8_t *base = (uint8_t *)xbox_GetMemoryOffset() + dma_resolve(done);
 -                    uint32_t h = s_gpu.clip_y + s_gpu.clip_h;
-+                    uint32_t h = present_h ? present_h : s_gpu.clip_y + s_gpu.clip_h;
-                     /* With RECOMP_ASYNC_FLIP the call returns the previous
-                      * frame's buffer (published without a GPU wait); the window
-                      * shows that, one frame behind. */
+-                    /* With RECOMP_ASYNC_FLIP the call returns the previous
+-                     * frame's buffer (published without a GPU wait); the window
+-                     * shows that, one frame behind. */
 -                    show = nv2a_gpu_flip(base, (size_t)s_gpu.pitch * (h ? h : 1u),
 -                                         done, s_gpu.pitch);
-+                    show = nv2a_gpu_flip(base, (size_t)pitch * (h ? h : 1u),
-+                                         done, pitch);
-                     if (!show) show = done;
-                 } else {
-                     nv2a_pb_exec_flush();
-                 }
-                 present_pvideo_overlay(show);
+-                    if (!show) show = done;
+-                } else {
+-                    nv2a_pb_exec_flush();
+-                }
+-                present_pvideo_overlay(show);
 -                xbox_FramebufferWindowSet(dma_resolve(show), s_gpu.pitch);
 -                xbox_FramebufferWindowPresent(dma_resolve(show), s_gpu.pitch);
-+                xbox_FramebufferWindowSet(dma_resolve(show), pitch);
-+                xbox_FramebufferWindowPresent(dma_resolve(show), pitch);
-+                if (window) {
-+                    /* Converted on the CPU; the swap chain still shows it. */
-+                    uint32_t frame_w, frame_h;
-+                    const uint32_t *pixels = xbox_FramebufferPixels(&frame_w, &frame_h);
-+                    static unsigned cpu_frames;
-+                    if (pixels && nv2a_gpu_present_pixels(window, pixels, frame_w, frame_h, present_interval())) {
-+                        xbox_FramebufferSetDirectPresent();
-+                        /* 1, 10, 100...: a steady stream here is a surface
-+                         * the direct route never finds. */
-+                        if (++cpu_frames == 1 || cpu_frames == 10 || cpu_frames == 100 || cpu_frames % 1000 == 0)
-+                            fprintf(stderr, "[GPU] flip %u: shown from CPU pixels (%u so far; overlay %d)\n",
-+                                    s_gpu.flips, cpu_frames, pvideo_overlay_active());
-+                    }
-+                }
-             } else {
-                 nv2a_pb_exec_flush();
-             }
-+#else
-+            if (done) {
-+                extern void xbox_FramebufferWindowSetAA(uint32_t sy);
-+                extern void xbox_FramebufferWindowFrameStats(uint32_t draws);
-+                uint32_t sx, sy;
-+                surface_aa_scale(&sx, &sy);
-+                xbox_FramebufferWindowSetAA(present_h >= 960u ? sy : 1u);
-+                if (pitch == s_gpu.pitch)
-+                    present_pvideo_overlay(done);
-+                xbox_FramebufferWindowFrameStats(s_gpu.draws);
-+                xbox_FramebufferWindowSet(dma_resolve(done), pitch);
-+                xbox_FramebufferWindowPresent(dma_resolve(done), pitch);
-+            }
+-            } else {
+-                nv2a_pb_exec_flush();
+-            }
+-        } else {
+-            nv2a_pb_exec_flush();
+-        }
++#if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
++        nv2a_gpu_check_lost();
 +#endif
-         } else {
-             nv2a_pb_exec_flush();
-         }
-@@ -4580,22 +5862,22 @@ void nv2a_pb_exec_report(void)
++        show_drawn_surface();
+         if (pb_verbose_trace()) {
+             static unsigned n;
+             if (n++ < 8) {
+@@ -4580,22 +5745,22 @@ void nv2a_pb_exec_report(void)
  {
      s_gpu.flush_report++;
      nv2a_pb_exec_flush();
@@ -47773,7 +49156,7 @@ index d7c0f20..4475592 100644
              s_gpu.gpu_prepare_seconds, s_gpu.gpu_submit_seconds);
      {
          extern int xbox_ContigBlockCount(void);
-@@ -4604,14 +5886,29 @@ void nv2a_pb_exec_report(void)
+@@ -4604,14 +5769,29 @@ void nv2a_pb_exec_report(void)
                  xbox_ContigBlockCount(), g_cba_calls, g_cba_iters, s_dma_seconds,
                  100.0 * s_dma_seconds / (s_gpu.gpu_prepare_seconds + s_gpu.gpu_submit_seconds + 1e-9));
      }
@@ -47804,7 +49187,7 @@ index d7c0f20..4475592 100644
      if (current_time > previous_time)
          fprintf(stderr, "[GPU] presentation: %u flips, %.2f FPS over %.2f seconds\n", s_gpu.flips,
                  (double)(s_gpu.flips - previous_flips) * CLOCKS_PER_SEC / (current_time - previous_time),
-@@ -4723,11 +6020,8 @@ void nv2a_pb_exec_report(void)
+@@ -4723,11 +5903,8 @@ void nv2a_pb_exec_report(void)
                  nv_class_name(s_engine_class[i].class_id),
                  s_engine_class[i].count);
  
@@ -47818,6 +49201,12 @@ index d7c0f20..4475592 100644
  
      /* Top ten by frequency: selection sort over a small table, once every few
       * seconds, is not worth a better algorithm.
+@@ -4764,3 +5941,5 @@ void nv2a_pb_exec_report(void)
+     }
+     }    fflush(stderr);
+ }
++
++#include "gpu_queue_run.inl"
 diff --git a/src/kernel/nv2a_pb_scan.c b/src/kernel/nv2a_pb_scan.c
 index 341bcaa..f1989b1 100644
 --- a/src/kernel/nv2a_pb_scan.c
@@ -50872,7 +52261,7 @@ index 0000000..3c66853
 +/* A SPIR-V module's entry point name. */
 +std::string nv2a_spirv_entry_name(const void *code, size_t size);
 diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
-index 4916a66..da510ad 100644
+index 4916a66..7305d8c 100644
 --- a/src/kernel/xbox_memory_layout.c
 +++ b/src/kernel/xbox_memory_layout.c
 @@ -21,6 +21,7 @@
@@ -50883,7 +52272,7 @@ index 4916a66..da510ad 100644
  #endif
  
  /* XBE header field offsets (per xboxdevwiki.net/Xbe) */
-@@ -203,6 +204,39 @@ static int xbox_TiledAliasMappable(uintptr_t base, size_t tiled_size)
+@@ -203,7 +204,43 @@ static int xbox_TiledAliasMappable(uintptr_t base, size_t tiled_size)
      return view != NULL;
  }
  
@@ -50921,9 +52310,13 @@ index 4916a66..da510ad 100644
 +}
 +
  static HANDLE g_nv2a_ack_thread = NULL;
++static HANDLE g_tick_count_thread = NULL;
++static volatile LONG g_tick_count_stop = 0;
++static int g_nv2a_none;
  static volatile LONG g_nv2a_ack_stop = 0;
  
-@@ -240,8 +274,9 @@ static const struct { uint32_t offset; uint32_t busy_mask; } NV2A_ACK[] = {
+ /*
+@@ -240,8 +277,9 @@ static const struct { uint32_t offset; uint32_t busy_mask; } NV2A_ACK[] = {
       * acknowledge, reads it back still pending, and recurses into a native
       * stack overflow.
       *
@@ -50935,7 +52328,7 @@ index 4916a66..da510ad 100644
      { 0x000100, 0xFFFFFFFFu },  /* PMC_INTR_0    */
      { 0x001100, 0xFFFFFFFFu },  /* PBUS_INTR_0   */
      { 0x002100, 0xFFFFFFFFu },  /* PFIFO_INTR_0  */
-@@ -249,6 +284,88 @@ static const struct { uint32_t offset; uint32_t busy_mask; } NV2A_ACK[] = {
+@@ -249,6 +287,88 @@ static const struct { uint32_t offset; uint32_t busy_mask; } NV2A_ACK[] = {
      { 0x600100, 0xFFFFFFFFu },  /* PCRTC_INTR_0  */
  };
  
@@ -51024,7 +52417,7 @@ index 4916a66..da510ad 100644
  /*
   * Bits that must always read as SET. The mirror image of the table above:
   * where an interrupt-pending bit is false because nothing raises interrupts,
-@@ -374,13 +491,12 @@ static const struct { uint32_t offset; uint32_t idle_mask; } NV2A_IDLE[] = {
+@@ -374,13 +494,12 @@ static const struct { uint32_t offset; uint32_t idle_mask; } NV2A_IDLE[] = {
   *
   * Only RR. Bit 0 is RPBM, run/pause bus master, which software owns.
   */
@@ -51039,7 +52432,7 @@ index 4916a66..da510ad 100644
  
  static void ac97_clear_reset_bits(void)
  {
-@@ -402,6 +518,10 @@ static void ac97_clear_reset_bits(void)
+@@ -402,6 +521,10 @@ static void ac97_clear_reset_bits(void)
      }
  }
  
@@ -51050,7 +52443,7 @@ index 4916a66..da510ad 100644
  static LONG CALLBACK ac97_write_veh(PEXCEPTION_POINTERS ep)
  {
      DWORD code = ep->ExceptionRecord->ExceptionCode;
-@@ -470,6 +590,101 @@ static void ac97_arm_write_trap(void)
+@@ -470,6 +593,101 @@ static void ac97_arm_write_trap(void)
              XBOX_MCPX_BASE + AC97_NABM_OFFSET);
  }
  
@@ -51152,7 +52545,7 @@ index 4916a66..da510ad 100644
  /*
   * Command words the DSP stub completes instantly. A bring-up probe, not a
   * model.
-@@ -1032,6 +1247,11 @@ static void event_signals_tick(void)
+@@ -1032,6 +1250,11 @@ static void event_signals_tick(void)
  }
  
  static int s_nv2a_trace = 0;
@@ -51164,7 +52557,7 @@ index 4916a66..da510ad 100644
  
  /* The display framebuffer, as reported by AvSetDisplayMode. Checksummed once a
   * second so a run can answer the only question that matters before building a
-@@ -1106,15 +1326,20 @@ volatile uint32_t *xbox_Nv2aRegisterPointer(uint32_t offset, uint32_t bytes)
+@@ -1106,15 +1329,22 @@ volatile uint32_t *xbox_Nv2aRegisterPointer(uint32_t offset, uint32_t bytes)
  
  void xbox_Nv2aAcknowledgeHandshakes(void)
  {
@@ -51181,6 +52574,8 @@ index 4916a66..da510ad 100644
 +     * xbox_Nv2aRegisterPointer) once per run. */
 +    static volatile int offsets_checked;
 +    uint8_t *base = (uint8_t *)g_nv2a_memory;
++    if (g_nv2a_none)
++        return;         /* the renderer's waits for the host's GPU call this too */
 +    if (!offsets_checked || !base) {
 +        for (size_t i = 0; i < sizeof(NV2A_ACK) / sizeof(NV2A_ACK[0]); i++)
 +            if (!xbox_Nv2aRegisterPointer(NV2A_ACK[i].offset, 4)) {
@@ -51193,7 +52588,7 @@ index 4916a66..da510ad 100644
  }
  
  volatile int g_ack_phase;   /* diagnostic: where the ack thread is, for the watchdog */
-@@ -1150,13 +1375,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1150,13 +1380,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
          if (regs[0x008704 / 4] & 1u)
              regs[0x008700 / 4] = 0;
          regs[0x008100 / 4] = 0;
@@ -51208,7 +52603,7 @@ index 4916a66..da510ad 100644
          for (size_t i = 0; i < sizeof(NV2A_IDLE) / sizeof(NV2A_IDLE[0]); i++) {
              volatile uint32_t *r =
                  (volatile uint32_t *)((char *)regs + NV2A_IDLE[i].offset);
-@@ -1276,8 +1495,9 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1276,8 +1500,9 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                               * the walk's wall includes SwitchToThread yields
                               * while it waits for the GPU, which burn no CPU.
                               * cpu% near 100 = CPU-bound; low = waiting. */
@@ -51219,7 +52614,7 @@ index 4916a66..da510ad 100644
                              if (GetThreadTimes(GetCurrentThread(), &ft_c, &ft_e,
                                                 &ft_k, &ft_u)) {
                                  k = ((ULONGLONG)ft_k.dwHighDateTime << 32)
-@@ -1285,6 +1505,11 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1285,6 +1510,11 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                                  u = ((ULONGLONG)ft_u.dwHighDateTime << 32)
                                      | ft_u.dwLowDateTime;
                              }
@@ -51231,7 +52626,7 @@ index 4916a66..da510ad 100644
                              double cpu_s = ((double)(k - kick_cpu_k)
                                              + (double)(u - kick_cpu_u)) / 1e7;
                              kick_cpu_k = k;
-@@ -1317,7 +1542,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1317,7 +1547,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                          report_ms = e ? atol(e) : 10000;
                          if (report_ms < 100) report_ms = 100;
                      }
@@ -51240,7 +52635,49 @@ index 4916a66..da510ad 100644
                          last_report = now_ms;
                          nv2a_pb_scan_report();
                      }
-@@ -2158,6 +2383,13 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -1384,6 +1614,41 @@ fence_mirrors_tick();
+     return 0;
+ }
+ 
++/* Before xbox_MemoryLayoutInit: a title whose graphics library is native needs
++ * no graphics chip. There are no registers then and no thread to answer for
++ * them; what still touches one faults. */
++void xbox_Nv2aNone(void)
++{
++    g_nv2a_none = 1;
++}
++
++/* The kernel's tick count, which the chip's thread keeps otherwise. */
++static DWORD WINAPI tick_count_thread(LPVOID unused)
++{
++#ifdef _WIN32       /* where Sleep(1) can be 15 ms */
++    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* high resolution */, TIMER_ALL_ACCESS);
++#endif
++    (void)unused;
++    while (!InterlockedCompareExchange(&g_tick_count_stop, 0, 0)) {
++        *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
++                               + g_memory_offset) = GetTickCount();
++#ifdef _WIN32
++        LARGE_INTEGER due;
++        due.QuadPart = -10000;      /* 1 ms */
++        if (timer && SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
++            WaitForSingleObject(timer, INFINITE);
++            continue;
++        }
++#endif
++        Sleep(1);
++    }
++#ifdef _WIN32
++    if (timer)
++        CloseHandle(timer);
++#endif
++    return 0;
++}
++
+ static void xbox_Nv2aAckStart(void)
+ {
+     dsp_ack_init();
+@@ -2158,6 +2423,13 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
               * -- the title's first surface write then faults and the screen
               * stays black. */
              0x18000000,             /* 384 MB */
@@ -51254,7 +52691,7 @@ index 4916a66..da510ad 100644
              0,                      /* sentinel - let OS choose */
          };
  
-@@ -2251,8 +2483,12 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -2251,8 +2523,12 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
          if (tiled_size > XBOX_CONTIG_SIZE)
              tiled_size = XBOX_CONTIG_SIZE;
          const size_t n_bases = sizeof(try_bases) / sizeof(try_bases[0]);
@@ -51269,7 +52706,7 @@ index 4916a66..da510ad 100644
              g_memory_base = MapViewOfFileEx(
                  g_mapping_handle,
                  FILE_MAP_ALL_ACCESS,
-@@ -2261,7 +2497,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -2261,7 +2537,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                  hint            /* desired base address */
              );
              if (g_memory_base) {
@@ -51278,7 +52715,7 @@ index 4916a66..da510ad 100644
                      /* OS gave us a different address, retry */
                      UnmapViewOfFile(g_memory_base);
                      g_memory_base = NULL;
-@@ -2281,6 +2517,11 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -2281,6 +2557,11 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                      g_memory_base = NULL;
                      continue;
                  }
@@ -51290,7 +52727,7 @@ index 4916a66..da510ad 100644
                  break;
              }
          }
-@@ -2734,6 +2975,18 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -2734,6 +3015,18 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
       */
      {
          uintptr_t contig_native = XBOX_CONTIG_BASE + g_memory_offset;
@@ -51309,7 +52746,18 @@ index 4916a66..da510ad 100644
          g_contig_mapping = CreateFileMappingW(
              INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
              0, (DWORD)XBOX_CONTIG_SIZE, NULL);
-@@ -2786,10 +3039,15 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -2777,7 +3070,9 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+      * is to bridge the D3D8 entry point that owns the loop, not to start
+      * emulating NV2A. Nothing has needed that yet.
+      */
+-    {
++    if (g_nv2a_none) {
++        fprintf(stderr, "  NV2A: none, the title's graphics are native\n");
++    } else {
+         uintptr_t nv2a_native = XBOX_NV2A_BASE + g_memory_offset;
+         g_nv2a_memory = VirtualAlloc(
+             (LPVOID)nv2a_native,
+@@ -2786,10 +3081,15 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
              PAGE_READWRITE
          );
          /* The pushbuffer survey rides on the same poll, so either
@@ -51328,7 +52776,7 @@ index 4916a66..da510ad 100644
          if (g_nv2a_memory) {
              fprintf(stderr, "  NV2A register aperture: %u MB at Xbox VA "
                      "0x%08X (zeroed, no register semantics)\n",
-@@ -2863,6 +3121,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -2863,6 +3163,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
               * init. Until the DSP handshake is answered, the honest default is
               * the failure that gets further, with the correct behaviour one
               * variable away. */
@@ -51336,7 +52784,7 @@ index 4916a66..da510ad 100644
              if (getenv("RECOMP_AC97_READY")) {
                  /* The APU's registers have to fault so they can be routed to
                   * the emulated APU, which is the half that answers the DSP
-@@ -2918,6 +3177,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -2918,6 +3219,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                                  " (DirectSound will initialise)\n",
                          XBOX_MCPX_BASE + MCPX_AC97_CODEC_STATUS);
              }
@@ -51344,7 +52792,29 @@ index 4916a66..da510ad 100644
              fprintf(stderr, "  MCPX device aperture: %u MB at Xbox VA "
                      "0x%08X (APU/AC97/USB/NIC, zeroed)\n",
                      XBOX_MCPX_SIZE / (1024 * 1024), XBOX_MCPX_BASE);
-@@ -3259,6 +3519,10 @@ void xbox_MemoryLayoutShutdown(void)
+@@ -2951,6 +3253,8 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+ 
+     if (g_nv2a_memory) {
+         xbox_Nv2aAckStart();
++    } else if (g_nv2a_none) {
++        g_tick_count_thread = CreateThread(NULL, 0, tick_count_thread, NULL, 0, NULL);
+     }
+ 
+     /*
+@@ -3226,6 +3530,12 @@ void xbox_MemoryLayoutShutdown(void)
+         CloseHandle(g_nv2a_ack_thread);
+         g_nv2a_ack_thread = NULL;
+     }
++    if (g_tick_count_thread) {
++        InterlockedExchange(&g_tick_count_stop, 1);
++        WaitForSingleObject(g_tick_count_thread, 1000);
++        CloseHandle(g_tick_count_thread);
++        g_tick_count_thread = NULL;
++    }
+     if (g_nv2a_memory) {
+         VirtualFree(g_nv2a_memory, 0, MEM_RELEASE);
+         g_nv2a_memory = NULL;
+@@ -3259,6 +3569,10 @@ void xbox_MemoryLayoutShutdown(void)
      if (g_mcpx_memory) {
          VirtualFree(g_mcpx_memory, 0, MEM_RELEASE);
          g_mcpx_memory = NULL;
@@ -51355,7 +52825,7 @@ index 4916a66..da510ad 100644
      }
      if (g_flash_memory) {
          VirtualFree(g_flash_memory, 0, MEM_RELEASE);
-@@ -3588,6 +3852,8 @@ static uint32_t g_contig_next = XBOX_CONTIG_BASE + 0x1000u;
+@@ -3588,6 +3902,8 @@ static uint32_t g_contig_next = XBOX_CONTIG_BASE + 0x1000u;
  static struct { uint32_t addr, size; int free; } g_contig_blocks[CONTIG_MAX_BLOCKS];
  static int g_contig_block_count;
  static SRWLOCK g_contig_lock = SRWLOCK_INIT;
@@ -51364,7 +52834,7 @@ index 4916a66..da510ad 100644
  
  static void contig_insert(int at, uint32_t addr, uint32_t size, int is_free)
  {
-@@ -3612,6 +3878,7 @@ uint32_t xbox_ContiguousAlloc(uint32_t size, uint32_t alignment)
+@@ -3612,6 +3928,7 @@ uint32_t xbox_ContiguousAlloc(uint32_t size, uint32_t alignment)
       * provenance queries need to tell a genuine contiguous allocation from an
       * ordinary-RAM numeric collision at all times. */
      AcquireSRWLockExclusive(&g_contig_lock);
@@ -51372,7 +52842,7 @@ index 4916a66..da510ad 100644
      size = (size + 4095u) & ~4095u;
      if (size == 0) size = 4096;
  
-@@ -3672,6 +3939,7 @@ int xbox_ContiguousFree(uint32_t addr)
+@@ -3672,6 +3989,7 @@ int xbox_ContiguousFree(uint32_t addr)
      if (!xbox_HeapReclaimEnabled())
          return 0;
      AcquireSRWLockExclusive(&g_contig_lock);
@@ -51380,7 +52850,7 @@ index 4916a66..da510ad 100644
      for (i = 0; i < g_contig_block_count; i++) {
          if (g_contig_blocks[i].addr != addr || g_contig_blocks[i].free)
              continue;
-@@ -3752,8 +4020,24 @@ static int contig_block_at(uint32_t off, uint32_t *start_off, uint32_t *size)
+@@ -3752,8 +4070,24 @@ static int contig_block_at(uint32_t off, uint32_t *start_off, uint32_t *size)
      int i, found = 0;
      int it = 0;
  
@@ -51405,7 +52875,7 @@ index 4916a66..da510ad 100644
      for (i = 0; i < g_contig_block_count; i++) {
          uint32_t s;
          it++;
-@@ -3764,6 +4048,7 @@ static int contig_block_at(uint32_t off, uint32_t *start_off, uint32_t *size)
+@@ -3764,6 +4098,7 @@ static int contig_block_at(uint32_t off, uint32_t *start_off, uint32_t *size)
              if (start_off) *start_off = s;
              if (size)      *size = g_contig_blocks[i].size;
              found = 1;
@@ -51413,7 +52883,7 @@ index 4916a66..da510ad 100644
              break;
          }
      }
-@@ -3810,10 +4095,72 @@ int xbox_ContiguousOwnsHead(uint32_t offset)
+@@ -3810,10 +4145,72 @@ int xbox_ContiguousOwnsHead(uint32_t offset)
      return found;
  }
  
@@ -51488,7 +52958,7 @@ index 4916a66..da510ad 100644
  }
  
  /* Pages the APU actually wrote through the redirect (clash diagnostic). */
-@@ -4017,6 +4364,22 @@ uint8_t *xbox_ApuPhysicalPointer(uint64_t physical, uint32_t bytes)
+@@ -4017,6 +4414,22 @@ uint8_t *xbox_ApuPhysicalPointer(uint64_t physical, uint32_t bytes)
      return xbox_DmaPhysicalPointer(physical, bytes);
  }
  
@@ -53958,14 +55428,15 @@ index 16424c4..4a3d794 100644
  /** Read/write N bytes at a flat Xbox memory address. */
  #define MEM8(addr)   (*(volatile uint8_t  *)XBOX_PTR(addr))
 diff --git a/tests/d3d8_smoke/CMakeLists.txt b/tests/d3d8_smoke/CMakeLists.txt
-index 734dbc8..a9d750e 100644
+index 734dbc8..8561d27 100644
 --- a/tests/d3d8_smoke/CMakeLists.txt
 +++ b/tests/d3d8_smoke/CMakeLists.txt
-@@ -19,12 +19,25 @@ if(WIN32)
+@@ -19,12 +19,26 @@ if(WIN32)
          test_nv2a_shader.c
          ../../src/kernel/nv2a_pb_scan.c
          ../../src/kernel/nv2a_pb_exec.c
 -        ../../src/kernel/nv2a_gpu_d3d11.cpp
++        ../../src/kernel/gpu_queue.c
 +        ../../src/kernel/nv2a_gpu.cpp
 +        ../../src/kernel/nv2a_gfx_d3d11.cpp
 +        ../../src/kernel/nv2a_gfx_d3d12.cpp
@@ -53991,7 +55462,7 @@ index 734dbc8..a9d750e 100644
          target_compile_options(d3d8_smoke PRIVATE /W3)
      endif()
 diff --git a/tests/d3d8_smoke/test_nv2a_shader.c b/tests/d3d8_smoke/test_nv2a_shader.c
-index 0650472..4cde854 100644
+index 0650472..475692f 100644
 --- a/tests/d3d8_smoke/test_nv2a_shader.c
 +++ b/tests/d3d8_smoke/test_nv2a_shader.c
 @@ -4,19 +4,24 @@
@@ -54656,7 +56127,7 @@ index 0650472..4cde854 100644
      nv2a_gpu_invalidate();
      state.textures[0].source = (const uint8_t *)texels; state.textures[0].source_bytes = 4;
      state.textures[0].width = state.textures[0].height = 1; state.textures[0].pitch = 4; state.textures[0].decode_context = texels;
-@@ -1128,15 +1243,315 @@ static void test_gpu(void)
+@@ -1128,15 +1243,412 @@ static void test_gpu(void)
      nv2a_gpu_invalidate();
  }
  
@@ -54707,7 +56178,8 @@ index 0650472..4cde854 100644
 +
 +/* The colour of a surface at a place in the world: white lit, black in shadow. */
 +static uint32_t shadow_receive(uint8_t *map, uint32_t stage, float x, float y, float z)
-+{
+ {
+-    TestVertex *vertices = (TestVertex *)((uint8_t *)memory + 0x4000);
 +    static uint32_t color[64];
 +    uint32_t valid[136] = {15,15,15};
 +    uint32_t program[136][4] = {
@@ -54949,9 +56421,105 @@ index 0650472..4cde854 100644
 +    nv2a_gpu_invalidate();
 +}
 +
++/* Particles behind a waterfall (see_through, nv2a_gpu.cpp). The title draws
++ * the falls, then a cloud of puffs; the marks around each let the renderer
++ * blend a puff behind the falls as if it had come before them. So the marked
++ * picture, falls first, must be the unmarked one with the puffs first -- also
++ * for many puffs over one another, which once added up to a solid cloud. */
++static uint32_t see_color[64], see_depth[64];
++
++static int see_volume(void *context, uint32_t level, uint32_t x, uint32_t y, uint32_t z, uint32_t *color)
++{
++    (void)context; (void)level; (void)x; (void)y; (void)z;
++    *color = 0xFFFFFFFF;
++    return 1;
++}
++
++static void see_draw(float w, float red, float green, float blue, float alpha, uint32_t source, uint32_t destination)
++{
++    static uint32_t white = 0xFFFFFFFF;
++    Nv2aGpuDraw state = {0};
++    Nv2aGpuVertex vertices[3] = {0};
++    uint32_t index;
++    state.color = (uint8_t *)see_color; state.depth = (uint8_t *)see_depth;
++    state.width = state.height = state.clip_width = state.clip_height = 8;
++    state.pitch = state.depth_pitch = 32; state.bytes_per_pixel = 4; state.color_mask = 0x01010101;
++    state.depth_format = 2; state.depth_enable = 1; state.depth_function = 0x207;
++    state.blend_enable = source != 0; state.blend_source = source; state.blend_destination = destination;
++    state.blend_equation = 0x8006;
++    state.stage_program = 1u | (2u << 15); state.combiners.control = 1;
++    state.combiners.rgb_input[0] = 0x08040000; state.combiners.rgb_output[0] = 0xC00;
++    state.combiners.alpha_input[0] = 0x00002014; state.combiners.alpha_output[0] = 0xC00;
++    state.combiners.final_input[0] = 0x0000000C; state.combiners.final_input[1] = 0x00001C80;
++    for (index = 0; index < 4; index += 3) {
++        Nv2aGpuTexture *texture = &state.textures[index];
++        texture->source = (const uint8_t *)&white; texture->source_bytes = 4; texture->pitch = 4;
++        texture->width = texture->height = 1; texture->linear = index == 0;
++        texture->decode = gpu_decode; texture->decode_context = &white;
++        if (index == 3) { texture->depth = 1; texture->format = 0x06; texture->decode_volume = see_volume; }
++    }
++    for (index = 0; index < 3; index++) {
++        vertices[index].position[2] = 100; vertices[index].position[3] = w;
++        vertices[index].diffuse[0] = red; vertices[index].diffuse[1] = green;
++        vertices[index].diffuse[2] = blue; vertices[index].diffuse[3] = alpha;
++        vertices[index].texture[0][3] = vertices[index].texture[3][3] = 1;
++    }
++    vertices[1].position[0] = 16; vertices[2].position[1] = 16;
++    check("see-through draw accepted", nv2a_gpu_draw(&state, vertices, 3));
++}
++
++static void see_falls(void)
++{
++    see_draw(20, 0.80f, 0.85f, 0.90f, 0.45f, 0x302, 0x303);
++    see_draw(18, 0.60f, 0.65f, 0.70f, 0.40f, 0x302, 0x303);
++}
++
++static void see_puffs(float w, uint32_t kind)
++{
++    uint32_t count = kind == 3 ? 1 : kind == 1 ? 6 : 30;
++    while (count--) {
++        if (kind == 0) see_draw(w, 0.45f, 0.30f, 0.15f, 0.30f, 0x302, 0x303);
++        else if (kind == 1) see_draw(w, 0.45f, 0.30f, 0.15f, 0.25f, 0x302, 1);
++        else if (kind == 2) see_draw(w, 0.135f, 0.090f, 0.045f, 0.30f, 1, 0x303);
++        else see_draw(w, 0.45f, 0.30f, 0.15f, 1, 0, 0);
++    }
++}
++
++static uint32_t see_picture(int marked, int puffs_first, float w, uint32_t kind)
++{
++    uint32_t index;
++    nv2a_gpu_invalidate();
++    for (index = 0; index < 64; index++) { see_color[index] = 0xFF305070; see_depth[index] = 0xFFFFFF00; }
++    if (puffs_first) see_puffs(w, kind);
++    if (marked) nv2a_gpu_host_marker(0x5EE00001u);
++    see_falls();
++    if (marked) { nv2a_gpu_host_marker(0x5EE00002u); nv2a_gpu_host_marker(0x5EE00003u); }
++    if (!puffs_first) see_puffs(w, kind);
++    if (marked) nv2a_gpu_host_marker(0x5EE00004u);
++    nv2a_gpu_sync();
++    return see_color[9];
++}
++
++static void test_gpu_see_through(void)
++{
++    static const char *const kinds[] = {"smoke", "sparks", "smoke times its alpha", "a solid piece"};
++    uint32_t kind;
++    for (kind = 0; kind < 4; kind++) {
++        uint32_t behind = see_picture(1, 0, 60, kind), first = see_picture(0, 1, 60, kind);
++        uint32_t before = see_picture(1, 0, 6, kind), last = see_picture(0, 0, 6, kind);
++        int shift, near_enough = 1;
++        /* Each blend rounds to a whole step. */
++        for (shift = 0; shift < 24; shift += 8)
++            if (abs((int)((behind >> shift) & 255u) - (int)((first >> shift) & 255u)) > 4) near_enough = 0;
++        printf("see-through, %s: behind the falls %08X, drawn before them %08X; in front %08X, unmarked %08X\n",
++               kinds[kind], behind, first, before, last);
++        check("particles behind the falls as if drawn before them", near_enough);
++        check_color_near("particles in front of the falls as they were", before, last);
++    }
++}
++
 +int main(void)
- {
--    TestVertex *vertices = (TestVertex *)((uint8_t *)memory + 0x4000);
++{
 +    TestVertex *vertices;
      const uint32_t attributes[] = {0, 3, 9, 10};
      uint32_t index, attribute;
@@ -54975,7 +56543,7 @@ index 0650472..4cde854 100644
      check("DMA rejects overflowing address",
            xbox_DmaPhysicalPointer(UINT64_MAX, 4) == NULL);
      check("register aperture resolves DMA registers",
-@@ -1145,7 +1560,6 @@ int main(int argument_count, char **arguments)
+@@ -1145,7 +1657,6 @@ int main(int argument_count, char **arguments)
            xbox_Nv2aRegisterPointer(1, 4) == NULL);
      check("register aperture rejects out-of-bounds span",
            xbox_Nv2aRegisterPointer(sizeof nv2a_registers - 4, 8) == NULL);
@@ -54983,7 +56551,7 @@ index 0650472..4cde854 100644
      if (getenv("NV2A_GPU_DEPTH_ONLY")) {
          _putenv_s("RECOMP_GPU_EXPERIMENTAL_DEPTH", "1");
          check("minimal D3D11 device", nv2a_gpu_available());
-@@ -1153,31 +1567,27 @@ int main(int argument_count, char **arguments)
+@@ -1153,31 +1664,28 @@ int main(int argument_count, char **arguments)
          printf("nv2a_shader_depth: %s\n", failures ? "FAILED" : "ALL PASS");
          return failures ? 1 : 0;
      }
@@ -55016,6 +56584,7 @@ index 0650472..4cde854 100644
 +    test_gpu_shadow_level(100, 0.1f);
 +    test_gpu_shadow_level(1005, 0.1f);    /* the title's farthest light seen */
 +    test_gpu_shadow_level(1005, 251);
++    test_gpu_see_through();
      _putenv_s("RECOMP_FB_DUMP", "");
      _putenv_s("RECOMP_TEX_DUMP", "");
      _putenv_s("RECOMP_RASTER_TEST", "");
@@ -55032,7 +56601,7 @@ index 0650472..4cde854 100644
      method(0x1D90, 0xFF000000);
      method(0x1D8C, 0xFFFFFF00);
      method(0x1D94, 0xF3);
-@@ -1206,13 +1616,13 @@ int main(int argument_count, char **arguments)
+@@ -1206,13 +1714,13 @@ int main(int argument_count, char **arguments)
      method(0x0288, 0x0000000C);
      method(0x028C, 0x00001C80);
      draw(5, 3);
@@ -55049,7 +56618,7 @@ index 0650472..4cde854 100644
      method(0x1E70, 1);
      method(0x0AC0, 0x08040000);
      method(0x030C, 1);
-@@ -1226,7 +1636,7 @@ int main(int argument_count, char **arguments)
+@@ -1226,7 +1734,7 @@ int main(int argument_count, char **arguments)
          vertices[index].diffuse[0] = 1;
      }
      draw(5, 3);
@@ -55058,7 +56627,7 @@ index 0650472..4cde854 100644
      method(0x0300, 1);
      method(0x033C, 0x0204);
      method(0x0340, 128);
-@@ -1236,7 +1646,7 @@ int main(int argument_count, char **arguments)
+@@ -1236,7 +1744,7 @@ int main(int argument_count, char **arguments)
      }
      draw(5, 3);
      check("alpha discard preserves depth", (memory[0x2000 / 4 + 3 * 8 + 3] >> 8) == 100);
@@ -55067,7 +56636,7 @@ index 0650472..4cde854 100644
      method(0x0300, 0);
      method(0x030C, 0);
      method(0x1D94, 0xF0);
-@@ -1252,12 +1662,15 @@ int main(int argument_count, char **arguments)
+@@ -1252,12 +1760,15 @@ int main(int argument_count, char **arguments)
      vertices[2].position[0] = 8;
      vertices[3].position[1] = 8;
      draw(8, 4);
@@ -55086,7 +56655,7 @@ index 0650472..4cde854 100644
      vertices[1].position[3] = 1;
      method(0x0304, 0);
      method(0x1D94, 0xF0);
-@@ -1271,7 +1684,8 @@ int main(int argument_count, char **arguments)
+@@ -1271,7 +1782,8 @@ int main(int argument_count, char **arguments)
      float_method(0x0A20, 2); float_method(0x0A24, 2);
      float_method(0x0A28, 0); float_method(0x0A2C, 0);
      draw(5, 3);
@@ -55096,7 +56665,7 @@ index 0650472..4cde854 100644
      method(0x1D94, 0xF0);
      method(0x1E9C, 0);
      method(0x0B00, 0);
-@@ -1306,7 +1720,7 @@ int main(int argument_count, char **arguments)
+@@ -1306,7 +1818,7 @@ int main(int argument_count, char **arguments)
      method(0x0AC0, 0x08040000);
      memory[0x3000 / 4] = 0xFFFFFFFF;
      draw(5, 3);
@@ -55105,7 +56674,7 @@ index 0650472..4cde854 100644
      memory[0x1000 / 4 + 48] = 0x12345678;
      method(0x020C, 24u | (32u << 16));
      method(0x1D94, 0xF0);
-@@ -1314,7 +1728,7 @@ int main(int argument_count, char **arguments)
+@@ -1314,7 +1826,7 @@ int main(int argument_count, char **arguments)
      check("surface format is independent of clip-to-pitch ratio", memory[0x1000 / 4 + 3 * 6 + 3] == 0xFF204080);
      check("narrow render target preserves following memory", memory[0x1000 / 4 + 48] == 0x12345678);
      method(0x020C, 32u | (32u << 16));
@@ -55114,7 +56683,7 @@ index 0650472..4cde854 100644
          for (index = 0; index < 6; index++) memory[0x6000 / 4 + index * 32] = 0xFF804020;
          for (index = 0; index < 3; index++) {
              vertices[index].texture0[0] = 1; vertices[index].texture0[1] = vertices[index].texture0[2] = 0;
-@@ -1322,22 +1736,22 @@ int main(int argument_count, char **arguments)
+@@ -1322,22 +1834,22 @@ int main(int argument_count, char **arguments)
          method(0x1B00, 0x6000); method(0x1B04, (6u << 8) | (1u << 16) | 4u);
          method(0x1E70, 3); method(0x0AC0, 0x08200000); method(0x1D94, 0xF0);
          draw(5, 3);
@@ -55142,7 +56711,7 @@ index 0650472..4cde854 100644
          method(0x1E60, 1); method(0x0288, 0xC); method(0x028C, 0x1C80); method(0x1E70, 1);
          {
              uint32_t texels[16];
-@@ -1355,13 +1769,13 @@ int main(int argument_count, char **arguments)
+@@ -1355,13 +1867,13 @@ int main(int argument_count, char **arguments)
              method(0x0AC0, 0x0A200000); method(0x0260, 0x0000201A);
              method(0x1E70, 1u | (4u << 5) | (15u << 10)); method(0x1E78, 0); method(0x1D94, 0xF0);
              draw(5, 3);
@@ -55159,7 +56728,7 @@ index 0650472..4cde854 100644
              {
                  const uint32_t expected_dot_texels[4] = {13,9,10,6};
                  uint32_t mapping;
-@@ -1374,14 +1788,17 @@ int main(int argument_count, char **arguments)
+@@ -1374,14 +1886,17 @@ int main(int argument_count, char **arguments)
                  for (mapping = 0; mapping < 4; mapping++) {
                      method(0x1E74, mapping | (mapping << 4)); method(0x1D94, 0xF0);
                      draw(5, 3);
@@ -56211,21 +57780,22 @@ index bf2faa3..a445693 100644
          # Exit trace, for functions that return with a register the caller
          # relied on holding something else. Entry tracing alone cannot show
 diff --git a/tools/recomp/manual_scan.py b/tools/recomp/manual_scan.py
-index b74a7c7..585af56 100644
+index b74a7c7..6c1b96f 100644
 --- a/tools/recomp/manual_scan.py
 +++ b/tools/recomp/manual_scan.py
-@@ -21,6 +21,10 @@ _SUB_DEF_RE = re.compile(r"^void (sub_([0-9A-Fa-f]{8}))\(void\)\s*(?:\{|$)", re.
+@@ -21,6 +21,11 @@ _SUB_DEF_RE = re.compile(r"^void (sub_([0-9A-Fa-f]{8}))\(void\)\s*(?:\{|$)", re.
  # recomp_manual.c wraps rather than replaces some functions: it defines sub_X
  # itself and calls the generated body as sub_X_gen.
  _WRAP_RE = re.compile(r"^extern void (sub_([0-9A-Fa-f]{8}))_gen\(void\);", re.M)
 +# A macro wrapper, LIFTED_LEAF(XXXXXXXX): it expands to an `extern void
 +# sub_X_gen(void);` and a `void sub_X(void)` definition that the regexes above
-+# cannot see through the token pasting, so it counts as both.
-+_LIFTED_RE = re.compile(r"^LIFTED_LEAF\(([0-9A-Fa-f]{8})\)", re.M)
++# cannot see through the token pasting, so it counts as both. LIFTED_D3D and
++# NATIVE_D3D list the functions a second hand-written file wraps.
++_LIFTED_RE = re.compile(r"^(?:LIFTED_LEAF|LIFTED_D3D|NATIVE_D3D)\(([0-9A-Fa-f]{8})\)", re.M)
  
  
  def strip_disabled(src):
-@@ -89,4 +93,5 @@ def scan(path):
+@@ -89,4 +94,5 @@ def scan(path):
      skip = {int(m.group(2), 16) for m in _SUB_DEF_RE.finditer(live)}
      wrap = {int(m.group(2), 16) for m in _WRAP_RE.finditer(live)}
      referenced = {int(m.group(1), 16) for m in _REF_RE.finditer(live)}

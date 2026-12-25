@@ -258,6 +258,8 @@ extern MCPXAPUState *mcpx_apu_init_standalone_mapped(uint8_t *ram_ptr, APUPhysic
 extern uint8_t *xbox_ApuPhysicalPointer(uint64_t physical, uint32_t bytes);
 extern bool apu_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
                                  uint32_t fault_xbox_va, int is_write);
+extern int native_d3d_without_chip(void);
+extern void xbox_Nv2aNone(void);
 extern int xbox_Nv2aNativeFencesEnabled(void);
 extern int xbox_Nv2aSoftwareMethodHandler(uint32_t routine, uint32_t context);
 
@@ -342,7 +344,8 @@ static LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep)
         {
             uint32_t xbox_va = (uint32_t)(fault_addr - (uintptr_t)g_xbox_mem_offset);
             if (xbox_va >= 0xFD000000u && xbox_va < 0xFE000000u) {
-                if (nv2a_hook_handle_mmio(ep->ContextRecord, fault_addr, xbox_va,
+                /* with native drawing there are none, and this is a mistake */
+                if (!native_d3d_without_chip() && nv2a_hook_handle_mmio(ep->ContextRecord, fault_addr, xbox_va,
                         ep->ExceptionRecord->ExceptionInformation[0] != 0))
                     return EXCEPTION_CONTINUE_EXECUTION;
                 return EXCEPTION_CONTINUE_SEARCH;
@@ -870,6 +873,7 @@ static int guest_main(void)
 
     /* Step 2: Initialize Xbox memory layout */
     printf("Initializing Xbox memory layout...\n");
+    if (native_d3d_without_chip()) xbox_Nv2aNone();
     if (!xbox_MemoryLayoutInit(xbe_data, xbe_size)) {
         MessageBoxA(NULL, "Failed to initialize Xbox memory layout.\n"
                     "The required virtual address range may be unavailable.",
@@ -888,7 +892,8 @@ static int guest_main(void)
      * memory layout (it re-protects a page inside the register aperture) and
      * after the VEH handler above is installed (that is what routes the
      * faults). */
-    nv2a_hook_init(g_xbox_mem_offset);
+    if (!native_d3d_without_chip())
+        nv2a_hook_init(g_xbox_mem_offset);
 
     /* The USB host controllers: traps their registers (they fault into the
      * VEH above) and attaches the host's XInput pad. After the memory layout,
@@ -979,7 +984,7 @@ static int guest_main(void)
      * object is the context D3D gives KeConnectInterrupt (0x001A4350, vector
      * 3). Unregistered, the fence wait slept forever ~10 s into boot. Needs
      * the dispatch table, hence after recomp_dispatch_init. */
-    if (xbox_Nv2aNativeFencesEnabled()
+    if (!native_d3d_without_chip() && xbox_Nv2aNativeFencesEnabled()
             && xbox_Nv2aSoftwareMethodHandler(0x0019D840u, 0x001A4350u) < 0)
         fprintf(stderr, "[BOOT] D3D software-method handler not registered\n");
     /* Push-buffer fixups (types 3 and 4, nearly all of them) run on the

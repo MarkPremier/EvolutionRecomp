@@ -70,6 +70,7 @@ set(GAME_SOURCES
     src/main.c
     src/recomp_manual.c
     src/d3d_wait.c
+    src/native_d3d.c
     src/vy_watch.c
     src/game_files.c
     # Add game-specific sources here, e.g.:
