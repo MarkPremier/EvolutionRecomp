@@ -56,6 +56,7 @@ extern int xbox_FramebufferFullscreen(void);
 extern void xbox_SetPresentInterval(int interval);
 extern void nv2a_gpu_set_wide_factor(float factor);
 extern void nv2a_gpu_set_projection_registers(const int *registers, int count);
+extern void shader_seed_start(void);   /* shader_seed.c */
 extern void xbox_Nv2aSetVblankRate(double hz);
 extern void xbox_SetFlipUnlimited(int on);
 extern void xbox_FramebufferSetWindowAspect(float aspect);
@@ -4931,6 +4932,7 @@ void video_settings_start(const char *game_dir)
     snprintf(s_game_dir, sizeof s_game_dir, "%s", game_dir);
     write_patch(game_dir);
     nv2a_gpu_set_projection_registers(projections, 2);
+    shader_seed_start();
     apply_aspect();
     xbox_FramebufferSetWindowAspect(aspect_ratio());
     apply_frames();

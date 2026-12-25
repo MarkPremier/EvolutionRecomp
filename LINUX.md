@@ -83,8 +83,8 @@ If it doesn't start, or the controls don't respond, send `turok_linux.log`
 
 Saves, the shader cache and a disc view of symlinks go to
 `~/.local/share/evolutionrecomp/linux-native`, apart from any Windows saves.
-The first visit to an area may hitch briefly while shaders compile; later
-runs use the cache.
+In the first run some things may appear a moment late while shaders compile;
+later runs use the cache.
 
 ## Building from source
 

@@ -160,6 +160,17 @@ most recently are loaded in the background when the game starts, so a
 level's first frame no longer makes them (11 ms of it at the jungle's
 start); after a shader change they are compiled then instead of in play.
 `RECOMP_SHADER_PRELOAD=0` turns that off.
+A machine's first run has no such list, so the game brings one
+(`src/shader_seed.inc`, made by `tools/make_shader_seed.py`): the 203 pixel
+shaders the whole game was seen to use, compiled in the background in the
+first 20 seconds or so (`RECOMP_SHADER_SEED=0` turns that off). They are the
+renderer's own settings. The vertex programs are the game's, built by it as it
+runs, and are not included: those still compile when first needed. At
+Chapter 10's start, with an empty cache, half of the new things were over
+2.1 s late on Direct3D 12 and are now 0.2 to 0.4 s; on Vulkan 0.49 s became
+0.34 s. The longest is still about 1 s. The renderer's own first shaders
+compile side by side, so the first picture of a first run comes about 0.1 s
+sooner.
 On Direct3D 12 and Vulkan a draw also needs a pipeline, the driver's own
 compile of its shaders and state. New ones are made in the background and the
 draw is left out until then, so objects appeared a few frames late, some 300
@@ -983,6 +994,7 @@ and the pickup checks run the original visibility and update-distance gates.
 | `src/dlss_bridge.cpp` | `dlss_bridge.dll`: NVIDIA DLSS as DLAA for Temporal AA's "dlaa" (NGX D3D11: initialise with a project id, check DLSS is available, create the DLAA feature at the scene's size, evaluate it with the scene's colour before the HUD, its depth as R32_FLOAT, the motion vectors and the jitter). On the toolkit's Direct3D 12 and Vulkan renderers it records in the renderer's own command list instead (Vulkan: built in when the SDK's and Khronos's Vulkan headers are there). Built only with NVIDIA's SDK; the renderer loads it when "dlaa" is chosen |
 | `src/vy_watch.c` | Diagnostic: a CPU data breakpoint on one guest dword of the game thread, recording each writing instruction (resolve with the build's .map) and the values written; under `RECOMP_FALL_TRACE`, `RECOMP_VY_WATCH=1` watches the player's vertical speed, `=y` its height, `=p` its path position, `=g` the gun's sideways offset, reported every quarter second (`RECOMP_BOB_TRACE=1` also logs the walk bob's sideways target, sub_0017F8C0 from 0x149FB5) |
 | `src/shadow_level.c` | The level's floors, walls and ceilings read from the game's memory, for the shadow map (Shadows "enhanced") |
+| `src/shader_seed.c`, `src/shader_seed.inc` | The pixel shaders to compile at a machine's first start |
 | `src/d3d_wait.c` | D3D BlockOnTime's lost wake-up: it patches a software method into the fence slot it waits for and sleeps until the method runs, trusting the slot while DMA GET is 8 KB short of it; the executor left GET unpublished while it took a call to be open, which was most of the time, so the patch could land in a slot already read and the game froze with the GPU idle past the fence. The cause is fixed in the toolkit's walker (a called buffer's JUMP back to its CALL now closes the call, so GET is published through the walk; `RECOMP_PB_JUMP_RETURN=0` undoes it). As a backstop a watcher sets the wait's event once it has lasted 5 ms with the GPU past the time waited for on two looks running (`RECOMP_BLOCK_WATCH=0` turns it off, `RECOMP_BLOCK_WATCH_MS` sets the 5; `RECOMP_BLOCK_WATCH_TEST=<n>` loses every n-th wake-up to exercise it) |
 | `seeds/manual_seeds.json` | Functions only reached through pointers (XPP init) |
 | `seeds/recomp_extra_seeds.json` | Functions the disassembler misses, found by the upstream recompiler or at runtime (`tools.seed_from_log` on an `[ICALL] Failed to resolve` log). Includes the player-action thunks (`mov eax,[ecx]; mov [ecx+0x3A4],0; jmp [eax+N]`) reached only through runtime-built tables; without them fire, pause and previous weapon did nothing. `py -3 tools/scan_missed_functions.py <default.xbe> src/recomp/gen` lists code still missing (after switch tables, in gaps) to seed; its remaining five hits are data or interior addresses |
