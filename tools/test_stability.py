@@ -85,6 +85,15 @@ def game_functions(root, output):
     (output / "movie_subtitles_under_test.inc").write_text(
         source[source.index("#define OVERLAY_KEEP_MS"):source.index("/* ── The voices' marks")] +
         source[source.index("/* How well a line is heard"):source.index("/* ── The weapon wheel (PC Settings")], encoding="utf-8")
+    (output / "footsteps_under_test.inc").write_text(
+        function(source, "static float guest_float(") + function(source, "static void put_guest_float(uint32_t va, float value)\n") +
+        source[source.index("/* ── Walk bob (sub_00149BE0)"):source.index("/* ── Gun sway in the air")] +
+        # A define only, for the test's stubs: the functions come after them.
+        ("#define HAVE_GENERATED_BOB 1\n" if (root / "src/recomp/gen/recomp_0031.c").exists() else ""), encoding="utf-8")
+    (output / "sound_fades_under_test.inc").write_text(
+        source[source.index("/* ── Sound fades at any frame rate"):source.index("/* ── The voices' marks")], encoding="utf-8")
+    (output / "footsteps_generated.inc").write_text(generated_fixture(
+        root / "src/recomp/gen/recomp_0031.c", ["void sub_00149BE0_gen(void)"], "BOB"), encoding="utf-8")
     (output / "controller_aim_under_test.inc").write_text(
         function(source, "static float guest_float(") +
         source[source.index("extern void sub_00142280_gen(void);"):source.index("/* ── Native mouse look")],
@@ -188,6 +197,8 @@ def main():
     graphics = ["d3d11.lib", "d3d12.lib", "dxgi.lib", "d3dcompiler.lib", "user32.lib"]
     for name, libraries in (
         ("game_fixes.c", []),
+        ("footsteps.c", []),
+        ("sound_fades.c", []),
         ("game_files.c", ["user32.lib", "gdi32.lib"]),
         ("video_settings.c", ["user32.lib", "gdi32.lib"]),
         ("controls_startup.c", ["user32.lib"]),

@@ -2961,6 +2961,7 @@ void sub_001642A0(void)
 extern void sub_0002F580_gen(void);
 static void subtitles(void);   /* below */
 static void mark_voices(void);
+static void sound_fades(void);
 
 void sub_0002F580(void)
 {
@@ -2968,6 +2969,7 @@ void sub_0002F580(void)
     video_settings_mouse_look();
     subtitles();
     mark_voices();
+    sound_fades();
 }
 
 /* ── Draw distance (sub_0003C9E0) ──────────────────────────────
@@ -3956,6 +3958,45 @@ static uint32_t recording_playing(uint32_t sound, int depth)
     return 0;
 }
 
+/* ── Sound fades at any frame rate ──────────────────────────────
+ *
+ * The sound engine turns a fade's seconds into steps by the updates a second
+ * the game told it to expect (its +0x24: 20), then takes a step an update --
+ * and the game updates it once a frame. A sound's end, the music's and the
+ * wind's in flight so ran the faster the higher the frame rate: a second's
+ * fade took a third of one at 60 fps and 0.08 at 240. The rate is raised with
+ * the frame rate above 60 (the Xbox ran at 60 or less), so a fade lasts as
+ * long as at 60. Only the fades read it. RECOMP_SOUND_FADE_FIX=0 leaves it. */
+#define SOUND_FADE_RATE   20.0f
+#define SOUND_FADE_WINDOW 500u   /* ms the frame rate is measured over */
+
+/* The rate for this many frames in this many ms. */
+static float sound_fade_rate(uint32_t frames, uint32_t ms)
+{
+    float fps = ms ? (float)frames * 1000.0f / (float)ms : 0.0f;
+    return fps > 60.0f ? SOUND_FADE_RATE * fps / 60.0f : SOUND_FADE_RATE;
+}
+
+/* Once a frame (sub_0002F580). */
+static void sound_fades(void)
+{
+    static int enabled = -1;
+    static uint32_t since, frames;
+    static float rate = SOUND_FADE_RATE;
+    uint32_t engine = TUROK_MEM32(SOUND_ENGINE), now = video_settings_ticks(), bits;
+    if (enabled < 0) enabled = !(getenv("RECOMP_SOUND_FADE_FIX") && *getenv("RECOMP_SOUND_FADE_FIX") == '0');
+    if (!enabled) return;
+    frames++;
+    if (now - since >= SOUND_FADE_WINDOW) {
+        rate = sound_fade_rate(frames, now - since);
+        since = now;
+        frames = 0;
+    }
+    if (!engine) return;
+    memcpy(&bits, &rate, 4);
+    TUROK_MEM32(engine + 0x24u) = bits;
+}
+
 /* ── The voices' marks (Sound Options, off by default; issue #39) ──
  *
  * Dialogue's "centre" gives the story's lines, those Subtitles shows as such,
@@ -4907,20 +4948,45 @@ void sub_0014D6A0(void)
  * the player's speed over about a tenth of a second: the last position is
  * moved, for the length of the call, to where that speed would have come
  * from. Steady walking gives the same bob as before. RECOMP_BOB_TRACE logs
- * the raw and smoothed movement per frame. */
+ * the raw and smoothed movement per frame.
+ *
+ * The same function plays the player's footsteps (issue #53), and lets the
+ * enemies hear them (sub_001480A0: the surface's sound, then a noise with a
+ * radius of 30): when the bob is near the bottom of its swing (+0x40C under
+ * 0.025) and the player moved more than 0.1 units forwards or sideways this
+ * frame. That is 6 units a second at 60 fps but 14.4 at 144, more than the
+ * player runs, so the steps fell silent as the frame rate rose. Above 60 fps
+ * the call now sees a 60th of a second and the movement of one at the same
+ * speed. The bob's own factor is movement over time, so it stays the same;
+ * its eases get the real time back (sub_0017F8C0 below).
+ *
+ * On land +0x50C keeps two steps 0.15 s apart. Wading (+0x45C bit 0x80) has
+ * its own sound and nothing to space it: it starts again on each frame near
+ * the bottom of the swing, two or so at 60 fps. There the frames between
+ * 60ths see too short a time to step in. RECOMP_FOOTSTEP_FIX=0 as the
+ * original. At 60 fps and below nothing changes. */
 extern void sub_00149BE0_gen(void);
+
+#define STEP_FRAME       (1.0f / 60.0f)
+#define STEP_SHORT_FRAME 0.002f   /* 0.1 units in this would be 50 a second */
+static float s_bob_seconds;       /* the real frame time while the call sees another */
 
 #define BOB_SMOOTH_SECONDS 0.1f
 #define BOB_MAX_SPEED      40.0f   /* a teleport or respawn is not walking */
 
 /* The ease (sub_0017F8C0, cdecl: value *, target, rate, seconds: value +=
  * (target - value) x rate x seconds, not past the target) as the walk bob
- * calls it for the sideways offset (returning to 0x149FB5): under
- * RECOMP_BOB_TRACE, its arguments. */
+ * calls it for the sideways offset (returning to 0x149FB5) and two more: the
+ * real frame time, and under RECOMP_BOB_TRACE its arguments. */
 extern void sub_0017F8C0_gen(void);
 void sub_0017F8C0(void)
 {
     static int trace = -1;
+    if (s_bob_seconds > 0.0f) {
+        uint32_t from = TUROK_MEM32(g_esp);
+        if (from == 0x00149FB5u || from == 0x00149FF6u || from == 0x0014A009u)
+            put_guest_float(g_esp + 0x10u, s_bob_seconds);
+    }
     if (trace < 0) trace = getenv("RECOMP_BOB_TRACE") != NULL;
     if (trace && TUROK_MEM32(g_esp) == 0x00149FB5u) {
         uint32_t value = TUROK_MEM32(g_esp + 4u);
@@ -4932,13 +4998,18 @@ void sub_0017F8C0(void)
 
 void sub_00149BE0(void)
 {
-    static int trace = -1;
-    static struct { uint32_t player; float vx, vz; } smooth[4];
+    static int trace = -1, steps = -1;
+    static struct { uint32_t player; float vx, vz, since; } smooth[4];
     uint32_t player = g_ecx, old_x = 0, old_z = 0, new_x = 0, new_z = 0;
     float dt = guest_float(g_esp + 4u), dx = 0, dz = 0, vx = 0, vz = 0;
+    float seen = dt, wait = 0;
     int slot = -1, i;
 
     if (trace < 0) trace = getenv("RECOMP_BOB_TRACE") != NULL;
+    if (steps < 0) {
+        const char *env = getenv("RECOMP_FOOTSTEP_FIX");
+        steps = !(env && env[0] == '0');
+    }
     if (player && dt > 0.001f && dt < 0.5f) {
         float x = guest_float(player + 0x38u), z = guest_float(player + 0x40u), speed, k;
         for (i = 0; i < 4 && smooth[i].player != player; i++) {}
@@ -4946,7 +5017,7 @@ void sub_00149BE0(void)
             for (i = 0; i < 4 && smooth[i].player; i++) {}
             if (i == 4) i = 0;
             smooth[i].player = player;
-            smooth[i].vx = smooth[i].vz = 0;
+            smooth[i].vx = smooth[i].vz = smooth[i].since = 0;
         }
         slot = i;
         dx = x - guest_float(player + 0xACu);
@@ -4960,12 +5031,28 @@ void sub_00149BE0(void)
         smooth[slot].vz += (vz - smooth[slot].vz) * k;
         old_x = TUROK_MEM32(player + 0xACu);
         old_z = TUROK_MEM32(player + 0xB4u);
-        put_guest_float(player + 0xACu, x - smooth[slot].vx * dt);
-        put_guest_float(player + 0xB4u, z - smooth[slot].vz * dt);
+        if (steps && dt < STEP_FRAME) {
+            seen = STEP_FRAME;
+            if (TUROK_MEM32(player + 0x45Cu) & 0x80u) {   /* wading: a look every 60th */
+                smooth[slot].since += dt;
+                /* a little early, or 61 fps would look at half its frames and miss steps */
+                if (smooth[slot].since >= 0.9f * STEP_FRAME) smooth[slot].since = 0;
+                else seen = STEP_SHORT_FRAME;
+            } else {
+                smooth[slot].since = 0;
+            }
+            put_guest_float(g_esp + 4u, seen);
+            s_bob_seconds = dt;
+        }
+        put_guest_float(player + 0xACu, x - smooth[slot].vx * seen);
+        put_guest_float(player + 0xB4u, z - smooth[slot].vz * seen);
         new_x = TUROK_MEM32(player + 0xACu);
         new_z = TUROK_MEM32(player + 0xB4u);
     }
+    if (trace && player) wait = guest_float(player + 0x50Cu);
     sub_00149BE0_gen();
+    s_bob_seconds = 0;
+    if (trace && player && guest_float(player + 0x50Cu) > wait) fprintf(stderr, "[STEP] dt %.4f\n", dt);
     if (slot >= 0) {
         /* Put the real last position back, unless something in the call set
          * a new one. */
