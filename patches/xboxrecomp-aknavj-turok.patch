@@ -17,6 +17,34 @@ index b946ee9..7861ba3 100644
      enable_language(CXX)
  endif()
  
+diff --git a/NOTICE b/NOTICE
+index f2a4948..26eb631 100644
+--- a/NOTICE
++++ b/NOTICE
+@@ -33,6 +33,9 @@ LGPL-2.1-or-later — extracted from xemu
+   src/apu/apu_shim.h is this project's own file but is released under the
+   same licence, because it exists only to host the extracted APU code.
+ 
++  src/apu/native_sound.c is this project's own mixer; its voices follow
++  apu_vp.c closely, so it is released under the same licence.
++
+   Licensed under the GNU Lesser General Public License, version 2.1 or (at
+   your option) any later version. The full text is in LICENSES/LGPL-2.1.txt;
+   the canonical copy is
+diff --git a/README.md b/README.md
+index 2a7fbc6..07cf325 100644
+--- a/README.md
++++ b/README.md
+@@ -688,6 +688,9 @@ its own D3D8LTCG. All by [@sp00nznet](https://github.com/sp00nznet).*
+ - `RECOMP_PAD_SCRIPT` and `RECOMP_PAD_LIVE` drive a pad headless (#144)
+ - Up to four pads (`RECOMP_USB_PADS`), stick steps in pad scripts, and a
+   rumble transfer no longer ends a control request (#154)
++- A title whose XInput functions are replaced needs none of it:
++  `src/usb/native_pads.h` gives it the same four pads (host pads, scripts,
++  keyboard and mouse) as reports at the console's rate, without a bus
+ 
+ **NV2A**
+ 
 diff --git a/docs/runtime/nv2a-d3d11-backend.md b/docs/runtime/nv2a-d3d11-backend.md
 index 2703e0c..d6f2ed5 100644
 --- a/docs/runtime/nv2a-d3d11-backend.md
@@ -32,10 +60,15 @@ index 2703e0c..d6f2ed5 100644
  | [nv2a_shader_cpu.h](../../src/d3d/nv2a_shader_cpu.h) | Shared NV2A descriptor definitions and numerical/decoding helpers; also used by the separate CPU path |
  | [d3d8_swizzle.h](../../src/d3d/d3d8_swizzle.h) | Shared swizzle, packed-format and DXT decoding |
 diff --git a/src/apu/CMakeLists.txt b/src/apu/CMakeLists.txt
-index 6bc60e7..0c9ad99 100644
+index 6bc60e7..00ed7f0 100644
 --- a/src/apu/CMakeLists.txt
 +++ b/src/apu/CMakeLists.txt
-@@ -22,7 +22,6 @@ add_library(xbox_apu STATIC
+@@ -18,11 +18,11 @@ add_library(xbox_apu STATIC
+     apu_core.c
+     apu_vp.c
+     apu_dsp.c
++    native_sound.c
+     dsp/dsp.c
      dsp/dsp_cpu.c
      dsp/dsp_dma.c
      apu_mmio_hook.c
@@ -43,7 +76,7 @@ index 6bc60e7..0c9ad99 100644
      ${SAMPLERATE_SOURCES}
  )
  
-@@ -47,6 +46,7 @@ if(MSVC)
+@@ -47,6 +47,7 @@ if(MSVC)
  endif()
  
  if(WIN32)
@@ -51,7 +84,7 @@ index 6bc60e7..0c9ad99 100644
      # xaudio2_8 for XAudio2Create, which apu_xaudio2.c calls directly.
      # It was missing: nothing had ever referenced this library from a linked
      # target, so the archive was built and never pulled in, and the first
-@@ -56,5 +56,6 @@ if(WIN32)
+@@ -56,5 +57,6 @@ if(WIN32)
  else()
      # Linux: platform layer (Win32 primitives on POSIX) + SDL2 audio + libm
      find_package(SDL2 REQUIRED)
@@ -59,10 +92,10 @@ index 6bc60e7..0c9ad99 100644
      target_link_libraries(xbox_apu PRIVATE platform SDL2::SDL2 m)
  endif()
 diff --git a/src/apu/README.md b/src/apu/README.md
-index 103d9e1..daa9c28 100644
+index 103d9e1..2fb73ae 100644
 --- a/src/apu/README.md
 +++ b/src/apu/README.md
-@@ -31,6 +31,23 @@ and mixes software voices into it; it must not clear hardware output or
+@@ -31,12 +31,40 @@ and mixes software voices into it; it must not clear hardware output or
  generate 1024/2048 replacement frames each tick. Muting clears the packet,
  and the inactive-hardware path clears stale VP data before software mixing.
  
@@ -86,6 +119,57 @@ index 103d9e1..daa9c28 100644
  XAudio2 queue saturation applies backpressure while releasing the APU lock.
  The waveOut fallback also waits before reusing an in-flight buffer. Submission
  failures and two-second queue stalls are reported and stop host output,
+ rather than silently dropping packets or overwriting a playing buffer.
+-Windows requests 1ms timer resolution for this audio cadence and balances
+-the request on monitor shutdown.
++Windows waits between packets on a high-resolution timer of the frame
++thread's own; the process's timer resolution is left alone.
++
++A title's Stop can spin until its voice is reported idle. The hardware walks
++its lists every 0.67ms, but the frames here are made eight at a time, so a
++voice the title stops wakes the frame thread and is reported between frames
++(`mcpx_apu_vp_report_stopped`). An interrupt the title cannot take at that
++instant is tried again for up to a millisecond without sleeping.
++
++A fault inside the emulated APU is contained: that frame or register write
++is dropped, the fault logged, and the title goes on. Windows uses structured
++exceptions; on Linux the host's SIGSEGV handler must pass faults to
++`xbox_PosixMmioFault` and be installed with SA_NODEFER.
+ 
+ The Windows producer uses MMCSS Audio scheduling. Packet deadlines retain
+ up to eight packet intervals of catch-up rather than discarding time after
+@@ -81,10 +109,31 @@ correct command results. Guest audio state transitions, sustained playback,
+ spatial/effects fidelity and soundtrack coverage require separate validation.
+ Audible source output alone does not establish complete audio compatibility.
+ 
++## Sound Without the Chip
++
++`native_sound.h` is the chip's 256 voices as a library, for a title whose
++DirectSound is replaced where it reaches the hardware. The host tells it what
++DirectSound worked out (formats, bins, volumes, pitch, filters, the filters
++that place a sound), gives it the title's own buffers and packets, and starts
++and stops the voices; there are no registers, lists, page tables, traps or
++effects programs. `xbox_SoundCreate(service)` starts the same output thread
++without the emulated processors; `service` is called, as the APU's interrupt
++was, when a voice has something to tell (`xbox_SoundEvents`): a stream's slot
++that has been played, a sound that has ended.
++
++The voices sound as the emulated ones do: decoding, resampling, low-pass and
++placing are the same arithmetic. What the effects programs made of the 32 bins
++is a fixed mix here (`xbox_sound_output`), measured from Turok Evolution's; a
++title whose programs do more, reverb for one, needs more than that. Envelopes
++other than a release, and the LFOs, are not there either. `RECOMP_APU_RESAMPLE`,
++`RECOMP_APU_WAV` and `RECOMP_AUDIO_SILENT` work as before, and
++`RECOMP_APU_DIAG` prints the time it takes.
++
+ ## Files
+ 
+ | File | LOC | Purpose |
+ |------|-----|---------|
++| `native_sound.h`, `native_sound.c` | 935 | The voices without the chip, for a replaced DirectSound |
+ | `apu.h` | 70 | **Public API** — init, shutdown, MMIO, mixer voices |
+ | `apu_state.h` | 525 | APU state struct (VP, GP, EP, DSP core, 256 voices) |
+ | `apu_regs.h` | 366 | MCPX APU register definitions and field masks |
 diff --git a/src/apu/apu.h b/src/apu/apu.h
 index daaac64..aa96883 100644
 --- a/src/apu/apu.h
@@ -122,10 +206,18 @@ index daaac64..aa96883 100644
      volatile int     active;       /* 1 = playing, 0 = stopped */
      volatile int     looping;      /* 1 = loop, 0 = one-shot */
 diff --git a/src/apu/apu_core.c b/src/apu/apu_core.c
-index c5c8a86..ee8ab47 100644
+index c5c8a86..ad48d6c 100644
 --- a/src/apu/apu_core.c
 +++ b/src/apu/apu_core.c
-@@ -85,9 +85,22 @@ uint8_t *mcpx_apu_ram_address(uint64_t addr, uint32_t bytes)
+@@ -19,6 +19,7 @@
+  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#include "native_sound.h"
+ #include "apu_state.h"
+ #include "apu.h"
+ #include "apu_xaudio2.h"
+@@ -85,9 +86,22 @@ uint8_t *mcpx_apu_ram_address(uint64_t addr, uint32_t bytes)
          uint8_t *pointer = g_state->physical_mapper(addr, bytes);
          if (pointer)
              return pointer;
@@ -151,7 +243,7 @@ index c5c8a86..ee8ab47 100644
      }
      uint32_t a = (uint32_t)addr & 0x0FFFFFFFu;
      size_t mapped = g_xbox_map_size ? g_xbox_map_size : g_xbox_total_ram;
-@@ -101,6 +114,56 @@ uint8_t *mcpx_apu_ram_address(uint64_t addr, uint32_t bytes)
+@@ -101,11 +115,71 @@ uint8_t *mcpx_apu_ram_address(uint64_t addr, uint32_t bytes)
      return g_apu_ram_ptr + (a & 0x03FFFFFFu);
  }
  
@@ -208,7 +300,22 @@ index c5c8a86..ee8ab47 100644
  /* The interrupt line, as the frame thread sees it. update_irq used to call
   * pci_irq_assert, which is an empty stub here, so DirectSound's service
   * routine never ran and no voice completion ever reached it. */
-@@ -135,6 +198,10 @@ extern void xbox_worker_stack_free(int slot);
+ static volatile LONG s_irq_line;
+ 
++/* xbox_SoundCreate (native_sound.h): the title's function for what the voices
++ * have to tell. With it there is no chip here, only its output. */
++static void (*s_service)(void);
++
++/* The title is to be interrupted. */
++static bool irq_waiting(void)
++{
++    return s_service ? xbox_sound_waiting() != 0 : InterlockedCompareExchange(&s_irq_line, 0, 0) != 0;
++}
++
+ static void update_irq(MCPXAPUState *d)
+ {
+     if (d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE_TRAPPED) {
+@@ -135,6 +209,10 @@ extern void xbox_worker_stack_free(int slot);
  extern uint32_t xbox_GetConnectedInterrupt(uint32_t vector);
  extern uint32_t xbox_AllocThreadTib(void);
  extern int xbox_IrqlBlocksInterrupts(void);
@@ -219,26 +326,62 @@ index c5c8a86..ee8ab47 100644
  extern int xbox_IrqlEnterInterrupt(int level);
  extern void xbox_IrqlLeaveInterrupt(int saved);
  #if defined(_MSC_VER)
-@@ -158,12 +225,15 @@ static void apu_deliver_irq(MCPXAPUState *d)
-     uint32_t kint, routine, context;
+@@ -150,29 +228,37 @@ extern APU_TLS uint32_t g_fs_base;
+  * a worker stack for the call, a TIB of this thread's own, and a hold-off
+  * while a guest thread sits at raised IRQL, which is when the single-CPU
+  * console could not have taken the interrupt. The routine acknowledges by
+- * writing ISTS, which drops the line through update_irq. */
++ * writing ISTS, which drops the line through update_irq. A title served by
++ * native_sound.c has its function called in the same way. */
+ static void apu_deliver_irq(MCPXAPUState *d)
+ {
+     static int tib_ready;
+-    static unsigned held_off;
+-    uint32_t kint, routine, context;
++    static int64_t held_since;   /* by a raised IRQL; 0: it is not */
++    uint32_t kint = 0, routine = 0, context = 0;
      uint8_t *guest_ram = (uint8_t *)(uintptr_t)xbox_GetMemoryOffset();
-     apu_guest_fn fn;
+-    apu_guest_fn fn;
 -    int slot;
++    apu_guest_fn fn = s_service;
 +    int slot, force = 0;
  
-     if (!InterlockedCompareExchange(&s_irq_line, 0, 0))
-         return;
+-    if (!InterlockedCompareExchange(&s_irq_line, 0, 0))
+-        return;
 -    if (xbox_IrqlBlocksInterrupts() && ++held_off <= 50)
 -        return;
+-    held_off = 0;
+-    kint = xbox_GetConnectedInterrupt(APU_VECTOR);
+-    if (!kint)
+-        return;
+-    routine = *(uint32_t *)(guest_ram + kint + 0);
+-    context = *(uint32_t *)(guest_ram + kint + 4);
+-    fn = routine ? recomp_lookup(routine) : NULL;
+-    if (!fn)
++    if (!irq_waiting())
+         return;
 +    if (xbox_IrqlBlocksInterrupts()) {
-+        if (++held_off <= 50)
++        int64_t now = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
++        if (!held_since) held_since = now;
++        if (now - held_since < 33000)   /* 50 frames */
 +            return;
 +        force = 1;   /* a raise that never lowers must not silence audio */
 +    }
-     held_off = 0;
-     kint = xbox_GetConnectedInterrupt(APU_VECTOR);
-     if (!kint)
-@@ -185,7 +255,27 @@ static void apu_deliver_irq(MCPXAPUState *d)
++    held_since = 0;
++    if (!fn) {
++        kint = xbox_GetConnectedInterrupt(APU_VECTOR);
++        if (!kint)
++            return;
++        routine = *(uint32_t *)(guest_ram + kint + 0);
++        context = *(uint32_t *)(guest_ram + kint + 4);
++        fn = routine ? recomp_lookup(routine) : NULL;
++        if (!fn)
++            return;
++    }
+     if (!tib_ready) {
+         uint32_t tib = xbox_AllocThreadTib();
+         if (!tib)
+@@ -185,7 +271,27 @@ static void apu_deliver_irq(MCPXAPUState *d)
          return;
  
      qemu_mutex_unlock(&d->lock);
@@ -266,7 +409,7 @@ index c5c8a86..ee8ab47 100644
          xbox_worker_stack_free(slot);
          qemu_mutex_lock(&d->lock);
          return;
-@@ -196,7 +286,9 @@ static void apu_deliver_irq(MCPXAPUState *d)
+@@ -196,13 +302,15 @@ static void apu_deliver_irq(MCPXAPUState *d)
      g_esp -= 4; *(uint32_t *)(guest_ram + g_esp) = kint;
      g_esp -= 4; *(uint32_t *)(guest_ram + g_esp) = 0xDEADBEEFu;
      { int _irql = xbox_IrqlEnterInterrupt(16); fn(); xbox_IrqlLeaveInterrupt(_irql); }
@@ -276,7 +419,14 @@ index c5c8a86..ee8ab47 100644
      xbox_worker_stack_free(slot);
      qemu_mutex_lock(&d->lock);
  
-@@ -288,7 +380,7 @@ void mcpx_apu_write(void *opaque, hwaddr addr, uint64_t val,
+     {
+         static unsigned n;
+-        if (n++ < 3) {
++        if (!s_service && n++ < 3) {
+             fprintf(stderr, "[APU] interrupt delivered to 0x%08X -> %s\n",
+                     routine, (g_eax & 1) ? "claimed" : "declined");
+             fflush(stderr);
+@@ -288,7 +396,7 @@ void mcpx_apu_write(void *opaque, hwaddr addr, uint64_t val,
          break;
      case NV_PAPU_FEMEMDATA:
          /* 'magic write' - value written to FEMEMADDR on notify completion */
@@ -285,7 +435,7 @@ index c5c8a86..ee8ab47 100644
          qatomic_set(&d->regs[addr], (uint32_t)val);
          break;
      default:
-@@ -346,9 +438,15 @@ void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
+@@ -346,9 +454,15 @@ void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
  
      /* Try XAudio2 first (lower latency) */
      if (xa2_init()) {
@@ -301,7 +451,7 @@ index c5c8a86..ee8ab47 100644
      fprintf(stderr, "[APU] XAudio2 unavailable, falling back to waveOut\n");
  
      WAVEFORMATEX wfx = { 0 };
-@@ -405,8 +503,9 @@ void mcpx_apu_monitor_finalize(MCPXAPUState *d)
+@@ -405,8 +519,17 @@ void mcpx_apu_monitor_finalize(MCPXAPUState *d)
  /* Optional raw PCM capture for offline analysis (RECOMP_APU_WAV=<base>):
   * <base>.emu.raw = EP/DSP mixdown before the software mixer,
   * <base>.mix.raw = what is actually submitted to the audio backend. */
@@ -309,10 +459,18 @@ index c5c8a86..ee8ab47 100644
 +static FILE *g_wav_emu, *g_wav_mix, *g_wav_6ch;
  static int g_wav_init;
 +extern int mcpx_apu_surround_window(const int16_t (**frames)[6]);
++
++/* The six channels of the window in frame_buf: from the GP, or native_sound.c. */
++static int16_t s_native_six[256][6];
++static void surround_window(const int16_t (**frames)[6])
++{
++    if (s_service) *frames = (const int16_t (*)[6])s_native_six;
++    else mcpx_apu_surround_window(frames);
++}
  
  static void apu_wav_capture(const int16_t (*buf)[2], int n, int mix)
  {
-@@ -419,12 +518,19 @@ static void apu_wav_capture(const int16_t (*buf)[2], int n, int mix)
+@@ -419,12 +542,19 @@ static void apu_wav_capture(const int16_t (*buf)[2], int n, int mix)
              g_wav_emu = fopen(path, "wb");
              snprintf(path, sizeof(path), "%s.mix.raw", base);
              g_wav_mix = fopen(path, "wb");
@@ -326,13 +484,13 @@ index c5c8a86..ee8ab47 100644
      }
 +    if (!mix && g_wav_6ch) {
 +        const int16_t (*surround)[6];
-+        mcpx_apu_surround_window(&surround);
++        surround_window(&surround);
 +        fwrite(surround, sizeof(int16_t) * 6, n, g_wav_6ch);
 +    }
  }
  
  /* Declick: a sound that is cut off abruptly makes the mix step from a large
-@@ -499,6 +605,32 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
+@@ -499,6 +629,32 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
          apu_wav_capture((const int16_t (*)[2])d->monitor.frame_buf,
                          num_samples, 1);
  
@@ -348,7 +506,7 @@ index c5c8a86..ee8ab47 100644
 +        if (xa2_channels() == 6) {
 +            static int16_t surround_out[MIXER_FRAME_SAMPLES][6];
 +            const int16_t (*rings)[6];
-+            mcpx_apu_surround_window(&rings);
++            surround_window(&rings);
 +            for (int i = 0; i < num_samples; i++) {
 +                int left = rings[i][0] + d->monitor.frame_buf[i][0], right = rings[i][2] + d->monitor.frame_buf[i][1];
 +                surround_out[i][0] = (int16_t)(left > 32767 ? 32767 : left < -32768 ? -32768 : left);
@@ -365,7 +523,60 @@ index c5c8a86..ee8ab47 100644
          xa2_submit_samples((const int16_t *)d->monitor.frame_buf, num_samples);
          return;
      }
-@@ -569,11 +701,38 @@ static void throttle(MCPXAPUState *d)
+@@ -561,6 +717,52 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
+  * Throttle (timing control for frame pacing)
+  * ============================================================ */
+ 
++#if defined(_WIN32)
++#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
++#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
++#endif
++static HANDLE g_frame_wake;   /* mcpx_apu_wake, for a thread in frame_wait */
++#endif
++
++/* The frame thread has something to look at: a pause, a voice stopped. */
++void mcpx_apu_wake(MCPXAPUState *d)
++{
++    qemu_cond_signal(&d->cond);
++#if defined(_WIN32)
++    if (g_frame_wake) SetEvent(g_frame_wake);
++#endif
++}
++
++/* The frame thread's wait between frames, d->lock let go meanwhile, over
++ * early at a mcpx_apu_wake. By a high-resolution timer: a condition's wait
++ * ends on the system's 15.6 ms tick, so waits of 5 ms took 8 to 15 and the
++ * frames came in bursts. (timeBeginPeriod would do too, but for the whole
++ * process, and that slowed Turok Evolution's intro movie to a few fps.) */
++static void frame_wait(MCPXAPUState *d, int64_t us)
++{
++#if defined(_WIN32)
++    static HANDLE timer;
++    static bool tried;
++    if (!tried) {
++        tried = true;
++        timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
++        if (timer) g_frame_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
++    }
++    if (timer && g_frame_wake) {
++        LARGE_INTEGER due;
++        due.QuadPart = -us * 10;
++        if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
++            HANDLE either[2] = {timer, g_frame_wake};
++            qemu_mutex_unlock(&d->lock);
++            WaitForMultipleObjects(2, either, FALSE, (DWORD)(us / 1000 + 20));
++            qemu_mutex_lock(&d->lock);
++            return;
++        }
++    }
++#endif
++    qemu_cond_timedwait(&d->cond, &d->lock, (int)((us + 999) / 1000));
++}
++
+ static void throttle(MCPXAPUState *d)
+ {
+     if (d->ep_frame_div % 8) {
+@@ -569,16 +771,62 @@ static void throttle(MCPXAPUState *d)
  
      int64_t now_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
  
@@ -403,15 +614,46 @@ index c5c8a86..ee8ab47 100644
 +    }
 +
      while (!d->pause_requested) {
++        /* A voice the title stops meanwhile (which wakes this) is reported at
++         * once; it may be waiting for that. */
++        while (!s_service && mcpx_apu_vp_report_stopped(d)) {
++            update_irq(d);
++            d->set_irq = false;
++            apu_deliver_irq(d);
++        }
          now_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
-         int64_t remaining_ms = (d->next_frame_time_us - now_us) / 1000;
-@@ -592,6 +751,79 @@ static void throttle(MCPXAPUState *d)
+-        int64_t remaining_ms = (d->next_frame_time_us - now_us) / 1000;
+-        if (remaining_ms > 0) {
+-            qemu_cond_timedwait(&d->cond, &d->lock, (int)remaining_ms);
++        int64_t remaining_us = d->next_frame_time_us - now_us;
++        if (remaining_us >= 1000) {
++            /* The title was not to be interrupted just then, as a rule for a
++             * few microseconds: tried again for a while without a sleep, which
++             * takes a millisecond at best. */
++            for (int64_t until = now_us + 1000; irq_waiting() &&
++                                                qemu_clock_get_us(QEMU_CLOCK_REALTIME) < until;) {
++                qemu_mutex_unlock(&d->lock);
++                for (int i = 0; i < 64; i++) YieldProcessor();
++                qemu_mutex_lock(&d->lock);
++                apu_deliver_irq(d);
++            }
++            if (irq_waiting()) remaining_us = 1000;
++            frame_wait(d, remaining_us);
++            apu_deliver_irq(d);
+         } else {
+             break;
+         }
+@@ -592,6 +840,128 @@ static void throttle(MCPXAPUState *d)
   * se_frame - Process one audio frame (VP -> GP -> EP pipeline)
   * ============================================================ */
  
 +static double g_apu_yield_s;     /* RECOMP_APU_DIAG: time given away to the title */
 +
-+#if defined(_MSC_VER)
++#if defined(__linux__)
++#include <setjmp.h>
++#include <signal.h>
++#endif
++#if defined(_MSC_VER) || defined(__linux__)
 +/* Containment. The emulated APU walks voice lists, SGE tables and DSP code
 + * that the title is rewriting as it goes, with no lock between them (on
 + * hardware a half-written value only plays a wrong sample); each crash so
@@ -424,6 +666,22 @@ index c5c8a86..ee8ab47 100644
 + * the game goes on (register writes still run, as DirectSound waits on them). */
 +static volatile LONG g_apu_faults;
 +
++#if defined(__linux__)
++/* Where a fault on this thread goes on from, while a stage or a write runs. */
++static __thread sigjmp_buf *t_apu_recover;
++
++/* From the fault handler (xbox_PosixMmioFault), with a fault no register
++ * page explains. The handler must not have the signal blocked (SA_NODEFER):
++ * a register write runs inside it, and the mask is left as it is here. */
++void xbox_ApuFaultRecover(uintptr_t pc, uintptr_t address)
++{
++    sigjmp_buf *recover = t_apu_recover;
++    if (!recover) return;
++    fprintf(stderr, "[APU] fault at %p, address %p\n", (void *)pc, (void *)address);
++    t_apu_recover = NULL;
++    siglongjmp(*recover, 1);
++}
++#else
 +static int apu_fault_filter(unsigned long code)
 +{
 +    switch (code) {
@@ -435,6 +693,7 @@ index c5c8a86..ee8ab47 100644
 +    }
 +    return EXCEPTION_CONTINUE_SEARCH;
 +}
++#endif
 +
 +static bool apu_fault_limit(void)
 +{
@@ -450,20 +709,38 @@ index c5c8a86..ee8ab47 100644
 +
 +#endif
 +
-+static void se_stage(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME], bool dsp)
++enum { STAGE_VOICES, STAGE_DSP, STAGE_NATIVE };
++static const char *const k_stages[] = {"the voice processor", "the DSP frame", "the mixer"};
++
++static void se_stage(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME], int stage)
 +{
 +#if defined(_MSC_VER)
 +    unsigned long code = 0;
 +    if (apu_fault_limit()) return;
 +    __try {
++#elif defined(__linux__)
++    sigjmp_buf here, *outer = t_apu_recover;
++    if (apu_fault_limit()) return;
++    if (sigsetjmp(here, 0)) {
++        t_apu_recover = outer;
++        memset(mixbins, 0, sizeof(float) * NUM_MIXBINS * NUM_SAMPLES_PER_FRAME);
++        apu_fault_report(k_stages[stage], SIGSEGV);
++        if (stage == STAGE_NATIVE) xbox_sound_faulted();
++        return;
++    }
++    t_apu_recover = &here;
 +#endif
-+    if (dsp) mcpx_apu_dsp_frame(d, mixbins);
++    if (stage == STAGE_NATIVE) xbox_sound_mix(mixbins);
++    else if (stage == STAGE_DSP) mcpx_apu_dsp_frame(d, mixbins);
 +    else mcpx_apu_vp_frame(d, mixbins);
 +#if defined(_MSC_VER)
 +    } __except (apu_fault_filter(code = GetExceptionCode())) {
 +        memset(mixbins, 0, sizeof(float) * NUM_MIXBINS * NUM_SAMPLES_PER_FRAME);
-+        apu_fault_report(dsp ? "the DSP frame" : "the voice processor", code);
++        apu_fault_report(k_stages[stage], code);
++        if (stage == STAGE_NATIVE) xbox_sound_faulted();
 +    }
++#elif defined(__linux__)
++    t_apu_recover = outer;
 +#endif
 +}
 +
@@ -477,6 +754,16 @@ index c5c8a86..ee8ab47 100644
 +    } __except (apu_fault_filter(code = GetExceptionCode())) {
 +        apu_fault_report("a register write", code);
 +    }
++#elif defined(__linux__)
++    sigjmp_buf here, *outer = t_apu_recover;
++    if (sigsetjmp(here, 0)) {
++        t_apu_recover = outer;
++        apu_fault_report("a register write", SIGSEGV);
++        return;
++    }
++    t_apu_recover = &here;
++    write(d, addr, val, size);
++    t_apu_recover = outer;
 +#else
 +    write(d, addr, val, size);
 +#endif
@@ -485,7 +772,7 @@ index c5c8a86..ee8ab47 100644
  static void se_frame(MCPXAPUState *d)
  {
      mcpx_apu_update_dsp_preference(d);
-@@ -614,9 +846,31 @@ static void se_frame(MCPXAPUState *d)
+@@ -614,15 +984,69 @@ static void se_frame(MCPXAPUState *d)
      float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
      memset(mixbins, 0, sizeof(mixbins));
  
@@ -501,9 +788,9 @@ index c5c8a86..ee8ab47 100644
 +        if (diag < 0) diag = getenv("RECOMP_APU_DIAG") != NULL;
 +        if (!frequency.QuadPart) QueryPerformanceFrequency(&frequency);
 +        QueryPerformanceCounter(&t0);
-+        se_stage(d, mixbins, false);
++        se_stage(d, mixbins, STAGE_VOICES);
 +        QueryPerformanceCounter(&t1);
-+        se_stage(d, mixbins, true);
++        se_stage(d, mixbins, STAGE_DSP);
 +        QueryPerformanceCounter(&t2);
 +        mcpx_apu_monitor_frame(d);
 +        QueryPerformanceCounter(&t3);
@@ -520,7 +807,45 @@ index c5c8a86..ee8ab47 100644
  
      d->ep_frame_div++;
  
-@@ -630,6 +884,9 @@ static void se_frame(MCPXAPUState *d)
+     mcpx_debug_end_frame();
+ }
+ 
++/* The same block from native_sound.c. */
++static void native_frame(MCPXAPUState *d)
++{
++    static LARGE_INTEGER frequency, report;
++    static double mix_s, longest_s;
++    static int diag = -1;
++    LARGE_INTEGER t0, t1;
++    float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
++    const int at = (int)(d->ep_frame_div % 8) * NUM_SAMPLES_PER_FRAME;
++
++    if (diag < 0) diag = getenv("RECOMP_APU_DIAG") != NULL;
++    memset(mixbins, 0, sizeof mixbins);
++    QueryPerformanceCounter(&t0);
++    se_stage(d, mixbins, STAGE_NATIVE);
++    xbox_sound_output(mixbins, &d->monitor.frame_buf[at], &s_native_six[at]);
++    QueryPerformanceCounter(&t1);
++    mcpx_apu_monitor_frame(d);
++    d->ep_frame_div++;
++    if (diag) {      /* RECOMP_APU_DIAG, as in se_frame */
++        double s;
++        if (!frequency.QuadPart) QueryPerformanceFrequency(&frequency);
++        s = (double)(t1.QuadPart - t0.QuadPart) / frequency.QuadPart;
++        mix_s += s;
++        if (s > longest_s) longest_s = s;
++        if (t1.QuadPart - report.QuadPart >= frequency.QuadPart) {
++            fprintf(stderr, "[SOUND-TIME] last second: mix %.1f ms, the longest block %.2f ms\n", mix_s * 1000, longest_s * 1000);
++            mix_s = longest_s = 0;
++            report = t1;
++        }
++    }
++}
++
+ /* ============================================================
+  * APU frame thread (background processing)
+  * ============================================================ */
+@@ -630,6 +1054,9 @@ static void se_frame(MCPXAPUState *d)
  static void *mcpx_apu_frame_thread(void *arg)
  {
      MCPXAPUState *d = MCPX_APU_DEVICE(arg);
@@ -530,7 +855,23 @@ index c5c8a86..ee8ab47 100644
      qemu_mutex_lock(&d->lock);
  
      while (!qatomic_read(&d->exiting)) {
-@@ -695,9 +952,16 @@ static void *mcpx_apu_frame_thread(void *arg)
+@@ -646,6 +1073,15 @@ static void *mcpx_apu_frame_thread(void *arg)
+          * The VP/DSP pipeline (se_frame) only runs when registers allow it. */
+         throttle(d);
+ 
++        if (s_service) {
++            native_frame(d);
++            apu_deliver_irq(d);
++            qemu_mutex_unlock(&d->lock);   /* a software mixer's call may be waiting */
++            SwitchToThread();
++            qemu_mutex_lock(&d->lock);
++            continue;
++        }
++
+         /* The doorbell ack stands in for the GP DSP, which on hardware runs
+          * whatever the front end is doing. Tying it to se_frame stopped it
+          * whenever FECTL was trapped or halted, and DirectSound then waits
+@@ -695,9 +1131,16 @@ static void *mcpx_apu_frame_thread(void *arg)
           * thread starved there indefinitely: Burnout 3 froze on its vehicle
           * select, blocked in voice_lock at raised IRQL, which in turn held
           * off every USB interrupt. */
@@ -550,7 +891,73 @@ index c5c8a86..ee8ab47 100644
      }
  
      qemu_mutex_unlock(&d->lock);
-@@ -845,27 +1109,27 @@ void mcpx_apu_dispatch_mmio(MCPXAPUState *d, hwaddr addr, uint64_t val,
+@@ -711,7 +1154,7 @@ static void *mcpx_apu_frame_thread(void *arg)
+ static void mcpx_apu_wait_for_idle(MCPXAPUState *d)
+ {
+     d->pause_requested = true;
+-    qemu_cond_signal(&d->cond);
++    mcpx_apu_wake(d);
+     while (!d->is_idle) {
+         qemu_cond_wait(&d->idle_cond, &d->lock);
+     }
+@@ -776,11 +1219,13 @@ MCPXAPUState *mcpx_apu_init_standalone_mapped(
+     qemu_cond_init(&d->cond);
+     qemu_cond_init(&d->idle_cond);
+ 
+-    /* Init VP (voice processor) */
+-    mcpx_apu_vp_init(d);
++    if (!s_service) {
++        /* Init VP (voice processor) */
++        mcpx_apu_vp_init(d);
+ 
+-    /* Init DSP (GP/EP - stubbed) */
+-    mcpx_apu_dsp_init(d);
++        /* Init DSP (GP/EP - stubbed) */
++        mcpx_apu_dsp_init(d);
++    }
+ 
+     /* Init software mixer for DirectSound bridge */
+     mixer_init();
+@@ -795,6 +1240,12 @@ MCPXAPUState *mcpx_apu_init_standalone_mapped(
+     /* Start background frame thread */
+     qemu_thread_create(&d->apu_thread, "mcpx.apu_thread",
+                        mcpx_apu_frame_thread, d, QEMU_THREAD_JOINABLE);
++    if (s_service) {
++        d->pause_requested = false;
++        qemu_mutex_unlock(&d->lock);
++        fprintf(stderr, "[SOUND] native mixer, %d voices\n", XBOX_SOUND_VOICES);
++        return d;
++    }
+     mcpx_apu_wait_for_idle(d);
+     qemu_mutex_unlock(&d->lock);
+ 
+@@ -806,6 +1257,16 @@ MCPXAPUState *mcpx_apu_init_standalone_mapped(
+     return d;
+ }
+ 
++MCPXAPUState *xbox_SoundCreate(void (*service)(void))
++{
++    MCPXAPUState *d;
++    xbox_sound_reset();
++    s_service = service;
++    d = mcpx_apu_init_standalone_mapped((uint8_t *)xbox_GetMemoryBase(), NULL);
++    if (!d) s_service = NULL;
++    return d;
++}
++
+ void mcpx_apu_shutdown(MCPXAPUState *d)
+ {
+     if (!d) return;
+@@ -819,7 +1280,7 @@ void mcpx_apu_shutdown(MCPXAPUState *d)
+     qemu_mutex_unlock(&d->lock);
+ 
+     qemu_thread_join(&d->apu_thread);
+-    mcpx_apu_vp_finalize(d);
++    if (!s_service) mcpx_apu_vp_finalize(d);
+     mcpx_apu_monitor_finalize(d);
+ 
+     free(d);
+@@ -845,27 +1306,27 @@ void mcpx_apu_dispatch_mmio(MCPXAPUState *d, hwaddr addr, uint64_t val,
          /* VP region */
          hwaddr vp_addr = addr - 0x20000;
          if (is_write) {
@@ -1013,10 +1420,21 @@ index 5f65480..97003c2 100644
          d->ep.realtime = true;
      } else {
 diff --git a/src/apu/apu_mmio_hook.c b/src/apu/apu_mmio_hook.c
-index a6f5261..8445947 100644
+index a6f5261..9946cf9 100644
 --- a/src/apu/apu_mmio_hook.c
 +++ b/src/apu/apu_mmio_hook.c
-@@ -88,4 +88,23 @@ bool apu_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
+@@ -75,7 +75,9 @@ bool apu_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
+      * a title that waits on one waits forever, and the only way to work out
+      * what it is waiting for is to see the register traffic that precedes the
+      * wait. */
+-    if (getenv("RECOMP_APU_TRACE")) {
++    static int trace = -1;   /* asked once: the title comes here many times a frame */
++    if (trace < 0) trace = getenv("RECOMP_APU_TRACE") != NULL;
++    if (trace) {
+         static unsigned n;
+         if (n++ < 400) {
+             uint64_t v = g_apu_state
+@@ -88,4 +90,23 @@ bool apu_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
      return ok;
  }
  
@@ -1238,7 +1656,7 @@ index 1d1cbf9..6ebb52e 100644
  /* Little-endian physical memory reads */
  static inline uint32_t ldl_le_phys(void *as, hwaddr addr) {
 diff --git a/src/apu/apu_state.h b/src/apu/apu_state.h
-index 342f1f8..9b5249d 100644
+index 342f1f8..b0e83c9 100644
 --- a/src/apu/apu_state.h
 +++ b/src/apu/apu_state.h
 @@ -100,6 +100,13 @@ static inline float run_svf(sv_filter *sv, float in) {
@@ -1313,19 +1731,31 @@ index 342f1f8..9b5249d 100644
  
      struct {
          int current_entry;
+@@ -423,6 +439,8 @@ struct MCPXAPUState {
+ void mcpx_apu_vp_init(MCPXAPUState *d);
+ void mcpx_apu_vp_finalize(MCPXAPUState *d);
+ void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME]);
++bool mcpx_apu_vp_report_stopped(MCPXAPUState *d);
++void mcpx_apu_wake(MCPXAPUState *d);
+ void mcpx_apu_vp_reset(MCPXAPUState *d);
+ 
+ /* DSP functions */
 diff --git a/src/apu/apu_vp.c b/src/apu/apu_vp.c
-index 7c36737..d4d7ccb 100644
+index 7c36737..97ae07a 100644
 --- a/src/apu/apu_vp.c
 +++ b/src/apu/apu_vp.c
-@@ -21,6 +21,7 @@
+@@ -19,8 +19,10 @@
+  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
+  */
  
++#include "native_sound.h"
  #include "apu_state.h"
  #include "fpconv.h"
 +#include "../kernel/xbox_memory_layout.h"
  
  /* #define DEBUG_MCPX */
  
-@@ -54,26 +55,72 @@ static void set_notify_status(MCPXAPUState *d, uint32_t v, int notifier,
+@@ -54,26 +56,72 @@ static void set_notify_status(MCPXAPUState *d, uint32_t v, int notifier,
                             v * MCPX_HW_NOTIFIER_COUNT + notifier);
      notify_offset += 15;
  
@@ -1368,7 +1798,7 @@ index 7c36737..d4d7ccb 100644
 +    g_resample_high = high != 0;
 +}
 +
-+static int voice_resampler_type(void)
++int mcpx_apu_resampler_type(void)
 +{
 +    static int forced = -2;
 +    if (forced == -2) {
@@ -1389,7 +1819,7 @@ index 7c36737..d4d7ccb 100644
      hrtf_filter_clear_history(&d->vp.filters[v].hrtf);
 +    d->vp.filters[v].gain_set = false;     /* it starts at its volume */
 +    if (d->vp.filters[v].resampler &&
-+        d->vp.filters[v].resampler_type != voice_resampler_type()) {
++        d->vp.filters[v].resampler_type != mcpx_apu_resampler_type()) {
 +        /* The quality changed: the voice starts on the new converter. */
 +        src_delete(d->vp.filters[v].resampler);
 +        d->vp.filters[v].resampler = NULL;
@@ -1401,7 +1831,7 @@ index 7c36737..d4d7ccb 100644
  }
  
  static bool voice_should_mute(uint16_t v)
-@@ -93,6 +140,20 @@ static float clampf(float v, float mn, float mx)
+@@ -93,6 +141,20 @@ static float clampf(float v, float mn, float mx)
      return v;
  }
  
@@ -1422,7 +1852,7 @@ index 7c36737..d4d7ccb 100644
  static float attenuate(uint16_t vol)
  {
      vol &= 0xFFF;
-@@ -107,7 +168,7 @@ static uint32_t voice_get_mask(MCPXAPUState *d, uint16_t voice_handle,
+@@ -107,7 +169,7 @@ static uint32_t voice_get_mask(MCPXAPUState *d, uint16_t voice_handle,
                                 hwaddr offset, uint32_t mask)
  {
      hwaddr voice = d->regs[NV_PAPU_VPVADDR] + voice_handle * NV_PAVS_SIZE;
@@ -1431,7 +1861,7 @@ index 7c36737..d4d7ccb 100644
             ctz32(mask);
  }
  
-@@ -115,17 +176,58 @@ static void voice_set_mask(MCPXAPUState *d, uint16_t voice_handle,
+@@ -115,17 +177,59 @@ static void voice_set_mask(MCPXAPUState *d, uint16_t voice_handle,
                             hwaddr offset, uint32_t mask, uint32_t val)
  {
      hwaddr voice = d->regs[NV_PAPU_VPVADDR] + voice_handle * NV_PAVS_SIZE;
@@ -1476,6 +1906,7 @@ index 7c36737..d4d7ccb 100644
 +
 +void mcpx_apu_mark_voices(const uint32_t centre[8])
 +{
++    xbox_sound_mark(centre);       /* a title's served by native_sound.c */
 +    for (int i = 0; i < 8; i++) InterlockedExchange(&g_marks[i], centre ? (LONG)centre[i] : 0);
 +}
 +
@@ -1493,7 +1924,7 @@ index 7c36737..d4d7ccb 100644
      voice_set_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
                     NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE, 0);
  
-@@ -133,45 +235,75 @@ static void voice_off(MCPXAPUState *d, uint16_t v)
+@@ -133,45 +237,81 @@ static void voice_off(MCPXAPUState *d, uint16_t v)
                                   NV_PAVS_VOICE_CFG_FMT_DATA_TYPE) != 0;
      int notifier = MCPX_HW_NOTIFIER_SSLA_DONE;
      if (stream) {
@@ -1505,6 +1936,11 @@ index 7c36737..d4d7ccb 100644
      set_notify_status(d, v, notifier, NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
  }
  
++/* Voices the title has stopped and not heard back about: a bit each. */
++static volatile LONG g_stopped[MCPX_HW_MAX_VOICES / 32];
++
++static bool voice_stopped(uint16_t v) { return ((uint32_t)g_stopped[v / 32] >> (v % 32) & 1u) != 0; }
++
 +/* Wait only for this voice's current slice before granting the guest's lock.
 + * An atomic bit alone let the VP keep advancing a locked active voice, or
 + * finish an old slice after VOICE_ON reset its position and resampler.
@@ -1529,6 +1965,7 @@ index 7c36737..d4d7ccb 100644
 -    qemu_cond_signal(&d->cond);
 -    qemu_mutex_unlock(&d->lock);
 +    qemu_mutex_unlock(&d->vp.voice_guard[v]);
++    if (!lock && voice_stopped(v)) mcpx_apu_wake(d);
  }
  
  static bool is_voice_locked(MCPXAPUState *d, uint16_t v)
@@ -1583,7 +2020,7 @@ index 7c36737..d4d7ccb 100644
  }
  
  /* ============================================================
-@@ -181,9 +313,32 @@ static void set_hrir_coeff_tar(MCPXAPUState *d, int channel, int coeff_idx,
+@@ -181,9 +321,32 @@ static void set_hrir_coeff_tar(MCPXAPUState *d, int channel, int coeff_idx,
  static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
  {
      unsigned int slot;
@@ -1619,7 +2056,7 @@ index 7c36737..d4d7ccb 100644
      unsigned int selected_handle, list;
  
      switch (method) {
-@@ -197,10 +352,16 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -197,10 +360,17 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
  
      case NV1BA0_PIO_VOICE_ON: {
          selected_handle = argument & NV1BA0_PIO_VOICE_ON_HANDLE;
@@ -1628,6 +2065,7 @@ index 7c36737..d4d7ccb 100644
          bool locked = is_voice_locked(d, (uint16_t)selected_handle);
          if (!locked) voice_lock(d, (uint16_t)selected_handle, true);
 +        voice_unmark((uint16_t)selected_handle);
++        qatomic_and(&g_stopped[selected_handle / 32], ~(1u << (selected_handle % 32)));
  
 +        if (voice_event_trace()) {
 +            voice_trace_pending[selected_handle] = true;
@@ -1636,7 +2074,7 @@ index 7c36737..d4d7ccb 100644
          list = GET_MASK(d->regs[NV_PAPU_FEAV], NV_PAPU_FEAV_LST);
          if (list != NV1BA0_PIO_SET_ANTECEDENT_VOICE_LIST_INHERIT) {
              unsigned int top_reg = voice_list_regs[list - 1].top;
-@@ -282,6 +443,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -282,10 +452,12 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
  
      case NV1BA0_PIO_VOICE_RELEASE: {
          selected_handle = argument & NV1BA0_PIO_VOICE_ON_HANDLE;
@@ -1644,7 +2082,12 @@ index 7c36737..d4d7ccb 100644
  
          bool locked = is_voice_locked(d, (uint16_t)selected_handle);
          if (!locked) voice_lock(d, (uint16_t)selected_handle, true);
-@@ -308,13 +470,22 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+ 
++        trace_voice_event(d, (uint16_t)selected_handle, "release");
+         uint16_t rr;
+         rr = (uint16_t)voice_get_mask(d, (uint16_t)selected_handle,
+             NV_PAVS_VOICE_TAR_LFO_ENV, NV_PAVS_VOICE_TAR_LFO_ENV_EA_RELEASERATE);
+@@ -308,13 +480,26 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
      }
  
      case NV1BA0_PIO_VOICE_OFF:
@@ -1654,6 +2097,10 @@ index 7c36737..d4d7ccb 100644
 +        qemu_mutex_lock(&d->vp.voice_guard[selected_handle]);
 +        voice_off(d, (uint16_t)selected_handle);
 +        qemu_mutex_unlock(&d->vp.voice_guard[selected_handle]);
++        /* The frame thread reports it now if it is between frames
++         * (mcpx_apu_vp_report_stopped). */
++        qatomic_or(&g_stopped[selected_handle / 32], 1u << (selected_handle % 32));
++        mcpx_apu_wake(d);
          break;
  
      case NV1BA0_PIO_VOICE_PAUSE:
@@ -1669,7 +2116,7 @@ index 7c36737..d4d7ccb 100644
          break;
  
      case NV1BA0_PIO_SET_CURRENT_HRTF_ENTRY:
-@@ -362,8 +533,8 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -362,8 +547,8 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
                         NV_PAVS_VOICE_CFG_HRTF_TARGET,
                         NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE, handle);
          if (current_voice < MCPX_HW_MAX_3D_VOICES &&
@@ -1680,7 +2127,7 @@ index 7c36737..d4d7ccb 100644
              hrtf_filter_set_target_params(&d->vp.filters[current_voice].hrtf,
                                            d->vp.hrtf.entries[handle].hrir,
                                            d->vp.hrtf.entries[handle].itd);
-@@ -374,6 +545,26 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -374,6 +559,26 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
      case NV1BA0_PIO_SET_VOICE_TAR_VOLA:
          voice_set_mask(d, (uint16_t)d->regs[NV_PAPU_FECV],
                         NV_PAVS_VOICE_TAR_VOLA, 0xFFFFFFFF, argument);
@@ -1707,7 +2154,7 @@ index 7c36737..d4d7ccb 100644
          break;
      case NV1BA0_PIO_SET_VOICE_TAR_VOLB:
          voice_set_mask(d, (uint16_t)d->regs[NV_PAPU_FECV],
-@@ -429,7 +620,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -429,7 +634,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
      case NV1BA0_PIO_SET_CURRENT_INBUF_SGE_OFFSET: {
          hwaddr sge_address =
              d->regs[NV_PAPU_VPSGEADDR] + d->vp.inbuf_sge_handle * 8;
@@ -1716,7 +2163,7 @@ index 7c36737..d4d7ccb 100644
                      argument & NV1BA0_PIO_SET_CURRENT_INBUF_SGE_OFFSET_PARAMETER);
          break;
      }
-@@ -442,7 +633,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -442,7 +647,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
      case NV1BA0_PIO_SET_CURRENT_OUTBUF_SGE_OFFSET: {
          hwaddr sge_address =
              d->regs[NV_PAPU_VPSGEADDR] + d->vp.outbuf_sge_handle * 8;
@@ -1725,7 +2172,7 @@ index 7c36737..d4d7ccb 100644
                      argument & NV1BA0_PIO_SET_CURRENT_OUTBUF_SGE_OFFSET_PARAMETER);
          break;
      }
-@@ -450,7 +641,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -450,7 +655,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
      case NV1BA0_PIO_SET_VOICE_SSL_A: {
          int ssl = 0;
          int current_voice = d->regs[NV_PAPU_FECV];
@@ -1734,7 +2181,7 @@ index 7c36737..d4d7ccb 100644
          d->vp.ssl[current_voice].base[ssl] =
              GET_MASK(argument, NV1BA0_PIO_SET_VOICE_SSL_A_BASE);
          d->vp.ssl[current_voice].count[ssl] =
-@@ -460,7 +651,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -460,7 +665,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
      case NV1BA0_PIO_SET_VOICE_SSL_B: {
          int ssl = 1;
          int current_voice = d->regs[NV_PAPU_FECV];
@@ -1743,7 +2190,7 @@ index 7c36737..d4d7ccb 100644
          d->vp.ssl[current_voice].base[ssl] =
              GET_MASK(argument, NV1BA0_PIO_SET_VOICE_SSL_A_BASE);
          d->vp.ssl[current_voice].count[ssl] =
-@@ -488,10 +679,15 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -488,10 +693,15 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
  
      case SE2FE_IDLE_VOICE:
          if (d->regs[NV_PAPU_FETFORCE1] & NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE) {
@@ -1763,7 +2210,7 @@ index 7c36737..d4d7ccb 100644
              d->set_irq = true;
          }
          break;
-@@ -499,21 +695,20 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -499,21 +709,20 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
      default:
          /* Handle range-based cases that can't use case ranges in MSVC */
          if (method >= NV1BA0_PIO_SET_HRIR && method < NV1BA0_PIO_SET_HRIR_X) {
@@ -1793,7 +2240,7 @@ index 7c36737..d4d7ccb 100644
              int16_t itd = (int16_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_ITD);
              set_hrir_coeff_tar(d, 0, 30, left30);
              set_hrir_coeff_tar(d, 1, 30, right30);
-@@ -524,7 +719,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -524,7 +733,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
              hwaddr addr = d->regs[NV_PAPU_VPSSLADDR]
                            + (d->vp.ssl_base_page * 8)
                            + (method - NV1BA0_PIO_SET_SSL_SEGMENT_OFFSET);
@@ -1802,7 +2249,7 @@ index 7c36737..d4d7ccb 100644
          } else if (method >= NV1BA0_PIO_SET_SUBMIX_HEADROOM &&
                     method <= NV1BA0_PIO_SET_SUBMIX_HEADROOM + 4 * (NUM_MIXBINS - 1)) {
              assert((method & 3) == 0);
-@@ -580,7 +775,7 @@ static hwaddr get_data_ptr(hwaddr sge_base, unsigned int max_sge, uint32_t addr)
+@@ -580,7 +789,7 @@ static hwaddr get_data_ptr(hwaddr sge_base, unsigned int max_sge, uint32_t addr)
      unsigned int entry = addr / TARGET_PAGE_SIZE;
      assert(entry <= max_sge);
      uint32_t prd_address =
@@ -1811,7 +2258,7 @@ index 7c36737..d4d7ccb 100644
      return prd_address + addr % TARGET_PAGE_SIZE;
  }
  
-@@ -730,7 +925,7 @@ static float voice_step_envelope(MCPXAPUState *d, uint16_t v, uint32_t reg_0,
+@@ -730,7 +939,7 @@ static float voice_step_envelope(MCPXAPUState *d, uint16_t v, uint32_t reg_0,
  static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                         int num_samples_requested)
  {
@@ -1820,7 +2267,7 @@ index 7c36737..d4d7ccb 100644
      bool stereo = voice_get_mask(d, (uint16_t)v, NV_PAVS_VOICE_CFG_FMT,
                                   NV_PAVS_VOICE_CFG_FMT_STEREO) != 0;
      unsigned int channels = stereo ? 2 : 1;
-@@ -807,8 +1002,29 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+@@ -807,8 +1016,29 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
          }
  
          hwaddr addr = d->regs[NV_PAPU_VPSSLADDR] + page * 8;
@@ -1852,7 +2299,7 @@ index 7c36737..d4d7ccb 100644
          assert(segment_offset != 0);
          assert(segment_length != 0);
          seg_len = (segment_length >> 0) & 0xffff;
-@@ -831,6 +1047,10 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+@@ -831,6 +1061,10 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
      } else {
          block_size = container_size;
      }
@@ -1863,7 +2310,7 @@ index 7c36737..d4d7ccb 100644
      block_size *= samples_per_block;
  
      int sample_count = 0;
-@@ -843,8 +1063,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+@@ -843,8 +1077,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                  uint32_t linear_addr = block_index * (uint32_t)block_size;
                  if (stream) {
                      hwaddr addr = segment_offset + linear_addr;
@@ -1873,7 +2320,7 @@ index 7c36737..d4d7ccb 100644
                  } else {
                      linear_addr += ba;
                      for (unsigned int word_index = 0;
-@@ -911,7 +1130,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+@@ -911,7 +1144,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
          }
      }
  
@@ -1882,7 +2329,7 @@ index 7c36737..d4d7ccb 100644
          if (stream) {
              d->vp.ssl[v].ssl_seg += 1;
              cbo = 0;
-@@ -929,7 +1148,9 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+@@ -929,7 +1162,9 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                  cbo = lbo;
              } else {
                  cbo = ebo;
@@ -1893,7 +2340,7 @@ index 7c36737..d4d7ccb 100644
              }
          }
      }
-@@ -951,11 +1172,10 @@ static long voice_resample_callback(void *cb_data, float **data)
+@@ -951,11 +1186,10 @@ static long voice_resample_callback(void *cb_data, float **data)
  {
      MCPXAPUVoiceFilter *filter = cb_data;
      uint16_t v = filter->voice;
@@ -1906,7 +2353,7 @@ index 7c36737..d4d7ccb 100644
          int active = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
                                      NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
          if (!active) {
-@@ -964,13 +1184,13 @@ static long voice_resample_callback(void *cb_data, float **data)
+@@ -964,13 +1198,13 @@ static long voice_resample_callback(void *cb_data, float **data)
          int count = voice_get_samples(
              d, v, &filter->resample_buf[sample_count],
              NUM_SAMPLES_PER_FRAME - sample_count);
@@ -1922,7 +2369,7 @@ index 7c36737..d4d7ccb 100644
          /* Starvation causes SRC to hang on repeated calls. Provide silence. */
          memset(&filter->resample_buf[sample_count], 0,
                 2 * (NUM_SAMPLES_PER_FRAME - sample_count) * sizeof(float));
-@@ -984,14 +1204,15 @@ static long voice_resample_callback(void *cb_data, float **data)
+@@ -984,14 +1218,15 @@ static long voice_resample_callback(void *cb_data, float **data)
  static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
                            int requested_num, float rate)
  {
@@ -1933,14 +2380,14 @@ index 7c36737..d4d7ccb 100644
      if (filter->resampler == NULL) {
          filter->voice = v;
          int err;
-+        filter->resampler_type = voice_resampler_type();
++        filter->resampler_type = mcpx_apu_resampler_type();
          filter->resampler = src_callback_new(&voice_resample_callback,
 -                                             SRC_SINC_FASTEST, 2, &err, filter);
 +                                             filter->resampler_type, 2, &err, filter);
          if (filter->resampler == NULL) {
              fprintf(stderr, "src error: %s\n", src_strerror(err));
              assert(0);
-@@ -1005,7 +1226,7 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
+@@ -1005,7 +1240,7 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
      }
      if (count != requested_num) {
          DPRINTF("resample returned fewer than expected: %d\n", count);
@@ -1949,7 +2396,7 @@ index 7c36737..d4d7ccb 100644
              return -1;
          }
      }
-@@ -1017,12 +1238,74 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
+@@ -1017,12 +1252,74 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
   * Voice processing (main per-voice function)
   * ============================================================ */
  
@@ -2025,7 +2472,7 @@ index 7c36737..d4d7ccb 100644
      bool stereo = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
                                   NV_PAVS_VOICE_CFG_FMT_STEREO) != 0;
      unsigned int channels = stereo ? 2 : 1;
-@@ -1067,6 +1350,7 @@ static void voice_process(MCPXAPUState *d,
+@@ -1067,6 +1364,7 @@ static void voice_process(MCPXAPUState *d,
      bool multipass = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
                                      NV_PAVS_VOICE_CFG_FMT_MULTIPASS) != 0;
      dbg->multipass = multipass;
@@ -2033,7 +2480,7 @@ index 7c36737..d4d7ccb 100644
  
      if (multipass) {
          /* Read from multipass bin */
-@@ -1097,6 +1381,10 @@ static void voice_process(MCPXAPUState *d,
+@@ -1097,6 +1395,10 @@ static void voice_process(MCPXAPUState *d,
               * sat here indefinitely while the title waited in voice_lock. */
              if (count == 0 && ++empty > 4) break;
              sample_count += count;
@@ -2044,7 +2491,7 @@ index 7c36737..d4d7ccb 100644
          }
      }
  
-@@ -1141,7 +1429,10 @@ static void voice_process(MCPXAPUState *d,
+@@ -1141,7 +1443,10 @@ static void voice_process(MCPXAPUState *d,
          dbg->vol[i] = vol[i];
      }
  
@@ -2056,7 +2503,7 @@ index 7c36737..d4d7ccb 100644
  
      /* Low-pass filter */
      int fmode = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_MISC,
-@@ -1171,17 +1462,38 @@ static void voice_process(MCPXAPUState *d,
+@@ -1171,17 +1476,38 @@ static void voice_process(MCPXAPUState *d,
          }
      }
  
@@ -2097,7 +2544,7 @@ index 7c36737..d4d7ccb 100644
      for (int b = 0; b < 8; b++) {
          float g = ea_value;
          float hr;
-@@ -1191,9 +1503,46 @@ static void voice_process(MCPXAPUState *d,
+@@ -1191,9 +1517,46 @@ static void voice_process(MCPXAPUState *d,
              hr = (float)(1 << d->vp.submix_headroom[bin[b]]);
          }
          g *= attenuate(vol[b]) / hr;
@@ -2145,7 +2592,7 @@ index 7c36737..d4d7ccb 100644
      }
  
      /* VP monitor mix */
-@@ -1211,9 +1560,94 @@ static void voice_process(MCPXAPUState *d,
+@@ -1211,19 +1574,155 @@ static void voice_process(MCPXAPUState *d,
          }
      }
  
@@ -2240,11 +2687,56 @@ index 7c36737..d4d7ccb 100644
  /* ============================================================
   * VP Frame - Process all voice lists
   *
-@@ -1223,7 +1657,15 @@ static void voice_process(MCPXAPUState *d,
+  * Simplified single-threaded version (no worker threads initially)
+  * ============================================================ */
+ 
++static uint32_t idle_reported[MCPX_HW_MAX_VOICES], idle_serial;   /* when each was last reported idle */
++
++/* The front end's trap for a voice found idle, checked under its guard. */
++static bool voice_report_idle(MCPXAPUState *d, uint16_t v)
++{
++    bool report = false;
++    if ((d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE) == NV_PAPU_FECTL_FEMETHMODE_TRAPPED) return false;
++    qemu_mutex_lock(&d->vp.voice_guard[v]);
++    if (!is_voice_locked(d, v) &&
++        !voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE)) {
++        idle_reported[v] = ++idle_serial;
++        qatomic_and(&g_stopped[v / 32], ~(1u << (v % 32)));
++        fe_method(d, SE2FE_IDLE_VOICE, v);
++        report = true;
++    }
++    qemu_mutex_unlock(&d->vp.voice_guard[v]);
++    return report;
++}
++
++/* Between frames: a voice the title has just stopped, reported idle.
++ *
++ * DirectSound's Stop spins until the voice is reported (sub_001B404B in Turok
++ * Evolution, reading the clock). The hardware walks its lists every 0.67 ms,
++ * so that is short; the frames here are made eight at a time, every 5.3 ms,
++ * and each sound stopped held the game up for as much -- two or three in one
++ * of its frames made a hitch of 10 to 15 ms, several a second.
++ *
++ * True with a trap raised; the caller delivers the interrupt and asks again. */
++bool mcpx_apu_vp_report_stopped(MCPXAPUState *d)
++{
++    uint32_t any = 0;
++    for (int i = 0; i < MCPX_HW_MAX_VOICES / 32; i++) any |= (uint32_t)g_stopped[i];
++    if (!any) return false;
++    for (int list = 0; list < 3; list++) {
++        uint32_t v = d->regs[voice_list_regs[list].top];
++        for (int i = 0; i < MCPX_HW_MAX_VOICES && v < MCPX_HW_MAX_VOICES; i++) {
++            if (voice_stopped((uint16_t)v) && voice_report_idle(d, (uint16_t)v)) return true;
++            v = voice_get_mask(d, (uint16_t)v, NV_PAVS_VOICE_TAR_PITCH_LINK,
++                               NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
++        }
++    }
++    return false;
++}
++
  void mcpx_apu_vp_frame(MCPXAPUState *d,
                          float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
  {
-+    static uint32_t idle_reported[MCPX_HW_MAX_VOICES], idle_serial;   /* when each was last reported idle */
 +    int idle_pick = -1;
 +    uint16_t waiting[MCPX_HW_MAX_VOICES];     /* active, but locked as the walk came by */
 +    uint8_t waiting_list[MCPX_HW_MAX_VOICES];
@@ -2256,7 +2748,7 @@ index 7c36737..d4d7ccb 100644
  
      for (int list = 0; list < 3; list++) {
          hwaddr top, current, next;
-@@ -1231,6 +1673,14 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+@@ -1231,6 +1730,14 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
          current = voice_list_regs[list].current;
          next = voice_list_regs[list].next;
  
@@ -2271,7 +2763,7 @@ index 7c36737..d4d7ccb 100644
          d->regs[current] = d->regs[top];
  
          for (int i = 0; d->regs[current] != 0xFFFF; i++) {
-@@ -1240,20 +1690,186 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+@@ -1240,20 +1747,177 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
              }
  
              uint16_t v = (uint16_t)d->regs[current];
@@ -2446,21 +2938,12 @@ index 7c36737..d4d7ccb 100644
 +     * leaves linked -- a stereo stream's other half, whose report it ignores
 +     * -- and the title's wait for the voice it stopped (sub_001B404B) ran to
 +     * its 5 s timeout: Turok Evolution's New Game, after the start press. */
-+    if (idle_pick >= 0 && (d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE) != NV_PAPU_FECTL_FEMETHMODE_TRAPPED) {
-+        uint16_t v = (uint16_t)idle_pick;
-+        qemu_mutex_lock(&d->vp.voice_guard[v]);
-+        if (!is_voice_locked(d, v) &&
-+            !voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE)) {
-+            idle_reported[v] = ++idle_serial;
-+            fe_method(d, SE2FE_IDLE_VOICE, v);
-+        }
-+        qemu_mutex_unlock(&d->vp.voice_guard[v]);
-+    }
++    if (idle_pick >= 0) voice_report_idle(d, (uint16_t)idle_pick);
 +
      /* VP monitor output */
      if (d->monitor.point == MCPX_APU_DEBUG_MON_VP) {
          int16_t isamp[NUM_SAMPLES_PER_FRAME * 2];
-@@ -1275,13 +1891,12 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+@@ -1275,13 +1939,12 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
  
  void mcpx_apu_vp_init(MCPXAPUState *d)
  {
@@ -2476,7 +2959,7 @@ index 7c36737..d4d7ccb 100644
  }
  
  void mcpx_apu_vp_reset(MCPXAPUState *d)
-@@ -1292,6 +1907,8 @@ void mcpx_apu_vp_reset(MCPXAPUState *d)
+@@ -1292,6 +1955,8 @@ void mcpx_apu_vp_reset(MCPXAPUState *d)
      memset(d->vp.hrtf_submix, 0, sizeof(d->vp.hrtf_submix));
      memset(d->vp.submix_headroom, 0, sizeof(d->vp.submix_headroom));
      memset(d->vp.voice_locked, 0, sizeof(d->vp.voice_locked));
@@ -3703,6 +4186,953 @@ index b512707..6af323c 100644
  static void emu_illegal(dsp_core_t* dsp)
  {
      /* Raise interrupt p:0x003e */
+diff --git a/src/apu/native_sound.c b/src/apu/native_sound.c
+new file mode 100644
+index 0000000..37da774
+--- /dev/null
++++ b/src/apu/native_sound.c
+@@ -0,0 +1,840 @@
++/*
++ * The console's sound, mixed here (native_sound.h).
++ *
++ * Three threads' worth of care:
++ * - A voice is changed and mixed under its own lock, so a title's call waits
++ *   for that voice's block at most (some ten microseconds).
++ * - What must happen to all the voices of a sound at once (a start, a pause,
++ *   a move, a stream's next packets) is only asked for by the call, under
++ *   s_ask, and done at the start of a block.
++ * - A stop is done in the call: a title frees the data after it.
++ * Lock order: s_ask, then a voice's.
++ *
++ * What makes a voice sound as it does (its filters, the way it is placed, the
++ * resampler and its rate) follows apu_vp.c, xemu's voice processor, and is
++ * under its licence: LGPL-2.1-or-later.
++ */
++#include <emmintrin.h>
++#include "apu_state.h"
++#include "fpconv.h"
++#include "native_sound.h"
++#include "third_party/samplerate/samplerate.h"
++
++#define BLOCK       NUM_SAMPLES_PER_FRAME
++#define MAX_DELAY   HRTF_MAX_DELAY_SAMPLES
++#define TAPS        HRTF_NUM_TAPS
++#define PLACE_PAST  (MAX_DELAY + TAPS)          /* samples a placed voice looks back */
++#define TAIL_KEEP   (1.0f - 1.0f / 64.0f)       /* a stopped voice's level, a sample on */
++#define CENTRE_BIN  2
++
++typedef struct Packet { const uint8_t *data; uint32_t samples; } Packet;
++typedef struct Slot { Packet packet[XBOX_SOUND_PACKETS]; int count; bool committed, wanted; } Slot;
++
++typedef struct Voice {
++    CRITICAL_SECTION lock;
++    volatile LONG events;
++
++    /* As set. */
++    XboxSoundFormat format;
++    bool stream, low_pass, placed, clear_submix;
++    int submix;                          /* the bin it plays, -1: its data */
++    uint8_t bin[8];
++    float volume[8];
++    float rate;                          /* output samples for each of its own */
++    float cutoff[2], damping[2];
++    const uint8_t *data;
++    uint32_t end;
++    int32_t loop;
++    Slot slot[2];
++
++    /* Asked for, done at the next block. */
++    bool start, seek, pause;
++    uint32_t start_at, seek_to;
++
++    /* As it plays. */
++    volatile bool active;
++    bool paused, ended;
++    int slot_now, packet_now;
++    uint32_t position;
++    int release, release_left;           /* blocks */
++    const uint8_t *decoded_from;         /* the ADPCM block in `decoded` */
++    int16_t decoded[65 * 2];
++    SRC_STATE *resampler;
++    int resampler_type;
++    float source[BLOCK][2];
++    sv_filter filter[2];
++    __m128 taps[2][8], taps_to[2][8];    /* last tap first, and a zero */
++    float past[2][PLACE_PAST + BLOCK + 1];
++    float delay, delay_to;
++    bool settled;                        /* taps and delay have got there */
++    float gain[9];                       /* what each volume has reached; the last: the centre */
++    bool gain_set;
++
++    /* Where its sound stood at the end of its last block. */
++    float level[9];
++    uint8_t level_bin[9];
++    bool heard, now;
++} Voice;
++
++static Voice s_voices[XBOX_SOUND_VOICES];
++static CRITICAL_SECTION s_ask;
++static bool s_ready;
++static volatile LONG s_asked, s_events[XBOX_SOUND_VOICES / 32], s_centre[XBOX_SOUND_VOICES / 32];
++static float s_tails[NUM_MIXBINS];       /* what is left of the sounds that stopped */
++static float s_headroom[NUM_MIXBINS];
++static uint16_t s_submixes[XBOX_SOUND_VOICES]; /* voices that play a bin, feeders before those they feed */
++static int s_submix_count;
++static int s_mixing = -1;                /* the voice whose lock the mixer holds */
++static bool s_applying;
++
++extern int mcpx_apu_resampler_type(void);
++
++static Voice *voice_enter(int v)
++{
++    if (!s_ready || v < 0 || v >= XBOX_SOUND_VOICES) return NULL;
++    EnterCriticalSection(&s_voices[v].lock);
++    return &s_voices[v];
++}
++
++static void voice_leave(Voice *voice) { LeaveCriticalSection(&voice->lock); }
++
++static void tell(int v, uint32_t events)
++{
++    qatomic_or(&s_voices[v].events, (LONG)events);
++    qatomic_or(&s_events[v / 32], (LONG)(1u << (v % 32)));
++}
++
++static void untell(int v, uint32_t events)
++{
++    qatomic_and(&s_voices[v].events, (LONG)~events);
++    if (!s_voices[v].events) {
++        qatomic_and(&s_events[v / 32], (LONG)~(1u << (v % 32)));
++        if (s_voices[v].events) qatomic_or(&s_events[v / 32], (LONG)(1u << (v % 32)));   /* told meanwhile */
++    }
++}
++
++static float attenuation(uint16_t volume)
++{
++    volume &= 0xFFFu;
++    return volume == XBOX_SOUND_SILENT ? 0.0f : powf(10.0f, volume / (64.0f * -20.0f));
++}
++
++/* ---- the title's side ---- */
++
++static void voice_defaults(Voice *voice)
++{
++    voice->format = (XboxSoundFormat){0, 16, 1, 1};
++    voice->stream = voice->low_pass = voice->placed = voice->clear_submix = false;
++    voice->submix = -1;
++    memset(voice->bin, 0, sizeof voice->bin);
++    memset(voice->volume, 0, sizeof voice->volume);
++    voice->rate = 1.0f;
++    voice->data = NULL;
++    voice->end = 0;
++    voice->loop = -1;
++    memset(voice->slot, 0, sizeof voice->slot);
++    voice->start = voice->seek = voice->pause = false;
++    voice->active = voice->paused = voice->ended = false;
++    voice->position = 0;
++    voice->release = 0;
++    voice->decoded_from = NULL;
++}
++
++void xbox_sound_reset(void)
++{
++    if (!s_ready) {
++        InitializeCriticalSection(&s_ask);
++        for (int v = 0; v < XBOX_SOUND_VOICES; v++) InitializeCriticalSection(&s_voices[v].lock);
++        s_ready = true;
++    }
++    EnterCriticalSection(&s_ask);
++    for (int v = 0; v < XBOX_SOUND_VOICES; v++) {
++        Voice *voice = voice_enter(v);
++        voice_defaults(voice);
++        voice->heard = voice->now = voice->gain_set = false;
++        voice->events = 0;
++        voice_leave(voice);
++    }
++    for (int b = 0; b < NUM_MIXBINS; b++) { s_headroom[b] = 1.0f; s_tails[b] = 0.0f; }
++    for (int i = 0; i < XBOX_SOUND_VOICES / 32; i++) s_events[i] = s_centre[i] = 0;
++    s_submix_count = 0;
++    s_asked = 0;
++    LeaveCriticalSection(&s_ask);
++}
++
++void xbox_SoundFormat(int v, const XboxSoundFormat *format)
++{
++    Voice *voice = voice_enter(v);
++    if (!voice) return;
++    voice->format = *format;
++    if (voice->format.channels != 2) voice->format.channels = 1;
++    if (voice->format.interleaved < voice->format.channels) voice->format.interleaved = voice->format.channels;
++    voice->decoded_from = NULL;
++    voice_leave(voice);
++}
++
++void xbox_SoundSubmix(int v, int bin, int clear)
++{
++    Voice *voice = voice_enter(v);
++    if (!voice) return;
++    voice->submix = bin < NUM_MIXBINS ? bin : -1;
++    voice->clear_submix = clear != 0;
++    voice_leave(voice);
++}
++
++void xbox_SoundBins(int v, const uint8_t bin[8])
++{
++    static const uint8_t k_placed[4] = {6, 8, 7, 9};   /* the left ear's front and back, the right's */
++    Voice *voice = voice_enter(v);
++    if (!voice) return;
++    for (int i = 0; i < 8; i++) voice->bin[i] = v < XBOX_SOUND_PLACED && i < 4 ? k_placed[i] : bin[i] & 31u;
++    voice_leave(voice);
++}
++
++void xbox_SoundVolumes(int v, const uint16_t volume[8])
++{
++    float level[8];
++    Voice *voice;
++    for (int i = 0; i < 8; i++) level[i] = attenuation(volume[i]);
++    if (!(voice = voice_enter(v))) return;
++    memcpy(voice->volume, level, sizeof level);
++    voice_leave(voice);
++}
++
++void xbox_SoundPitch(int v, int pitch)
++{
++    float rate = powf(2.0f, -pitch / 4096.0f);
++    Voice *voice = voice_enter(v);
++    if (!voice) return;
++    voice->rate = rate;
++    voice_leave(voice);
++}
++
++void xbox_SoundLowPass(int v, int on, const int16_t cutoff[2], const uint16_t damping[2])
++{
++    Voice *voice = voice_enter(v);
++    if (!voice) return;
++    voice->low_pass = on != 0;
++    for (int i = 0; on && i < 2; i++) {
++        voice->cutoff[i] = fminf(fmaxf(powf(2.0f, cutoff[i] / 4096.0f), 0.003906f), 1.0f);
++        voice->damping[i] = fminf(fmaxf(damping[i] / 32768.0f, 0.079407f), 1.0f);
++    }
++    voice_leave(voice);
++}
++
++void xbox_SoundPlace(int v, const uint8_t *left, const uint8_t *right, int delay)
++{
++    Voice *voice = voice_enter(v);
++    if (!voice) return;
++    voice->placed = left != NULL && v < XBOX_SOUND_PLACED;
++    if (voice->placed) {
++        const uint8_t *ear[2] = {left, right};
++        float taps[32];
++        for (int e = 0; e < 2; e++) {
++            taps[TAPS] = 0.0f;
++            for (int k = 0; k < TAPS; k++)      /* sign and magnitude */
++                taps[TAPS - 1 - k] = (ear[e][k] & 0x80u ? -1.0f : 1.0f) * (ear[e][k] & 0x7Fu) / 128.0f * HRTF_COEFF_SCALE;
++            for (int k = 0; k < 8; k++) voice->taps_to[e][k] = _mm_loadu_ps(taps + 4 * k);
++        }
++        voice->delay_to = fminf(fmaxf((float)delay, -(float)MAX_DELAY), (float)MAX_DELAY);
++        voice->settled = false;
++    }
++    voice_leave(voice);
++}
++
++void xbox_SoundHeadroom(int bin, int halvings)
++{
++    if (bin >= 0 && bin < NUM_MIXBINS) s_headroom[bin] = 1.0f / (float)(1 << (halvings & 7));
++}
++
++void xbox_SoundBuffer(int v, const uint8_t *data, uint32_t end, int32_t loop)
++{
++    Voice *voice = voice_enter(v);
++    if (!voice) return;
++    voice->stream = false;
++    voice->data = data;
++    voice->end = data ? end : 0;
++    voice->loop = loop >= 0 && (uint32_t)loop < end ? loop : -1;
++    voice->decoded_from = NULL;
++    voice_leave(voice);
++}
++
++void xbox_SoundStream(int v)
++{
++    Voice *voice = voice_enter(v);
++    if (!voice) return;
++    voice->stream = true;
++    voice->loop = -1;
++    voice_leave(voice);
++}
++
++int xbox_SoundPacket(int v, int slot, const uint8_t *data, uint32_t samples)
++{
++    Voice *voice = voice_enter(v);
++    int taken = 0;
++    if (!voice) return 0;
++    Slot *to = &voice->slot[slot & 1];
++    if (!to->committed && !to->wanted && to->count < XBOX_SOUND_PACKETS && data && samples) {
++        to->packet[to->count++] = (Packet){data, samples};
++        taken = 1;
++    }
++    voice_leave(voice);
++    return taken;
++}
++
++void xbox_SoundDrop(int v, int slot)
++{
++    Voice *voice = voice_enter(v);
++    if (!voice) return;
++    memset(&voice->slot[slot & 1], 0, sizeof voice->slot[0]);
++    voice->decoded_from = NULL;
++    if (voice->stream && voice->slot_now == (slot & 1)) voice->packet_now = voice->position = 0;
++    untell(v, 1u << (slot & 1));
++    voice_leave(voice);
++}
++
++/* One of the requests that wait for a block. */
++#define ASK_EACH(voices, count, ...) do { \
++        if (!s_ready) return; \
++        EnterCriticalSection(&s_ask); \
++        for (int i_ = 0; i_ < (count); i_++) { \
++            const int v = (voices)[i_]; \
++            Voice *voice = voice_enter(v); \
++            if (!voice) continue; \
++            __VA_ARGS__ \
++            voice_leave(voice); \
++        } \
++        s_asked = 1; \
++        LeaveCriticalSection(&s_ask); \
++    } while (0)
++
++void xbox_SoundCommit(const uint16_t *voices, int count, int slot)
++{
++    ASK_EACH(voices, count, voice->slot[slot & 1].wanted = true; untell(v, 1u << (slot & 1)););
++}
++
++/* v out of the submixes' order, and in again before `before`. */
++static void submix_order(int v, bool in, int before)
++{
++    int at = 0, n = 0;
++    for (int i = 0; i < s_submix_count; i++)
++        if (s_submixes[i] != v) s_submixes[n++] = s_submixes[i];
++    s_submix_count = n;
++    if (!in) return;
++    if (before >= 0)
++        for (at = 0; at < n && s_submixes[at] != before; at++) {}
++    if (at == n) at = 0;
++    memmove(&s_submixes[at + 1], &s_submixes[at], (size_t)(n - at) * sizeof *s_submixes);
++    s_submixes[at] = (uint16_t)v;
++    s_submix_count = n + 1;
++}
++
++void xbox_SoundStart(const uint16_t *voices, int count, uint32_t position, int paused, int before)
++{
++    ASK_EACH(voices, count,
++        voice->active = false;
++        voice->start = true;
++        voice->start_at = position;
++        voice->seek = false;
++        voice->pause = paused != 0;
++        voice->release = 0;
++        qatomic_and(&s_centre[v / 32], (LONG)~(1u << (v % 32)));
++        untell(v, XBOX_SOUND_FINISHED);
++        submix_order(v, voice->submix >= 0 || before >= 0, before););
++}
++
++void xbox_SoundStop(const uint16_t *voices, int count)
++{
++    for (int i = 0; i < count; i++) {
++        Voice *voice = voice_enter(voices[i]);
++        if (!voice) continue;
++        voice->active = voice->start = false;
++        untell(voices[i], XBOX_SOUND_FINISHED);
++        voice_leave(voice);
++    }
++}
++
++void xbox_SoundRelease(const uint16_t *voices, int count, int blocks)
++{
++    ASK_EACH(voices, count,
++        if (voice->active || voice->start) {
++            voice->release = blocks > 0 ? blocks : 1;
++            voice->release_left = blocks > 0 ? blocks : 0;
++        });
++}
++
++void xbox_SoundPause(const uint16_t *voices, int count, int paused)
++{
++    ASK_EACH(voices, count, voice->pause = paused != 0;);
++}
++
++void xbox_SoundSeek(const uint16_t *voices, int count, uint32_t position)
++{
++    ASK_EACH(voices, count,
++        if (voice->start) voice->start_at = position;
++        else { voice->seek = true; voice->seek_to = position; });
++}
++
++uint32_t xbox_SoundPosition(int v)
++{
++    Voice *voice = voice_enter(v);
++    uint32_t at;
++    if (!voice) return 0;
++    at = voice->start ? voice->start_at : voice->seek ? voice->seek_to : voice->position;
++    if (!voice->stream && voice->end && at >= voice->end) at = voice->end - 1;   /* playing out */
++    voice_leave(voice);
++    return at;
++}
++
++void xbox_SoundFree(int v)
++{
++    if (!s_ready || v < 0 || v >= XBOX_SOUND_VOICES) return;
++    EnterCriticalSection(&s_ask);
++    {
++        Voice *voice = voice_enter(v);
++        voice_defaults(voice);
++        untell(v, ~0u);
++        submix_order(v, false, -1);
++        voice_leave(voice);
++    }
++    LeaveCriticalSection(&s_ask);
++}
++
++uint32_t xbox_SoundEvents(int v)
++{
++    return s_ready && v >= 0 && v < XBOX_SOUND_VOICES ? (uint32_t)s_voices[v].events : 0;
++}
++
++void xbox_SoundHeard(int v, uint32_t events)
++{
++    Voice *voice = voice_enter(v);
++    if (!voice) return;
++    untell(v, events);
++    voice_leave(voice);
++}
++
++int xbox_sound_waiting(void)
++{
++    LONG any = 0;
++    for (int i = 0; i < XBOX_SOUND_VOICES / 32; i++) any |= s_events[i];
++    return any != 0;
++}
++
++void xbox_sound_mark(const uint32_t centre[8])
++{
++    for (int i = 0; i < XBOX_SOUND_VOICES / 32; i++) InterlockedExchange(&s_centre[i], centre ? (LONG)centre[i] : 0);
++}
++
++/* ---- a voice's samples ---- */
++
++/* As many as asked for or as are left before a turn (a loop, a packet's end),
++ * which it takes. 0: none, for now or for good (`ended`). */
++static int voice_read(int v, Voice *voice, float out[][2], int wanted)
++{
++    const XboxSoundFormat *f = &voice->format;
++    const uint8_t *data = voice->data;
++    uint32_t end = voice->end;
++    Slot *slot = NULL;
++    int n = 0;
++
++    if (voice->stream) {
++        slot = &voice->slot[voice->slot_now];
++        if (!slot->committed || voice->packet_now >= slot->count) return 0;   /* the title is late */
++        data = slot->packet[voice->packet_now].data;
++        end = slot->packet[voice->packet_now].samples;
++    }
++    if (!data || !end) { voice->ended = true; return 0; }
++
++    if (voice->position < end) {
++        const int second = f->channels - 1;
++        n = (int)(end - voice->position < (uint32_t)wanted ? end - voice->position : (uint32_t)wanted);
++        if (f->adpcm) {
++            const uint32_t block = 36u * f->interleaved;
++            uint32_t left = (uint32_t)n, at = voice->position;
++            if (f->interleaved > 2) { voice->ended = true; return 0; }
++            while (left) {
++                const uint8_t *from = data + at / ADPCM_SAMPLES_PER_BLOCK * block;
++                uint32_t first = at % ADPCM_SAMPLES_PER_BLOCK, run = ADPCM_SAMPLES_PER_BLOCK - first;
++                if (run > left) run = left;
++                if (voice->decoded_from != from) {
++                    adpcm_decode_block(voice->decoded, from, block, f->channels);
++                    voice->decoded_from = from;
++                }
++                for (uint32_t i = 0; i < run; i++, out++) {
++                    const int16_t *s = &voice->decoded[(first + i) * f->channels];
++                    out[0][0] = int16_to_float(s[0]);
++                    out[0][1] = int16_to_float(s[second]);
++                }
++                at += run;
++                left -= run;
++            }
++        } else {
++            const uint32_t size = f->bits == 8 ? 1 : f->bits == 16 ? 2 : 4, step = size * f->interleaved;
++            const uint8_t *from = data + (size_t)voice->position * step;
++            for (int i = 0; i < n; i++, from += step)
++                for (int c = 0; c < 2; c++) {
++                    const uint8_t *s = from + (c ? second : 0) * size;
++                    int32_t wide;
++                    int16_t narrow;
++                    switch (f->bits) {
++                    case 8: out[i][c] = uint8_to_float(*s); break;
++                    case 16: memcpy(&narrow, s, 2); out[i][c] = int16_to_float(narrow); break;
++                    case 24: memcpy(&wide, s, 4); out[i][c] = int24_to_float(wide); break;
++                    default: memcpy(&wide, s, 4); out[i][c] = int32_to_float(wide); break;
++                    }
++                }
++        }
++        voice->position += (uint32_t)n;
++    }
++
++    if (voice->position >= end) {
++        voice->decoded_from = NULL;             /* the title may write there before it is read again */
++        if (slot) {
++            voice->position = 0;
++            if (++voice->packet_now >= slot->count) {
++                const int done = voice->slot_now;
++                voice->packet_now = 0;
++                voice->slot_now ^= 1;
++                slot->committed = false;
++                slot->count = 0;
++                tell(v, 1u << done);
++            }
++        } else if (voice->loop >= 0) {
++            voice->position = (uint32_t)voice->loop;
++        } else {
++            voice->position = end;
++            voice->ended = true;                /* finished once the resampler has given it all out */
++        }
++    }
++    return n;
++}
++
++static long voice_source(void *context, float **data)
++{
++    Voice *voice = context;
++    const int v = (int)(voice - s_voices);
++    int n = 0;
++    while (n < BLOCK && !voice->ended) {
++        int got = voice_read(v, voice, &voice->source[n], BLOCK - n);
++        if (got <= 0) break;
++        n += got;
++    }
++    if (n < BLOCK && !voice->ended) {           /* a stream with nothing to play: silence */
++        memset(&voice->source[n], 0, (size_t)(BLOCK - n) * sizeof voice->source[0]);
++        n = BLOCK;
++    }
++    *data = &voice->source[0][0];
++    return n;
++}
++
++/* A block of it at 48 kHz; less, with the rest silent, at its end. */
++static int voice_resample(Voice *voice, float out[BLOCK][2])
++{
++    int n = 0;
++    for (int tries = 0; n < BLOCK && tries < 5; ) {
++        long got = src_callback_read(voice->resampler, voice->rate, BLOCK - n, &out[n][0]);
++        if (got < 0) break;
++        if (got == 0) { if (voice->ended) break; tries++; }
++        n += (int)got;
++    }
++    if (n < BLOCK) memset(&out[n], 0, (size_t)(BLOCK - n) * sizeof out[0]);
++    return n;
++}
++
++/* ---- placed in space ---- */
++
++static float sum4(__m128 x)
++{
++    x = _mm_add_ps(x, _mm_movehl_ps(x, x));
++    return _mm_cvtss_f32(_mm_add_ss(x, _mm_shuffle_ps(x, x, 1)));
++}
++
++static __m128 taps_over(const __m128 taps[8], const float *past)
++{
++    __m128 sum = _mm_mul_ps(taps[0], _mm_loadu_ps(past));
++    for (int k = 1; k < 8; k++) sum = _mm_add_ps(sum, _mm_mul_ps(taps[k], _mm_loadu_ps(past + 4 * k)));
++    return sum;
++}
++
++/* Each ear's filter and its delay behind the other, both a hundredth of the
++ * way on to where the title last put them with each sample. */
++static void voice_place(Voice *voice, float samples[BLOCK][2])
++{
++    const __m128 step = _mm_set1_ps(HRTF_PARAM_SMOOTH_ALPHA);
++    for (int e = 0; e < 2; e++)
++        for (int n = 0; n < BLOCK; n++) voice->past[e][PLACE_PAST + n] = samples[n][e];
++    for (int n = 0; n < BLOCK; n++) {
++        if (!voice->settled) {
++            for (int e = 0; e < 2; e++)
++                for (int k = 0; k < 8; k++)
++                    voice->taps[e][k] = _mm_add_ps(voice->taps[e][k],
++                        _mm_mul_ps(step, _mm_sub_ps(voice->taps_to[e][k], voice->taps[e][k])));
++            voice->delay += HRTF_PARAM_SMOOTH_ALPHA * (voice->delay_to - voice->delay);
++        }
++        for (int e = 0; e < 2; e++) {
++            const float behind = fmaxf(e ? -voice->delay : voice->delay, 0.0f);
++            const int whole = (int)behind;
++            const float part = behind - whole;
++            /* the last tap's sample first */
++            const float *from = &voice->past[e][PLACE_PAST + n - whole - (TAPS - 1)];
++            float out = sum4(taps_over(voice->taps[e], from));
++            if (part > 0.0f) out += part * (sum4(taps_over(voice->taps[e], from - 1)) - out);
++            samples[n][e] = out;
++        }
++    }
++    for (int e = 0; e < 2; e++) memmove(voice->past[e], voice->past[e] + BLOCK, PLACE_PAST * sizeof(float));
++    if (!voice->settled) {
++        __m128 away = _mm_setzero_ps();
++        const __m128 sign = _mm_set1_ps(-0.0f);
++        for (int e = 0; e < 2; e++)
++            for (int k = 0; k < 8; k++)
++                away = _mm_max_ps(away, _mm_andnot_ps(sign, _mm_sub_ps(voice->taps_to[e][k], voice->taps[e][k])));
++        if (sum4(away) < 1e-6f && fabsf(voice->delay_to - voice->delay) < 1e-4f) {
++            memcpy(voice->taps, voice->taps_to, sizeof voice->taps);
++            voice->delay = voice->delay_to;
++            voice->settled = true;
++        }
++    }
++}
++
++/* ---- the mix ---- */
++
++/* A voice that is not carrying on from where it stood: its level there dies
++ * away, in a millisecond or so, instead of stepping to nothing (a tick). */
++static void tail_begin(float bins[NUM_MIXBINS][BLOCK], Voice *voice)
++{
++    if (!voice->heard) return;
++    voice->heard = false;
++    for (int b = 0; b < 9; b++) {
++        float level = voice->level[b];
++        const int bin = voice->level_bin[b];
++        if (level == 0.0f) continue;
++        for (int i = 0; i < BLOCK; i++) bins[bin][i] += level *= TAIL_KEEP;
++        s_tails[bin] += level;
++    }
++}
++
++static void tails_play(float bins[NUM_MIXBINS][BLOCK])
++{
++    for (int b = 0; b < NUM_MIXBINS; b++) {
++        float level = s_tails[b];
++        if (level == 0.0f) continue;
++        for (int i = 0; i < BLOCK; i++) bins[b][i] += level *= TAIL_KEEP;
++        s_tails[b] = fabsf(level) < 1e-6f ? 0.0f : level;
++    }
++}
++
++static void mix_ramp(float out[BLOCK], const float in[BLOCK], float from, float to)
++{
++    const float step = (to - from) / BLOCK;
++    if (from == 0.0f && to == 0.0f) return;
++    for (int i = 0; i < BLOCK; i++) out[i] += (from + step * (float)(i + 1)) * in[i];
++}
++
++static bool marked_centre(int v) { return ((uint32_t)s_centre[v / 32] >> (v % 32) & 1u) != 0; }
++
++static void voice_finish(int v, Voice *voice)
++{
++    voice->active = false;
++    tell(v, XBOX_SOUND_FINISHED);
++}
++
++static void voice_mix(int v, Voice *voice, float bins[NUM_MIXBINS][BLOCK])
++{
++    float samples[BLOCK][2], ear[4][BLOCK], plain[BLOCK];   /* ear: left, right, both, neither used */
++    float release = 1.0f, centre = 0.0f, power[2] = {1.0f, 1.0f};
++    const bool mono = voice->format.channels == 1, centred = mono && marked_centre(v);
++    bool finished = false;
++
++    if (voice->release) {
++        if (voice->release_left <= 0) { voice_finish(v, voice); return; }
++        release = expf(-6.91f * (1.0f - (float)voice->release_left / voice->release));
++        voice->release_left--;
++    }
++
++    if (voice->submix >= 0) {
++        for (int i = 0; i < BLOCK; i++) samples[i][0] = samples[i][1] = bins[voice->submix][i];
++        if (voice->clear_submix) memset(bins[voice->submix], 0, sizeof bins[0]);
++    } else {
++        finished = voice_resample(voice, samples) < BLOCK && voice->ended;
++    }
++
++    if (voice->low_pass)
++        for (int c = 0; c < 2; c++) {
++            const int from = mono ? 0 : c;
++            setup_svf(&voice->filter[c], voice->cutoff[from], voice->damping[from], F_LP);
++            for (int i = 0; i < BLOCK; i++)
++                samples[i][c] = fminf(fmaxf(run_svf(&voice->filter[c], samples[i][c]), -1.0f), 1.0f);
++        }
++
++    if (centred || voice->gain[8] != 0.0f)      /* as it is before it is placed */
++        for (int i = 0; i < BLOCK; i++) plain[i] = samples[i][0];
++    if (voice->placed) voice_place(voice, samples);
++    for (int i = 0; i < BLOCK; i++) {
++        ear[0][i] = samples[i][0];
++        ear[1][i] = samples[i][1];
++        ear[2][i] = 0.5f * (samples[i][0] + samples[i][1]);
++    }
++
++    if (!voice->gain_set) tail_begin(bins, voice);          /* restarted while it was heard */
++    if (centred && voice->placed)               /* what its filters make of it, by power */
++        for (int e = 0; e < 2; e++) {
++            power[e] = 0.0f;
++            for (int k = 0; k < 8; k++) power[e] += sum4(_mm_mul_ps(voice->taps[e][k], voice->taps[e][k]));
++        }
++
++    for (int b = 0; b < 8; b++) {
++        const int bin = voice->bin[b];
++        float gain = release * voice->volume[b] * (v < XBOX_SOUND_PLACED && b < 4 ? 1.0f : s_headroom[bin]);
++        int from;
++        if (centred && (bin < 2 || (bin > 3 && bin < 10))) { /* a speaker's, or its submix's: from the centre */
++            centre += gain * gain * power[b == 2 || b == 3];
++            gain = 0.0f;
++        }
++        /* A placed voice's first two volumes are the left ear's, the next two
++         * the right's; the others take both. A stereo one's take turns. */
++        if (voice->placed && mono) from = b < 2 ? 0 : b < 4 ? 1 : 2;
++        else from = mono ? 0 : b & 1;
++        mix_ramp(bins[bin], ear[from], voice->gain_set ? voice->gain[b] : gain, gain);
++        voice->gain[b] = gain;
++        voice->level[b] = gain * ear[from][BLOCK - 1];
++        voice->level_bin[b] = (uint8_t)bin;
++    }
++    voice->level[8] = 0.0f;
++    voice->level_bin[8] = CENTRE_BIN;
++    if (centred || voice->gain[8] != 0.0f) {
++        const float gain = fminf(sqrtf(centre), 1.0f);
++        mix_ramp(bins[CENTRE_BIN], plain, voice->gain_set ? voice->gain[8] : gain, gain);
++        voice->gain[8] = gain;
++        voice->level[8] = gain * plain[BLOCK - 1];
++    }
++    voice->gain_set = voice->heard = voice->now = true;
++    if (finished) voice_finish(v, voice);
++}
++
++/* What was asked for since the last block. */
++static void apply_asked(void)
++{
++    if (!s_asked) return;
++    EnterCriticalSection(&s_ask);
++    s_applying = true;
++    s_asked = 0;
++    for (int v = 0; v < XBOX_SOUND_VOICES; v++) {
++        Voice *voice = voice_enter(v);
++        s_mixing = v;
++        for (int s = 0; s < 2; s++)
++            if (voice->slot[s].wanted) { voice->slot[s].wanted = false; voice->slot[s].committed = true; }
++        if (voice->start) {
++            const int type = mcpx_apu_resampler_type();
++            int error = 0;
++            voice->start = voice->ended = false;
++            voice->position = voice->start_at;
++            voice->slot_now = voice->packet_now = 0;
++            voice->decoded_from = NULL;
++            memset(voice->filter, 0, sizeof voice->filter);
++            memset(voice->past, 0, sizeof voice->past);
++            memcpy(voice->taps, voice->taps_to, sizeof voice->taps);   /* it starts in its place */
++            voice->delay = voice->delay_to;
++            voice->settled = true;
++            voice->gain_set = false;
++            voice->gain[8] = 0.0f;
++            if (voice->resampler && voice->resampler_type != type) voice->resampler = src_delete(voice->resampler);
++            if (voice->resampler) src_reset(voice->resampler);
++            else voice->resampler = src_callback_new(voice_source, voice->resampler_type = type, 2, &error, voice);
++            if (voice->resampler) voice->active = true;
++            else { fprintf(stderr, "[SOUND] no resampler: %s\n", src_strerror(error)); tell(v, XBOX_SOUND_FINISHED); }
++        }
++        if (voice->seek) {
++            /* A resampler that has been told of the end reads no more, and
++             * would look for its next sample for ever: from the start again. */
++            if (voice->ended && voice->resampler) {
++                src_reset(voice->resampler);
++                voice->gain_set = false;
++                voice->gain[8] = 0.0f;
++            }
++            voice->seek = voice->ended = false;
++            voice->position = voice->seek_to;
++            voice->decoded_from = NULL;
++        }
++        voice->paused = voice->pause;
++        s_mixing = -1;
++        voice_leave(voice);
++    }
++    s_applying = false;
++    LeaveCriticalSection(&s_ask);
++}
++
++static void mix_one(int v, float bins[NUM_MIXBINS][BLOCK])
++{
++    Voice *voice = &s_voices[v];
++    if (!voice->active) return;
++    EnterCriticalSection(&voice->lock);
++    s_mixing = v;
++    if (voice->active && !voice->paused) voice_mix(v, voice, bins);
++    s_mixing = -1;
++    LeaveCriticalSection(&voice->lock);
++}
++
++void xbox_sound_mix(float bins[NUM_MIXBINS][BLOCK])
++{
++    uint8_t submix[XBOX_SOUND_VOICES] = {0};
++    uint16_t order[XBOX_SOUND_VOICES];
++    int count;
++
++    apply_asked();
++    EnterCriticalSection(&s_ask);
++    count = s_submix_count;
++    memcpy(order, s_submixes, sizeof order);
++    LeaveCriticalSection(&s_ask);
++    for (int i = 0; i < count; i++) submix[order[i]] = 1;
++
++    tails_play(bins);
++    for (int v = 0; v < XBOX_SOUND_VOICES; v++)
++        if (!submix[v]) mix_one(v, bins);
++    for (int i = 0; i < count; i++) mix_one(order[i], bins);    /* those that play what the others mixed */
++    for (int v = 0; v < XBOX_SOUND_VOICES; v++) {
++        if (!s_voices[v].now) tail_begin(bins, &s_voices[v]);
++        s_voices[v].now = false;
++    }
++}
++
++/* A fault in the middle of xbox_sound_mix (a title's data gone from under a
++ * voice): that voice is stopped, and what the thread held let go. */
++void xbox_sound_faulted(void)
++{
++    if (s_mixing >= 0) {
++        Voice *voice = &s_voices[s_mixing];
++        fprintf(stderr, "[SOUND] voice %d stopped: its data could not be read\n", s_mixing);
++        voice->heard = voice->now = false;
++        voice_finish(s_mixing, voice);
++        s_mixing = -1;
++        LeaveCriticalSection(&voice->lock);
++    }
++    if (s_applying) { s_applying = false; LeaveCriticalSection(&s_ask); }
++}
++
++static int16_t to_sample(float x)
++{
++    x *= 32768.0f;
++    return x >= 32767.0f ? 32767 : x <= -32768.0f ? -32768 : (int16_t)lrintf(x);
++}
++
++/* Left, centre, right, left surround, right surround, LFE, as the console's
++ * six channels are ordered; and the two. */
++void xbox_sound_output(float bins[NUM_MIXBINS][BLOCK], int16_t stereo[BLOCK][2], int16_t six[BLOCK][6])
++{
++    const float fold = 0.70710678f;
++    for (int i = 0; i < BLOCK; i++) {
++        const float left = bins[0][i] + bins[6][i], right = bins[1][i] + bins[7][i], centre = bins[2][i];
++        const float back_left = bins[4][i] + bins[8][i], back_right = bins[5][i] + bins[9][i];
++        const float low = bins[3][i] + 0.5f * (bins[6][i] + bins[7][i] + bins[8][i] + bins[9][i]);
++        stereo[i][0] = to_sample(left + fold * (centre + back_left));
++        stereo[i][1] = to_sample(right + fold * (centre + back_right));
++        six[i][0] = to_sample(left);
++        six[i][1] = to_sample(centre);
++        six[i][2] = to_sample(right);
++        six[i][3] = to_sample(back_left);
++        six[i][4] = to_sample(back_right);
++        six[i][5] = to_sample(low);
++    }
++}
+diff --git a/src/apu/native_sound.h b/src/apu/native_sound.h
+new file mode 100644
+index 0000000..368b4e3
+--- /dev/null
++++ b/src/apu/native_sound.h
+@@ -0,0 +1,95 @@
++/*
++ * The console's sound, mixed here: what a title's DirectSound asks its sound
++ * chip for, without the chip.
++ *
++ * The emulated APU (apu_vp.c, apu_dsp.c) runs DirectSound as it was compiled:
++ * registers, voice lists in memory, page tables, interrupts, two DSP programs.
++ * A title whose DirectSound is overridden at the few functions that touch the
++ * hardware can call this instead. A voice is what it was there -- one of 256,
++ * mono or stereo, the first 64 placed in space, a buffer or a stream of
++ * packets, eight volumes into 32 bins -- but its samples are read where the
++ * title keeps them, a stop is over when the call returns, and what has
++ * finished is told to a function of the title's (xbox_SoundCreate).
++ *
++ * The bins' way to the speakers is the one measured of the effects program
++ * that ships with the XDK's DirectSound: 0 to 5 are the six speakers, 6 to 9
++ * the placed voices' (front left and right, back left and right, half of each
++ * also to the LFE), the rest is not heard. Stereo takes the centre and the
++ * surrounds at 0.7071.
++ */
++#pragma once
++
++#include <stdint.h>
++#include "apu.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define XBOX_SOUND_VOICES  256
++#define XBOX_SOUND_PLACED  64     /* voices below this are placed in space */
++#define XBOX_SOUND_PACKETS 16     /* a stream slot's */
++#define XBOX_SOUND_SILENT  0xFFFu /* a volume; the others are -1/64 dB each */
++
++/* The output and its thread, with no emulated chip. `service` is called on
++ * that thread, as an interrupt of the console's would be (a guest stack and
++ * TIB, no guest thread at raised IRQL), while a voice has something to tell
++ * (xbox_SoundEvents). Shut down with mcpx_apu_shutdown. */
++MCPXAPUState *xbox_SoundCreate(void (*service)(void));
++
++typedef struct XboxSoundFormat {
++    uint8_t adpcm;       /* Xbox ADPCM: 36 bytes for 64 samples of a channel */
++    uint8_t bits;        /* otherwise 8, 16, 24 (in 4 bytes) or 32 */
++    uint8_t channels;    /* the voice's: 1 or 2 */
++    uint8_t interleaved; /* the data's channels, the voice's among them */
++} XboxSoundFormat;
++
++/* A voice's settings, playing or not. */
++void xbox_SoundFormat(int voice, const XboxSoundFormat *format);
++void xbox_SoundSubmix(int voice, int bin, int clear);      /* it plays a bin of the mix (-1: its data) */
++void xbox_SoundBins(int voice, const uint8_t bin[8]);      /* a placed voice's first four are fixed */
++void xbox_SoundVolumes(int voice, const uint16_t volume[8]);
++void xbox_SoundPitch(int voice, int pitch);                /* 4096 an octave, 0: 48 kHz */
++void xbox_SoundLowPass(int voice, int on, const int16_t cutoff[2], const uint16_t damping[2]);
++void xbox_SoundPlace(int voice, const uint8_t *left, const uint8_t *right, int delay);
++                                                           /* 31 taps an ear, sign and magnitude; NULL: not placed */
++void xbox_SoundHeadroom(int bin, int halvings);
++
++/* A buffer, in samples: it plays to `end`, then from `loop` (-1: stops). */
++void xbox_SoundBuffer(int voice, const uint8_t *data, uint32_t end, int32_t loop);
++
++/* A stream's two slots of packets, played in turn. A packet joins a slot that
++ * has not been committed; a slot is played once it has. */
++void xbox_SoundStream(int voice);
++int  xbox_SoundPacket(int voice, int slot, const uint8_t *data, uint32_t samples);
++void xbox_SoundCommit(const uint16_t *voices, int count, int slot);
++void xbox_SoundDrop(int voice, int slot);
++
++/* The voices of one sound together: all of them from the same sample on.
++ * `before`: a submix voice this one feeds, or -1. */
++void xbox_SoundStart(const uint16_t *voices, int count, uint32_t position, int paused, int before);
++void xbox_SoundStop(const uint16_t *voices, int count);    /* their data is not read again */
++void xbox_SoundRelease(const uint16_t *voices, int count, int blocks); /* fades, then finishes */
++void xbox_SoundPause(const uint16_t *voices, int count, int paused);
++void xbox_SoundSeek(const uint16_t *voices, int count, uint32_t position);
++uint32_t xbox_SoundPosition(int voice);
++void xbox_SoundFree(int voice);
++
++/* What a voice has to tell, until it is told it was heard. */
++#define XBOX_SOUND_SLOT0    1u    /* the slot's packets have been played */
++#define XBOX_SOUND_SLOT1    2u
++#define XBOX_SOUND_FINISHED 4u    /* it came to its end */
++uint32_t xbox_SoundEvents(int voice);
++void xbox_SoundHeard(int voice, uint32_t events);
++
++/* For apu_core.c's frame thread, a block of 32 samples at a time. */
++void xbox_sound_mix(float bins[32][32]);
++void xbox_sound_output(float bins[32][32], int16_t stereo[32][2], int16_t six[32][6]);
++int  xbox_sound_waiting(void);          /* any events */
++void xbox_sound_faulted(void);          /* xbox_sound_mix did not return */
++void xbox_sound_mark(const uint32_t centre[8]);   /* mcpx_apu_mark_voices */
++void xbox_sound_reset(void);
++
++#ifdef __cplusplus
++}
++#endif
 diff --git a/src/apu/third_party/samplerate/config.h b/src/apu/third_party/samplerate/config.h
 index be5b5c5..40fe11e 100644
 --- a/src/apu/third_party/samplerate/config.h
@@ -21444,7 +22874,7 @@ index 0000000..1290584
 +void xbox_FramebufferSetCursorImage(const uint32_t *bgra, int width, int height, int hot_x, int hot_y);
 +#endif
 diff --git a/src/input/xinput_device.c b/src/input/xinput_device.c
-index 3c7bdd4..ef81b0b 100644
+index 3c7bdd4..b93a78e 100644
 --- a/src/input/xinput_device.c
 +++ b/src/input/xinput_device.c
 @@ -12,12 +12,15 @@
@@ -21591,7 +23021,7 @@ index 3c7bdd4..ef81b0b 100644
  
  static BOOL kbm_enabled(void)
  {
-@@ -357,70 +272,253 @@ static void kbm_cam_setf(uint32_t camera, uint32_t offset, float v)
+@@ -357,70 +272,263 @@ static void kbm_cam_setf(uint32_t camera, uint32_t offset, float v)
  /* Face/triggers, matching what the build actually does (not what the docs
   * guess): A is jump, B is use, X is melee, LT is crouch. So jump is on Space,
   * melee on F, crouch on Control. A pad is expected to be the primary device,
@@ -21697,10 +23127,18 @@ index 3c7bdd4..ef81b0b 100644
 +static volatile LONG kbm_raw_mouse;
 +
 +void xbox_KbmSetRawMouse(int on)
- {
--    char *spec = getenv("RECOMP_KBM_MAP");
--    char *tok;
++{
 +    InterlockedExchange(&kbm_raw_mouse, on != 0);
++}
++
++/* The mouse as a stick moves it by the counts since the last poll, so its
++ * speed is the polls': one that polls more often than its settings were made
++ * for says over how many polls to gather counts. */
++static volatile LONG kbm_mouse_polls = 1;
++
++void xbox_KbmSetMousePolls(int polls)
++{
++    InterlockedExchange(&kbm_mouse_polls, polls < 1 ? 1 : polls);
 +}
 +
 +/* A title's own presses (a menu pointer's click, say): `target` (a
@@ -21757,7 +23195,9 @@ index 3c7bdd4..ef81b0b 100644
 +}
 +
 +static void kbm_parse_map(const char *variable, struct kbm_bind *binds, int *listed)
-+{
+ {
+-    char *spec = getenv("RECOMP_KBM_MAP");
+-    char *tok;
 +    char *spec = getenv(variable);
 +    char *tok, *save = NULL;
      if (!spec || !*spec) return;
@@ -21884,7 +23324,7 @@ index 3c7bdd4..ef81b0b 100644
      WORD b = 0;
      int dx, dy, wheel;
  
-@@ -449,28 +547,37 @@ static void kbm_state(XBOX_INPUT_STATE *pState)
+@@ -449,28 +557,47 @@ static void kbm_state(XBOX_INPUT_STATE *pState)
          look_trace  = kbm_number("RECOMP_KBM_LOOK_TRACE", 1, 0);
          look_gain   = (float)kbm_number("RECOMP_KBM_LOOK_GAIN",   1000000, 100) / 1000.0f;
          look_gain_y = (float)kbm_number("RECOMP_KBM_LOOK_GAIN_Y", 1000000, 100) / 1000.0f;
@@ -21929,11 +23369,21 @@ index 3c7bdd4..ef81b0b 100644
 +     * With raw mouse look (xbox_KbmSetRawMouse) the title takes the deltas
 +     * itself and the stick is left to the keys. */
 +    dx = dy = 0;
-+    if (!kbm_raw_mouse) xbox_FramebufferMouseDelta(&dx, &dy);
++    if (!kbm_raw_mouse) {
++        static int gathered_x, gathered_y;
++        static LONG polls;
++        if (++polls >= kbm_mouse_polls) {
++            polls = 0;
++            gathered_x = gathered_y = 0;
++            xbox_FramebufferMouseDelta(&gathered_x, &gathered_y);
++        }
++        dx = gathered_x;
++        dy = gathered_y;
++    }
      if (dx >  (int)maxdelta) dx =  (int)maxdelta;
      if (dx < -(int)maxdelta) dx = -(int)maxdelta;
      if (dy >  (int)maxdelta) dy =  (int)maxdelta;
-@@ -568,7 +675,7 @@ static void kbm_state(XBOX_INPUT_STATE *pState)
+@@ -568,7 +695,7 @@ static void kbm_state(XBOX_INPUT_STATE *pState)
      if (look_trace) {
          static unsigned long next_look;
          unsigned long t = (unsigned long)GetTickCount();
@@ -21942,7 +23392,7 @@ index 3c7bdd4..ef81b0b 100644
              uint32_t camera = kbm_camera();
              fprintf(stderr, "[LOOK] cam=%08x dx=%d dy=%d\n", camera, dx, dy);
              if (camera) {
-@@ -647,7 +754,7 @@ static void kbm_state(XBOX_INPUT_STATE *pState)
+@@ -647,7 +774,7 @@ static void kbm_state(XBOX_INPUT_STATE *pState)
              const char *v = getenv("RECOMP_KBM_TRACE");
              trace = (v && *v && *v != '0') ? 1 : 0;
          }
@@ -21951,7 +23401,7 @@ index 3c7bdd4..ef81b0b 100644
              fprintf(stderr, "[KBM] dx=%d dy=%d out=(%d,%d)\n",
                      dx, dy,
                      pState->Gamepad.sThumbRX, pState->Gamepad.sThumbRY);
-@@ -655,52 +762,66 @@ static void kbm_state(XBOX_INPUT_STATE *pState)
+@@ -655,52 +782,66 @@ static void kbm_state(XBOX_INPUT_STATE *pState)
          }
      }
  
@@ -22050,7 +23500,7 @@ index 3c7bdd4..ef81b0b 100644
          LONG previous = InterlockedExchange(&g_reported_slot[port], selected);
          if (selected >= 0 && previous != selected)
              fprintf(stderr, "[XINPUT] selected host slot %d -> Xbox port 0\n", g_host_slot);
-@@ -710,6 +831,10 @@ static DWORD poll_host(DWORD port, XINPUT_STATE *state, DWORD *host_slot)
+@@ -710,6 +851,10 @@ static DWORD poll_host(DWORD port, XINPUT_STATE *state, DWORD *host_slot)
          return result;
      }
      DWORD wanted = g_host_slot >= 0 ? port - 1 : port;
@@ -22061,7 +23511,7 @@ index 3c7bdd4..ef81b0b 100644
      for (DWORD slot = 0; slot < XBOX_MAX_CONTROLLERS; slot++) {
          if ((int)slot == g_host_slot) continue;
          DWORD result = XInputGetState(slot, state);
-@@ -728,6 +853,9 @@ static DWORD poll_host(DWORD port, XINPUT_STATE *state, DWORD *host_slot)
+@@ -728,6 +873,9 @@ static DWORD poll_host(DWORD port, XINPUT_STATE *state, DWORD *host_slot)
              return ERROR_SUCCESS;
          }
      }
@@ -22071,7 +23521,7 @@ index 3c7bdd4..ef81b0b 100644
      if (InterlockedExchange(&g_reported_slot[port], -1) != -1)
          fprintf(stderr, "[XINPUT] Xbox port %lu disconnected\n", port);
      return ERROR_DEVICE_NOT_CONNECTED;
-@@ -843,6 +971,10 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
+@@ -843,6 +991,10 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
  
      result = poll_host(dwPort, &state, &slot);
      if (result != ERROR_SUCCESS) return result;
@@ -22082,7 +23532,7 @@ index 3c7bdd4..ef81b0b 100644
      xi_vib.wLeftMotorSpeed = pVibration->wLeftMotorSpeed;
      xi_vib.wRightMotorSpeed = pVibration->wRightMotorSpeed;
      return XInputSetState(slot, &xi_vib);
-@@ -868,6 +1000,12 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
+@@ -868,6 +1020,12 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
  
      result = poll_host(dwPort, &state, &slot);
      if (result != ERROR_SUCCESS) return result;
@@ -22095,7 +23545,7 @@ index 3c7bdd4..ef81b0b 100644
      result = XInputGetCapabilities(slot, dwFlags, &xi_caps);
      if (result != ERROR_SUCCESS) return result;
  
-@@ -888,27 +1026,205 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
+@@ -888,27 +1046,205 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
  static SDL_GameController *g_pads[XBOX_MAX_CONTROLLERS];
  static BOOL  g_controller_connected[XBOX_MAX_CONTROLLERS];
  static DWORD g_packet[XBOX_MAX_CONTROLLERS];
@@ -22171,8 +23621,9 @@ index 3c7bdd4..ef81b0b 100644
 +            SDL_Joystick *joystick = SDL_GameControllerGetJoystick(g_pads[slot]);
 +            if (joystick && SDL_JoystickInstanceID(joystick) == instance_id)
 +                return 1;
-+        }
-+    }
+         }
+-        slot++;
+     }
 +    return 0;
 +}
 +
@@ -22234,11 +23685,10 @@ index 3c7bdd4..ef81b0b 100644
 +            } else {
 +                log_device_once(i, instance_id, SDL_GetError());
 +            }
-         }
--        slot++;
-     }
- }
- 
++        }
++    }
++}
++
 +static SDL_GameController *controller_for_port_locked(DWORD port)
 +{
 +    SDL_GameController *controller = g_pads[port];
@@ -22269,8 +23719,8 @@ index 3c7bdd4..ef81b0b 100644
 +    }
 +    SDL_UnlockJoysticks();
 +    return any;
-+}
-+
+ }
+ 
  void xbox_InputInit(void)
  {
 -    if (!SDL_WasInit(SDL_INIT_GAMECONTROLLER))
@@ -22314,7 +23764,7 @@ index 3c7bdd4..ef81b0b 100644
  }
  
  DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
-@@ -916,15 +1232,19 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+@@ -916,15 +1252,19 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
      if (dwPort >= XBOX_MAX_CONTROLLERS || !pState)
          return ERROR_DEVICE_NOT_CONNECTED;
  
@@ -22340,7 +23790,7 @@ index 3c7bdd4..ef81b0b 100644
      memset(pState, 0, sizeof(XBOX_INPUT_STATE));
      pState->dwPacketNumber = ++g_packet[dwPort];
  
-@@ -966,7 +1286,34 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+@@ -966,7 +1306,34 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
      pState->Gamepad.sThumbRX = SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTX);
      pState->Gamepad.sThumbRY =
          (SHORT)(-1 - SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTY));
@@ -22375,7 +23825,7 @@ index 3c7bdd4..ef81b0b 100644
      return ERROR_SUCCESS;
  }
  
-@@ -975,20 +1322,33 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
+@@ -975,20 +1342,33 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
      if (dwPort >= XBOX_MAX_CONTROLLERS || !pVibration)
          return ERROR_DEVICE_NOT_CONNECTED;
  
@@ -22413,7 +23863,7 @@ index 3c7bdd4..ef81b0b 100644
  }
  
  DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILITIES *pCaps)
-@@ -996,13 +1356,19 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
+@@ -996,13 +1376,19 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
      (void)dwFlags;
      if (dwPort >= XBOX_MAX_CONTROLLERS || !pCaps)
          return ERROR_DEVICE_NOT_CONNECTED;
@@ -23677,7 +25127,7 @@ index 2f6660a..cab7ab3 100644
                      g_kernel_call_count, ordinal, slot, g_esp);
              /* And which ones, ranked. "Latest" names whatever the sample
 diff --git a/src/kernel/kernel_file.c b/src/kernel/kernel_file.c
-index 3446243..b1ad122 100644
+index 3446243..2cf9a05 100644
 --- a/src/kernel/kernel_file.c
 +++ b/src/kernel/kernel_file.c
 @@ -27,6 +27,7 @@
@@ -23829,7 +25279,27 @@ index 3446243..b1ad122 100644
                  info->TotalAllocationUnits.QuadPart = 1048576;
                  info->AvailableAllocationUnits.QuadPart = 524288;
              }
-@@ -817,6 +890,25 @@ static NTSTATUS errno_to_status(int e)
+@@ -689,9 +762,16 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
+             clean_path += 4;
+         if (FileName && FileName->Buffer) {
+             WCHAR pattern_wide[MAX_PATH];
+-            MultiByteToWideChar(CP_ACP, 0, FileName->Buffer, FileName->Length,
+-                                pattern_wide, MAX_PATH);
+-            pattern_wide[FileName->Length] = L'\0';
++            int pattern_len = FileName->Length
++                ? MultiByteToWideChar(CP_ACP, 0, FileName->Buffer, FileName->Length,
++                                      pattern_wide, MAX_PATH - 1) : 0;
++            /* A pattern that does not fit names no file. */
++            if ((FileName->Length && pattern_len <= 0) ||
++                    wcslen(clean_path) + (size_t)pattern_len + 2 > MAX_PATH) {
++                IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
++                return STATUS_UNSUCCESSFUL;
++            }
++            pattern_wide[pattern_len] = L'\0';
+             swprintf_s(search_path, MAX_PATH, L"%s\\%s", clean_path, pattern_wide);
+         } else {
+             swprintf_s(search_path, MAX_PATH, L"%s\\*", clean_path);
+@@ -817,6 +897,25 @@ static NTSTATUS errno_to_status(int e)
      }
  }
  
@@ -23855,7 +25325,7 @@ index 3446243..b1ad122 100644
  NTSTATUS __stdcall xbox_NtCreateFile(
      PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
      PXBOX_OBJECT_ATTRIBUTES ObjectAttributes, PXBOX_IO_STATUS_BLOCK IoStatusBlock,
-@@ -829,14 +921,25 @@ NTSTATUS __stdcall xbox_NtCreateFile(
+@@ -829,14 +928,25 @@ NTSTATUS __stdcall xbox_NtCreateFile(
      if (!FileHandle || !ObjectAttributes)
          return STATUS_INVALID_PARAMETER;
  
@@ -23884,7 +25354,7 @@ index 3446243..b1ad122 100644
          if (CreateDisposition == XBOX_FILE_CREATE || CreateDisposition == XBOX_FILE_OPEN_IF)
              mkdir(host_path, 0755);   /* EEXIST is fine */
          fd = open(host_path, O_RDONLY | O_DIRECTORY);
-@@ -859,6 +962,9 @@ NTSTATUS __stdcall xbox_NtCreateFile(
+@@ -859,6 +969,9 @@ NTSTATUS __stdcall xbox_NtCreateFile(
          IoStatusBlock->Status = STATUS_SUCCESS;
          IoStatusBlock->Information = (CreateDisposition == XBOX_FILE_CREATE) ? 2 : 1;
      }
@@ -23894,7 +25364,7 @@ index 3446243..b1ad122 100644
      XBOX_TRACE(XBOX_LOG_FILE, "NtCreateFile: %s -> handle=%p", host_path, *FileHandle);
      return STATUS_SUCCESS;
  }
-@@ -933,8 +1039,10 @@ NTSTATUS __stdcall xbox_NtWriteFile(
+@@ -933,8 +1046,10 @@ NTSTATUS __stdcall xbox_NtWriteFile(
  
  NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
  {
@@ -23905,7 +25375,7 @@ index 3446243..b1ad122 100644
          CloseHandle(Handle);
          return STATUS_SUCCESS;
      }
-@@ -944,8 +1052,7 @@ NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
+@@ -944,8 +1059,7 @@ NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
  NTSTATUS __stdcall xbox_NtDeleteFile(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes)
  {
      char host_path[MAX_PATH];
@@ -23915,7 +25385,7 @@ index 3446243..b1ad122 100644
          return STATUS_OBJECT_PATH_NOT_FOUND;
      XBOX_TRACE(XBOX_LOG_FILE, "NtDeleteFile: %s", host_path);
      if (unlink(host_path) == 0) return STATUS_SUCCESS;
-@@ -1094,7 +1201,8 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
+@@ -1094,7 +1208,8 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
              /* Xbox geometry, not the host's -- see the note on
               * XBOX_SECTORS_PER_CLUSTER above. */
              info->BytesPerSector = XBOX_BYTES_PER_SECTOR;
@@ -23925,7 +25395,7 @@ index 3446243..b1ad122 100644
              if (fd >= 0 && fstatvfs(fd, &vfs) == 0) {
                  ULONGLONG cs = (ULONGLONG)info->BytesPerSector * info->SectorsPerAllocationUnit;
                  ULONGLONG total = (ULONGLONG)vfs.f_blocks * vfs.f_frsize;
-@@ -1136,8 +1244,7 @@ NTSTATUS __stdcall xbox_NtQueryFullAttributesFile(
+@@ -1136,8 +1251,7 @@ NTSTATUS __stdcall xbox_NtQueryFullAttributesFile(
  
      if (!FileInformation)
          return STATUS_INVALID_PARAMETER;
@@ -23935,7 +25405,7 @@ index 3446243..b1ad122 100644
          return STATUS_OBJECT_PATH_NOT_FOUND;
      if (stat(host_path, &st) != 0)
          return STATUS_OBJECT_NAME_NOT_FOUND;
-@@ -1161,8 +1268,20 @@ typedef struct {
+@@ -1161,8 +1275,20 @@ typedef struct {
  } DIR_CONTEXT;
  
  static DIR_CONTEXT s_dir_contexts[MAX_DIR_CONTEXTS];
@@ -23958,7 +25428,7 @@ index 3446243..b1ad122 100644
  
  NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
      HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext,
-@@ -1179,8 +1298,7 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
+@@ -1179,8 +1305,7 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
          return STATUS_INVALID_INFO_CLASS;
      }
  
@@ -23968,7 +25438,7 @@ index 3446243..b1ad122 100644
  
      /* Locate or create the per-handle enumeration context. */
      DIR_CONTEXT* ctx = NULL;
-@@ -1189,7 +1307,7 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
+@@ -1189,7 +1314,7 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
      if (!ctx) {
          for (int i = 0; i < MAX_DIR_CONTEXTS; i++)
              if (s_dir_contexts[i].handle == NULL) { ctx = &s_dir_contexts[i]; break; }
@@ -23977,7 +25447,7 @@ index 3446243..b1ad122 100644
          ctx->handle = FileHandle;
          ctx->dir = NULL;
      }
-@@ -1197,10 +1315,15 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
+@@ -1197,10 +1322,15 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
      if (RestartScan || ctx->dir == NULL) {
          if (ctx->dir) { closedir(ctx->dir); ctx->dir = NULL; }
          const char* dpath = w32_handle_path(FileHandle);
@@ -23995,7 +25465,7 @@ index 3446243..b1ad122 100644
              IoStatusBlock->Status = STATUS_NO_MORE_FILES;
              return STATUS_NO_MORE_FILES;
          }
-@@ -1224,7 +1347,7 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
+@@ -1224,7 +1354,7 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
              closedir(ctx->dir);
              ctx->dir = NULL;
              ctx->handle = NULL;
@@ -24004,7 +25474,7 @@ index 3446243..b1ad122 100644
              IoStatusBlock->Status = STATUS_NO_MORE_FILES;
              return STATUS_NO_MORE_FILES;
          }
-@@ -1238,7 +1361,6 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
+@@ -1238,7 +1368,6 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
      snprintf(full, sizeof(full), "%s/%s", dpath ? dpath : ".", de->d_name);
      if (stat(full, &st) != 0)
          memset(&st, 0, sizeof(st));
@@ -24012,7 +25482,7 @@ index 3446243..b1ad122 100644
  
      PXBOX_FILE_DIRECTORY_INFORMATION entry = (PXBOX_FILE_DIRECTORY_INFORMATION)FileInformation;
      memset(entry, 0, Length);
-@@ -1258,6 +1380,7 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
+@@ -1258,6 +1387,7 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
      ULONG header_size = (ULONG)((ULONG_PTR)&((PXBOX_FILE_DIRECTORY_INFORMATION)0)->FileName);
      if (name_len > 0 && (header_size + (ULONG)name_len) <= Length)
          memcpy(entry->FileName, de->d_name, name_len);
@@ -24510,10 +25980,10 @@ index 6f8b112..3add01b 100644
          }
 diff --git a/src/kernel/nv2a_gfx.h b/src/kernel/nv2a_gfx.h
 new file mode 100644
-index 0000000..5bdfa0c
+index 0000000..0442902
 --- /dev/null
 +++ b/src/kernel/nv2a_gfx.h
-@@ -0,0 +1,413 @@
+@@ -0,0 +1,439 @@
 +/* nv2a_gfx.h -- the renderer's GPU interface.
 + *
 + * The NV2A renderer (nv2a_gpu.cpp) draws through this, not through a
@@ -24536,6 +26006,7 @@ index 0000000..5bdfa0c
 +#pragma once
 +
 +#include <cstddef>
++#include <cstring>
 +#include <cstdint>
 +#include <atomic>
 +#include <utility>
@@ -24729,6 +26200,31 @@ index 0000000..5bdfa0c
 +};
 +
 +class Sampler : public Object {};
++
++/* A state description's fields as a key, compared and hashed by its bytes.
++ * Made for every draw, so it has no memory of its own to ask for. */
++class StateKey {
++public:
++    template <class... T> static StateKey of(const T &...fields)
++    {
++        static_assert((sizeof(T) + ...) <= kRoom, "StateKey::kRoom");
++        StateKey key;
++        ((std::memcpy(key.bytes_ + key.size_, &fields, sizeof fields), key.size_ += (uint32_t)sizeof fields), ...);
++        return key;
++    }
++    const char *data() const { return bytes_; }
++    size_t size() const { return size_; }
++    bool operator==(const StateKey &other) const
++    {
++        return size_ == other.size_ && !std::memcmp(bytes_, other.bytes_, size_);
++    }
++    bool operator!=(const StateKey &other) const { return !(*this == other); }
++
++private:
++    static constexpr size_t kRoom = 60;
++    char bytes_[kRoom];
++    uint32_t size_ = 0;
++};
 +
 +/* ---- per-draw memory ----------------------------------------------------- */
 +
@@ -24929,7 +26425,7 @@ index 0000000..5bdfa0c
 +}  /* namespace gfx */
 diff --git a/src/kernel/nv2a_gfx_d3d11.cpp b/src/kernel/nv2a_gfx_d3d11.cpp
 new file mode 100644
-index 0000000..53861f9
+index 0000000..ce0368d
 --- /dev/null
 +++ b/src/kernel/nv2a_gfx_d3d11.cpp
 @@ -0,0 +1,1065 @@
@@ -25133,30 +26629,30 @@ index 0000000..53861f9
 +    return (D3D11_TEXTURE_ADDRESS_MODE)((int)address + 1);   /* WRAP = 1 .. MIRROR_ONCE = 5 */
 +}
 +
-+/* A description's bytes as a map key (each is built field by field, so the
-+ * padding is never part of it). */
-+template <class... T> std::string key_of(const T &...fields)
-+{
-+    std::string key;
-+    (key.append((const char *)&fields, sizeof fields), ...);
-+    return key;
-+}
++struct StateKeyHash {
++    size_t operator()(const StateKey &key) const
++    {
++        uint64_t hash = 14695981039346656037ull;   /* FNV-1a */
++        for (size_t i = 0; i < key.size(); i++) hash = (hash ^ (uint8_t)key.data()[i]) * 1099511628211ull;
++        return (size_t)hash;
++    }
++};
 +
-+std::string blend_key(const BlendDesc &d)
++StateKey blend_key(const BlendDesc &d)
 +{
-+    return key_of(d.alpha_to_coverage, d.enable, d.source, d.destination, d.operation, d.source_alpha,
++    return StateKey::of(d.alpha_to_coverage, d.enable, d.source, d.destination, d.operation, d.source_alpha,
 +                  d.destination_alpha, d.operation_alpha, d.write_mask);
 +}
 +
-+std::string raster_key(const RasterDesc &d)
++StateKey raster_key(const RasterDesc &d)
 +{
-+    return key_of(d.cull, d.front_counter_clockwise, d.wireframe, d.depth_clip, d.scissor, d.multisample,
++    return StateKey::of(d.cull, d.front_counter_clockwise, d.wireframe, d.depth_clip, d.scissor, d.multisample,
 +                  d.line_antialias, d.depth_bias, d.slope_scaled_depth_bias, d.depth_bias_clamp);
 +}
 +
-+std::string depth_key(const DepthDesc &d)
++StateKey depth_key(const DepthDesc &d)
 +{
-+    return key_of(d.depth_enable, d.depth_write, d.depth_compare, d.stencil_enable, d.stencil_read_mask,
++    return StateKey::of(d.depth_enable, d.depth_write, d.depth_compare, d.stencil_enable, d.stencil_read_mask,
 +                  d.stencil_write_mask, d.front.fail, d.front.depth_fail, d.front.pass, d.front.compare,
 +                  d.back.fail, d.back.depth_fail, d.back.pass, d.back.compare);
 +}
@@ -25697,9 +27193,9 @@ index 0000000..53861f9
 +    std::unordered_map<uint32_t, Timer> timers_;
 +    std::vector<Timer> spare_timers_;   /* finished timers' queries, used again */
 +    uint32_t timer_serial_ = 0;
-+    std::unordered_map<std::string, ComPtr<ID3D11BlendState>> blend_states_;
-+    std::unordered_map<std::string, ComPtr<ID3D11RasterizerState>> raster_states_;
-+    std::unordered_map<std::string, ComPtr<ID3D11DepthStencilState>> depth_states_;
++    std::unordered_map<StateKey, ComPtr<ID3D11BlendState>, StateKeyHash> blend_states_;
++    std::unordered_map<StateKey, ComPtr<ID3D11RasterizerState>, StateKeyHash> raster_states_;
++    std::unordered_map<StateKey, ComPtr<ID3D11DepthStencilState>, StateKeyHash> depth_states_;
 +};
 +
 +/* ---- the swap chain ------------------------------------------------------ */
@@ -26063,10 +27559,10 @@ index 0000000..7c2ce54
 +}  /* namespace gfx */
 diff --git a/src/kernel/nv2a_gfx_d3d12.cpp b/src/kernel/nv2a_gfx_d3d12.cpp
 new file mode 100644
-index 0000000..014e903
+index 0000000..f58e03c
 --- /dev/null
 +++ b/src/kernel/nv2a_gfx_d3d12.cpp
-@@ -0,0 +1,2107 @@
+@@ -0,0 +1,2099 @@
 +/* nv2a_gfx_d3d12.cpp -- nv2a_gfx.h on Direct3D 12.
 + *
 + * The renderer's calls recorded straight onto a Direct3D 12 command list,
@@ -26192,35 +27688,27 @@ index 0000000..014e903
 +D3D12_STENCIL_OP stencil_of(StencilOp op) { return (D3D12_STENCIL_OP)((int)op + 1); }
 +D3D12_TEXTURE_ADDRESS_MODE address_of(Address address) { return (D3D12_TEXTURE_ADDRESS_MODE)((int)address + 1); }
 +
-+/* A description's fields as a key (each built field by field: no padding). */
-+template <class... T> std::string key_of(const T &...fields)
++StateKey blend_key(const BlendDesc &d)
 +{
-+    std::string key;
-+    (key.append((const char *)&fields, sizeof fields), ...);
-+    return key;
-+}
-+
-+std::string blend_key(const BlendDesc &d)
-+{
-+    return key_of(d.alpha_to_coverage, d.enable, d.source, d.destination, d.operation, d.source_alpha,
++    return StateKey::of(d.alpha_to_coverage, d.enable, d.source, d.destination, d.operation, d.source_alpha,
 +                  d.destination_alpha, d.operation_alpha, d.write_mask);
 +}
 +
 +/* Without the scissor test: that is set per draw, not in the pipeline. */
-+std::string raster_key(const RasterDesc &d)
++StateKey raster_key(const RasterDesc &d)
 +{
-+    return key_of(d.cull, d.front_counter_clockwise, d.wireframe, d.depth_clip, d.multisample, d.line_antialias,
++    return StateKey::of(d.cull, d.front_counter_clockwise, d.wireframe, d.depth_clip, d.multisample, d.line_antialias,
 +                  d.depth_bias, d.slope_scaled_depth_bias, d.depth_bias_clamp);
 +}
 +
-+std::string depth_key(const DepthDesc &d)
++StateKey depth_key(const DepthDesc &d)
 +{
-+    return key_of(d.depth_enable, d.depth_write, d.depth_compare, d.stencil_enable, d.stencil_read_mask,
++    return StateKey::of(d.depth_enable, d.depth_write, d.depth_compare, d.stencil_enable, d.stencil_read_mask,
 +                  d.stencil_write_mask, d.front.fail, d.front.depth_fail, d.front.pass, d.front.compare,
 +                  d.back.fail, d.back.depth_fail, d.back.pass, d.back.compare);
 +}
 +
-+uint64_t hash_of(const std::string &key) { return d12::HashBytes(key.data(), key.size()); }
++uint64_t hash_of(const StateKey &key) { return d12::HashBytes(key.data(), key.size()); }
 +
 +bool writable_state(D3D12_RESOURCE_STATES state)
 +{
@@ -26474,24 +27962,24 @@ index 0000000..014e903
 +
 +    void set_blend(const BlendDesc &blend, const float factor[4]) override
 +    {
-+        std::string key = blend_key(blend);
-+        if (key != blend_key_) { blend_key_ = std::move(key); blend_ = blend; blend_hash_ = hash_of(blend_key_); pipeline_dirty_ = true; }
++        StateKey key = blend_key(blend);
++        if (key != blend_key_) { blend_key_ = key; blend_ = blend; blend_hash_ = hash_of(blend_key_); pipeline_dirty_ = true; }
 +        static const float ones[4] = {1, 1, 1, 1};
 +        std::memcpy(blend_factor_, factor ? factor : ones, sizeof blend_factor_);
 +    }
 +
 +    void set_raster(const RasterDesc &raster) override
 +    {
-+        std::string key = raster_key(raster);
-+        if (key != raster_key_) { raster_key_ = std::move(key); raster_hash_ = hash_of(raster_key_); pipeline_dirty_ = true; }
++        StateKey key = raster_key(raster);
++        if (key != raster_key_) { raster_key_ = key; raster_hash_ = hash_of(raster_key_); pipeline_dirty_ = true; }
 +        if (raster.scissor != raster_.scissor) viewports_dirty_ = true;
 +        raster_ = raster;
 +    }
 +
 +    void set_depth(const DepthDesc &depth, uint32_t reference) override
 +    {
-+        std::string key = depth_key(depth);
-+        if (key != depth_key_) { depth_key_ = std::move(key); depth_state_ = depth; depth_hash_ = hash_of(depth_key_); pipeline_dirty_ = true; }
++        StateKey key = depth_key(depth);
++        if (key != depth_key_) { depth_key_ = key; depth_state_ = depth; depth_hash_ = hash_of(depth_key_); pipeline_dirty_ = true; }
 +        stencil_ref_ = reference;
 +    }
 +
@@ -27517,7 +29005,7 @@ index 0000000..014e903
 +    BlendDesc blend_;
 +    RasterDesc raster_;
 +    DepthDesc depth_state_;
-+    std::string blend_key_ = blend_key(BlendDesc()), raster_key_ = raster_key(RasterDesc()),
++    StateKey blend_key_ = blend_key(BlendDesc()), raster_key_ = raster_key(RasterDesc()),
 +                depth_key_ = depth_key(DepthDesc());
 +    uint64_t blend_hash_ = hash_of(blend_key_), raster_hash_ = hash_of(raster_key_), depth_hash_ = hash_of(depth_key_);
 +    float blend_factor_[4] = {1, 1, 1, 1};
@@ -28542,10 +30030,10 @@ index 0000000..95c3d4c
 +#endif
 diff --git a/src/kernel/nv2a_gfx_vulkan.cpp b/src/kernel/nv2a_gfx_vulkan.cpp
 new file mode 100644
-index 0000000..f4d8b7f
+index 0000000..45847e6
 --- /dev/null
 +++ b/src/kernel/nv2a_gfx_vulkan.cpp
-@@ -0,0 +1,2549 @@
+@@ -0,0 +1,2542 @@
 +/* nv2a_gfx_vulkan.cpp -- nv2a_gfx.h on Vulkan.
 + *
 + * The renderer's calls recorded straight onto a Vulkan command buffer, on the
@@ -28640,34 +30128,27 @@ index 0000000..f4d8b7f
 +    }
 +}
 +
-+template <class... T> std::string key_of(const T &...fields)
++gfx::StateKey blend_key(const gfx::BlendDesc &d)
 +{
-+    std::string key;
-+    (key.append((const char *)&fields, sizeof fields), ...);
-+    return key;
-+}
-+
-+std::string blend_key(const gfx::BlendDesc &d)
-+{
-+    return key_of(d.alpha_to_coverage, d.enable, d.source, d.destination, d.operation, d.source_alpha,
++    return gfx::StateKey::of(d.alpha_to_coverage, d.enable, d.source, d.destination, d.operation, d.source_alpha,
 +                  d.destination_alpha, d.operation_alpha, d.write_mask);
 +}
 +
 +/* Without the scissor test, which is set per draw. */
-+std::string raster_key(const gfx::RasterDesc &d)
++gfx::StateKey raster_key(const gfx::RasterDesc &d)
 +{
-+    return key_of(d.cull, d.front_counter_clockwise, d.wireframe, d.depth_clip, d.multisample, d.line_antialias,
++    return gfx::StateKey::of(d.cull, d.front_counter_clockwise, d.wireframe, d.depth_clip, d.multisample, d.line_antialias,
 +                  d.depth_bias, d.slope_scaled_depth_bias, d.depth_bias_clamp);
 +}
 +
-+std::string depth_key(const gfx::DepthDesc &d)
++gfx::StateKey depth_key(const gfx::DepthDesc &d)
 +{
-+    return key_of(d.depth_enable, d.depth_write, d.depth_compare, d.stencil_enable, d.stencil_read_mask,
++    return gfx::StateKey::of(d.depth_enable, d.depth_write, d.depth_compare, d.stencil_enable, d.stencil_read_mask,
 +                  d.stencil_write_mask, d.front.fail, d.front.depth_fail, d.front.pass, d.front.compare,
 +                  d.back.fail, d.back.depth_fail, d.back.pass, d.back.compare);
 +}
 +
-+uint64_t hash_of(const std::string &key) { return HashBytes(key.data(), key.size()); }
++uint64_t hash_of(const gfx::StateKey &key) { return HashBytes(key.data(), key.size()); }
 +
 +void retire_view(Engine &engine, VkImageView view)
 +{
@@ -28997,8 +30478,8 @@ index 0000000..f4d8b7f
 +
 +    void set_blend(const gfx::BlendDesc &blend, const float factor[4]) override
 +    {
-+        std::string key = blend_key(blend);
-+        if (key != blend_key_) { blend_key_ = std::move(key); blend_ = blend; blend_hash_ = hash_of(blend_key_); pipeline_dirty_ = true; }
++        gfx::StateKey key = blend_key(blend);
++        if (key != blend_key_) { blend_key_ = key; blend_ = blend; blend_hash_ = hash_of(blend_key_); pipeline_dirty_ = true; }
 +        static const float ones[4] = {1, 1, 1, 1};
 +        const float *wanted = factor ? factor : ones;
 +        if (std::memcmp(wanted, blend_factor_, sizeof blend_factor_)) {
@@ -29009,16 +30490,16 @@ index 0000000..f4d8b7f
 +
 +    void set_raster(const gfx::RasterDesc &raster) override
 +    {
-+        std::string key = raster_key(raster);
-+        if (key != raster_key_) { raster_key_ = std::move(key); raster_hash_ = hash_of(raster_key_); pipeline_dirty_ = true; }
++        gfx::StateKey key = raster_key(raster);
++        if (key != raster_key_) { raster_key_ = key; raster_hash_ = hash_of(raster_key_); pipeline_dirty_ = true; }
 +        if (raster.scissor != raster_.scissor) viewports_dirty_ = true;
 +        raster_ = raster;
 +    }
 +
 +    void set_depth(const gfx::DepthDesc &depth, uint32_t reference) override
 +    {
-+        std::string key = depth_key(depth);
-+        if (key != depth_key_) { depth_key_ = std::move(key); depth_state_ = depth; depth_hash_ = hash_of(depth_key_); pipeline_dirty_ = true; }
++        gfx::StateKey key = depth_key(depth);
++        if (key != depth_key_) { depth_key_ = key; depth_state_ = depth; depth_hash_ = hash_of(depth_key_); pipeline_dirty_ = true; }
 +        if (reference != stencil_ref_) { stencil_ref_ = reference; dynamic_dirty_ = true; }
 +    }
 +
@@ -30308,7 +31789,7 @@ index 0000000..f4d8b7f
 +    gfx::BlendDesc blend_;
 +    gfx::RasterDesc raster_;
 +    gfx::DepthDesc depth_state_;
-+    std::string blend_key_ = blend_key(gfx::BlendDesc()), raster_key_ = raster_key(gfx::RasterDesc()),
++    gfx::StateKey blend_key_ = blend_key(gfx::BlendDesc()), raster_key_ = raster_key(gfx::RasterDesc()),
 +                depth_key_ = depth_key(gfx::DepthDesc());
 +    uint64_t blend_hash_ = hash_of(blend_key_), raster_hash_ = hash_of(raster_key_), depth_hash_ = hash_of(depth_key_);
 +    float blend_factor_[4] = {1, 1, 1, 1};
@@ -31154,10 +32635,10 @@ index 0000000..bfb7176
 +}  /* namespace gfx */
 diff --git a/src/kernel/nv2a_gpu.cpp b/src/kernel/nv2a_gpu.cpp
 new file mode 100644
-index 0000000..4388ecf
+index 0000000..db63ea8
 --- /dev/null
 +++ b/src/kernel/nv2a_gpu.cpp
-@@ -0,0 +1,8465 @@
+@@ -0,0 +1,8495 @@
 +#include "nv2a_gpu.h"
 +#include <d3d11.h>
 +#include <d3d11_1.h>
@@ -33580,8 +35061,16 @@ index 0000000..4388ecf
 +    if (!words) return nullptr;
 +    /* Finished compiles are installed by get_pixel_shader, which runs first:
 +     * installing here could evict the pixel shader this draw just took. */
-+    for (auto &cached : vertex_variants) if (cached.input_mask == mask && cached.key.size() == words &&
-+        !std::memcmp(cached.key.data(), state.vertex_program + state.vertex_start, words * sizeof(uint32_t))) {
++    const auto matches = [&](const VertexVariant &cached) {
++        return cached.input_mask == mask && cached.key.size() == words &&
++            !std::memcmp(cached.key.data(), state.vertex_program + state.vertex_start, words * sizeof(uint32_t));
++    };
++    /* The one the draw before used, then each. */
++    static size_t last = 0;
++    if (last < vertex_variants.size() && !matches(vertex_variants[last])) last = vertex_variants.size();
++    for (size_t at = last < vertex_variants.size() ? last : 0; at < vertex_variants.size(); at++) if (matches(vertex_variants[at])) {
++        auto &cached = vertex_variants[at];
++        last = at;
 +        cached.last_used = ++shader_use_serial;
 +        gpu_timing.vertex_shader_hits++;
 +        note_vertex_variant(cached);
@@ -33663,7 +35152,12 @@ index 0000000..4388ecf
 +     * against the compiled variants. */
 +    static const bool generic_only = std::getenv("RECOMP_SHADER_GENERIC") && *std::getenv("RECOMP_SHADER_GENERIC") == '1';
 +    if (generic_only && generic_pixel_shader) return generic_pixel_shader.get();
-+    for (auto &cached : shader_variants) if (cached.key == variant.key) {
++    /* The one the draw before used, then each. */
++    static size_t last = 0;
++    if (last < shader_variants.size() && !(shader_variants[last].key == variant.key)) last = shader_variants.size();
++    for (size_t at = last < shader_variants.size() ? last : 0; at < shader_variants.size(); at++) if (shader_variants[at].key == variant.key) {
++        auto &cached = shader_variants[at];
++        last = at;
 +        cached.last_used = ++shader_use_serial;
 +        gpu_timing.pixel_shader_hits++;
 +        note_pixel_variant(cached);
@@ -36342,7 +37836,22 @@ index 0000000..4388ecf
 +    light[1] = light[0] * q[3] - r[3];
 +    return light[0] > 65535.0f && light[0] < 6.5e6f && light[1] > 0 && light[1] < 1e12f;
 +}
-+static float shadow_light[2];   /* the last such light drawn with, or 0 */
++/* And how far from its middle, as a share of the map, it puts what stands a
++ * unit aside at a unit's distance: across and down. For the angle its light
++ * meets a surface at (light_grazing, nv2a_gpu_shader.h); 0 where its middle is
++ * not the map's. */
++static void shadow_light_spread(const float (*rows)[4], float width, float height, float spread[2])
++{
++    const float *q = rows[3], size[2] = {width, height};
++    spread[0] = spread[1] = 0;
++    for (int row = 0; row < 2; row++) {
++        float along = rows[row][0] * q[0] + rows[row][1] * q[1] + rows[row][2] * q[2], aside = 0;
++        for (int axis = 0; axis < 3; axis++) aside += (rows[row][axis] - along * q[axis]) * (rows[row][axis] - along * q[axis]);
++        if (!(size[row] > 0) || std::fabs(along / size[row] - 0.5f) > 0.01f || !(aside > 0)) { spread[0] = spread[1] = 0; return; }
++        spread[row] = std::sqrt(aside) / size[row];
++    }
++}
++static float shadow_light[4];   /* the last such light drawn with and its spread, or 0 */
 +
 +/* The shadow limit (enhanced shadows). The title's shadow map holds only its
 + * creatures, so a shadow went on through every floor, balcony and wall behind
@@ -38981,8 +40490,10 @@ index 0000000..4388ecf
 +        if (binding.shadow && shadow_view_exact) {
 +            /* A placed thing's rows are for its own place; the light is the same. */
 +            float light[2];
-+            if (stage == 3 && state->vertex_program && state->vertex_constants && shadow_light_of(state->vertex_constants + 144, light))
-+                std::memcpy(shadow_light, light, sizeof shadow_light);
++            if (stage == 3 && state->vertex_program && state->vertex_constants && shadow_light_of(state->vertex_constants + 144, light)) {
++                shadow_light[0] = light[0]; shadow_light[1] = light[1];
++                shadow_light_spread(state->vertex_constants + 144, (float)binding.width, (float)binding.height, shadow_light + 2);
++            }
 +            std::memcpy(constants.shadow_light, shadow_light, sizeof shadow_light);
 +        }
 +        Nv2aGpuTexture smoothed;
@@ -43309,7 +44820,7 @@ index 0000000..5aa75f1
 +HRESULT nv2a_native_blob(size_t size, ID3DBlob **blob);
 +#define D3DCreateBlob nv2a_native_blob
 diff --git a/src/kernel/nv2a_gpu_shader.h b/src/kernel/nv2a_gpu_shader.h
-index e27083f..0dae6cb 100644
+index e27083f..9c15890 100644
 --- a/src/kernel/nv2a_gpu_shader.h
 +++ b/src/kernel/nv2a_gpu_shader.h
 @@ -30,7 +30,17 @@ cbuffer State : register(b0) {
@@ -43751,7 +45262,7 @@ index e27083f..0dae6cb 100644
  #endif
   return output;
  }
-@@ -400,13 +709,117 @@ float4 texture_color_sign(float4 color,uint mask) {
+@@ -400,13 +709,131 @@ float4 texture_color_sign(float4 color,uint mask) {
   if(mask&1)color.a=2*color.a-1;
   return color;
  }
@@ -43822,6 +45333,19 @@ index e27083f..0dae6cb 100644
 +#ifndef NV_SHADOW_TOLERANCE
 +#define NV_SHADOW_TOLERANCE 0.25
 +#endif
++/* How much of its shadow a surface takes by the angle the light meets it at:
++   place is a pixel's s/size, t/size and q in the light's measure. Down a wall
++   the light runs along, the map's texels are drawn out into bands from top to
++   bottom, and hardly any of that light falls on it for a shadow to take away.
++   All of it from a quarter up (four times the length of what casts it), none
++   under a twelfth. */
++float light_grazing(float3 place) {
++ if(!(shadowLight.z>0 && shadowLight.w>0))return 1;
++ float3 at=float3((place.xy-0.5*place.z)/shadowLight.zw,place.z);
++ float3 normal=cross(ddx(at),ddy(at));
++ float size=dot(normal,normal)*dot(at,at);
++ return size>0?smoothstep(0.08,0.25,abs(dot(normal,at))/sqrt(size)):1;
++}
 +#ifdef NV_LEVEL_SHADOW
 +/* The shadow on a level surface whose four textures leave no stage for the
 +   shadow map (level_shadow_rows, nv2a_gpu.cpp): the compare the title's other
@@ -43834,6 +45358,7 @@ index e27083f..0dae6cb 100644
 + float4 at=float4(input.motionNow.xy,input.motionNow.w,1);
 + float3 place=float3(dot(levelShadow[0],at),dot(levelShadow[1],at),dot(levelShadow[2],at));
 + float3 across=ddx(place),down=ddy(place),normal=cross(across,down);
++ float grazing=light_grazing(place);
 + float3 camera=float3(levelShadow[0].w,levelShadow[1].w,levelShadow[2].w);
 + if(!(place.z>0) || dot(normal,camera-place)*dot(normal,-place)<=0)return 1;
 + float2 uv=place.xy/place.z;
@@ -43849,7 +45374,7 @@ index e27083f..0dae6cb 100644
 +  lit[corner]=shadowMap.Load(int3(texel,0))*65535>reference ||
 +              depth>shadowLimit.Load(int3(texel*limitSize/size,0))*65535?1:0;
 + }
-+ return lerp(lerp(lit.x,lit.y,blend.x),lerp(lit.z,lit.w,blend.x),blend.y);
++ return lerp(1,lerp(lerp(lit.x,lit.y,blend.x),lerp(lit.z,lit.w,blend.x),blend.y),grazing);
 +}
 +#endif
  PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
@@ -43869,7 +45394,7 @@ index e27083f..0dae6cb 100644
    float4 coordinate=coordinates[stage]; float4 value=float4(0,0,0,1);
    if(mode==4)value=coordinate;
    if(mode==9 || mode==11 || mode==12 || mode==14 || mode==17 || mode==18) {
-@@ -444,14 +857,48 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -444,14 +871,48 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
          uint sourceSign=TEXTURE_SIGN(sourceStage);
          if(sourceSign&8)perturbation.x=registers[8+sourceStage].b;
          if(sourceSign&4)perturbation.y=registers[8+sourceStage].g;
@@ -43920,7 +45445,7 @@ index e27083f..0dae6cb 100644
    float2 gradientX=ddx(uv),gradientY=ddy(uv);
    if(textureFlags&4)uv.x=saturate(uv.x);
    if(textureFlags&8)uv.y=saturate(uv.y);
-@@ -471,8 +918,94 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -471,8 +932,95 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
    default:value=cube3.Sample(sampler3,direction);break;
     }
    }
@@ -43937,7 +45462,8 @@ index e27083f..0dae6cb 100644
 +   if((textureFlags&262144) && stage==3) {
 +    float4 at=float4(input.motionNow.xy,input.motionNow.w,1);
 +    float3 place=float3(dot(levelShadow[0],at),dot(levelShadow[1],at),dot(levelShadow[2],at));
-+    facing=place.z>0?saturate(coordinate.w/place.z):0;
++    facing=light_grazing(place);
++    facing*=place.z>0?saturate(coordinate.w/place.z):0;
 +    if(facing>0) {
 +     uv=place.xy/place.z;
 +     uvw.z=shadowLight.x-shadowLight.y/place.z;
@@ -44017,7 +45543,7 @@ index e27083f..0dae6cb 100644
     float3 gradientX=ddx(uvw),gradientY=ddy(uvw);
     if(textureFlags&4)uvw.x=saturate(uvw.x);
     if(textureFlags&8)uvw.y=saturate(uvw.y);
-@@ -517,6 +1050,9 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -517,6 +1065,9 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
    store(registers,COMBINER_STAGES[stage].z,false,rgbAB,rgbCD,rgbSum);
    store(registers,COMBINER_STAGES[stage].w,true,alphaAB,alphaCD,alphaSum);
   }
@@ -44027,7 +45553,7 @@ index e27083f..0dae6cb 100644
   registers[1]=factors[16];registers[2]=factors[17];
   float4 specular=registers[5],temporary=registers[12];
   if(NV_FINAL1&0x40)specular=1-specular;
-@@ -524,12 +1060,16 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -524,12 +1075,16 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
   registers[14]=specular+temporary; if(NV_FINAL1&0x80)registers[14]=saturate(registers[14]);
   registers[15]=mapped(registers,NV_FINAL1>>24,false)*mapped(registers,NV_FINAL1>>16,false);
   registers[14].a=0;registers[15].a=0;
@@ -49346,7 +50872,7 @@ index 0000000..3c66853
 +/* A SPIR-V module's entry point name. */
 +std::string nv2a_spirv_entry_name(const void *code, size_t size);
 diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
-index 4916a66..07fceea 100644
+index 4916a66..da510ad 100644
 --- a/src/kernel/xbox_memory_layout.c
 +++ b/src/kernel/xbox_memory_layout.c
 @@ -21,6 +21,7 @@
@@ -49524,7 +51050,7 @@ index 4916a66..07fceea 100644
  static LONG CALLBACK ac97_write_veh(PEXCEPTION_POINTERS ep)
  {
      DWORD code = ep->ExceptionRecord->ExceptionCode;
-@@ -470,6 +590,97 @@ static void ac97_arm_write_trap(void)
+@@ -470,6 +590,101 @@ static void ac97_arm_write_trap(void)
              XBOX_MCPX_BASE + AC97_NABM_OFFSET);
  }
  
@@ -49603,6 +51129,7 @@ index 4916a66..07fceea 100644
 +    extern int apu_hook_handle_mmio_posix(void *ctx, uint32_t va);
 +    extern int xbox_OhciOwnsAddress(uint32_t va);
 +    extern int xbox_OhciHandleMmio(void *ctx, uint32_t va);
++    extern void xbox_ApuFaultRecover(uintptr_t pc, uintptr_t address);
 +
 +    uintptr_t va = fault - (uintptr_t)xbox_GetMemoryOffset();
 +    if (va >= 0xFE800000u && va < 0xFE880000u)
@@ -49611,6 +51138,9 @@ index 4916a66..07fceea 100644
 +        return 1;
 +    if (va <= UINT32_MAX && xbox_OhciOwnsAddress((uint32_t)va))
 +        return xbox_OhciHandleMmio(context, (uint32_t)va);
++    /* Within the emulated APU: it goes on without that frame, and this does
++     * not come back. */
++    xbox_ApuFaultRecover((uintptr_t)((ucontext_t *)context)->uc_mcontext.gregs[REG_RIP], fault);
 +#else
 +    (void)context;
 +    (void)fault;
@@ -49622,7 +51152,7 @@ index 4916a66..07fceea 100644
  /*
   * Command words the DSP stub completes instantly. A bring-up probe, not a
   * model.
-@@ -1032,6 +1243,11 @@ static void event_signals_tick(void)
+@@ -1032,6 +1247,11 @@ static void event_signals_tick(void)
  }
  
  static int s_nv2a_trace = 0;
@@ -49634,7 +51164,7 @@ index 4916a66..07fceea 100644
  
  /* The display framebuffer, as reported by AvSetDisplayMode. Checksummed once a
   * second so a run can answer the only question that matters before building a
-@@ -1106,15 +1322,20 @@ volatile uint32_t *xbox_Nv2aRegisterPointer(uint32_t offset, uint32_t bytes)
+@@ -1106,15 +1326,20 @@ volatile uint32_t *xbox_Nv2aRegisterPointer(uint32_t offset, uint32_t bytes)
  
  void xbox_Nv2aAcknowledgeHandshakes(void)
  {
@@ -49663,7 +51193,7 @@ index 4916a66..07fceea 100644
  }
  
  volatile int g_ack_phase;   /* diagnostic: where the ack thread is, for the watchdog */
-@@ -1150,13 +1371,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1150,13 +1375,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
          if (regs[0x008704 / 4] & 1u)
              regs[0x008700 / 4] = 0;
          regs[0x008100 / 4] = 0;
@@ -49678,7 +51208,7 @@ index 4916a66..07fceea 100644
          for (size_t i = 0; i < sizeof(NV2A_IDLE) / sizeof(NV2A_IDLE[0]); i++) {
              volatile uint32_t *r =
                  (volatile uint32_t *)((char *)regs + NV2A_IDLE[i].offset);
-@@ -1276,8 +1491,9 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1276,8 +1495,9 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                               * the walk's wall includes SwitchToThread yields
                               * while it waits for the GPU, which burn no CPU.
                               * cpu% near 100 = CPU-bound; low = waiting. */
@@ -49689,7 +51219,7 @@ index 4916a66..07fceea 100644
                              if (GetThreadTimes(GetCurrentThread(), &ft_c, &ft_e,
                                                 &ft_k, &ft_u)) {
                                  k = ((ULONGLONG)ft_k.dwHighDateTime << 32)
-@@ -1285,6 +1501,11 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1285,6 +1505,11 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                                  u = ((ULONGLONG)ft_u.dwHighDateTime << 32)
                                      | ft_u.dwLowDateTime;
                              }
@@ -49701,7 +51231,7 @@ index 4916a66..07fceea 100644
                              double cpu_s = ((double)(k - kick_cpu_k)
                                              + (double)(u - kick_cpu_u)) / 1e7;
                              kick_cpu_k = k;
-@@ -1317,7 +1538,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1317,7 +1542,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                          report_ms = e ? atol(e) : 10000;
                          if (report_ms < 100) report_ms = 100;
                      }
@@ -49710,7 +51240,7 @@ index 4916a66..07fceea 100644
                          last_report = now_ms;
                          nv2a_pb_scan_report();
                      }
-@@ -2158,6 +2379,13 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -2158,6 +2383,13 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
               * -- the title's first surface write then faults and the screen
               * stays black. */
              0x18000000,             /* 384 MB */
@@ -49724,7 +51254,7 @@ index 4916a66..07fceea 100644
              0,                      /* sentinel - let OS choose */
          };
  
-@@ -2251,8 +2479,12 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -2251,8 +2483,12 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
          if (tiled_size > XBOX_CONTIG_SIZE)
              tiled_size = XBOX_CONTIG_SIZE;
          const size_t n_bases = sizeof(try_bases) / sizeof(try_bases[0]);
@@ -49739,7 +51269,7 @@ index 4916a66..07fceea 100644
              g_memory_base = MapViewOfFileEx(
                  g_mapping_handle,
                  FILE_MAP_ALL_ACCESS,
-@@ -2261,7 +2493,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -2261,7 +2497,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                  hint            /* desired base address */
              );
              if (g_memory_base) {
@@ -49748,7 +51278,7 @@ index 4916a66..07fceea 100644
                      /* OS gave us a different address, retry */
                      UnmapViewOfFile(g_memory_base);
                      g_memory_base = NULL;
-@@ -2281,6 +2513,11 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -2281,6 +2517,11 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                      g_memory_base = NULL;
                      continue;
                  }
@@ -49760,7 +51290,7 @@ index 4916a66..07fceea 100644
                  break;
              }
          }
-@@ -2734,6 +2971,18 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -2734,6 +2975,18 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
       */
      {
          uintptr_t contig_native = XBOX_CONTIG_BASE + g_memory_offset;
@@ -49779,7 +51309,7 @@ index 4916a66..07fceea 100644
          g_contig_mapping = CreateFileMappingW(
              INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
              0, (DWORD)XBOX_CONTIG_SIZE, NULL);
-@@ -2786,10 +3035,15 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -2786,10 +3039,15 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
              PAGE_READWRITE
          );
          /* The pushbuffer survey rides on the same poll, so either
@@ -49798,7 +51328,7 @@ index 4916a66..07fceea 100644
          if (g_nv2a_memory) {
              fprintf(stderr, "  NV2A register aperture: %u MB at Xbox VA "
                      "0x%08X (zeroed, no register semantics)\n",
-@@ -2863,6 +3117,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -2863,6 +3121,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
               * init. Until the DSP handshake is answered, the honest default is
               * the failure that gets further, with the correct behaviour one
               * variable away. */
@@ -49806,7 +51336,7 @@ index 4916a66..07fceea 100644
              if (getenv("RECOMP_AC97_READY")) {
                  /* The APU's registers have to fault so they can be routed to
                   * the emulated APU, which is the half that answers the DSP
-@@ -2918,6 +3173,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -2918,6 +3177,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                                  " (DirectSound will initialise)\n",
                          XBOX_MCPX_BASE + MCPX_AC97_CODEC_STATUS);
              }
@@ -49814,7 +51344,7 @@ index 4916a66..07fceea 100644
              fprintf(stderr, "  MCPX device aperture: %u MB at Xbox VA "
                      "0x%08X (APU/AC97/USB/NIC, zeroed)\n",
                      XBOX_MCPX_SIZE / (1024 * 1024), XBOX_MCPX_BASE);
-@@ -3259,6 +3515,10 @@ void xbox_MemoryLayoutShutdown(void)
+@@ -3259,6 +3519,10 @@ void xbox_MemoryLayoutShutdown(void)
      if (g_mcpx_memory) {
          VirtualFree(g_mcpx_memory, 0, MEM_RELEASE);
          g_mcpx_memory = NULL;
@@ -49825,7 +51355,7 @@ index 4916a66..07fceea 100644
      }
      if (g_flash_memory) {
          VirtualFree(g_flash_memory, 0, MEM_RELEASE);
-@@ -3588,6 +3848,8 @@ static uint32_t g_contig_next = XBOX_CONTIG_BASE + 0x1000u;
+@@ -3588,6 +3852,8 @@ static uint32_t g_contig_next = XBOX_CONTIG_BASE + 0x1000u;
  static struct { uint32_t addr, size; int free; } g_contig_blocks[CONTIG_MAX_BLOCKS];
  static int g_contig_block_count;
  static SRWLOCK g_contig_lock = SRWLOCK_INIT;
@@ -49834,7 +51364,7 @@ index 4916a66..07fceea 100644
  
  static void contig_insert(int at, uint32_t addr, uint32_t size, int is_free)
  {
-@@ -3612,6 +3874,7 @@ uint32_t xbox_ContiguousAlloc(uint32_t size, uint32_t alignment)
+@@ -3612,6 +3878,7 @@ uint32_t xbox_ContiguousAlloc(uint32_t size, uint32_t alignment)
       * provenance queries need to tell a genuine contiguous allocation from an
       * ordinary-RAM numeric collision at all times. */
      AcquireSRWLockExclusive(&g_contig_lock);
@@ -49842,7 +51372,7 @@ index 4916a66..07fceea 100644
      size = (size + 4095u) & ~4095u;
      if (size == 0) size = 4096;
  
-@@ -3672,6 +3935,7 @@ int xbox_ContiguousFree(uint32_t addr)
+@@ -3672,6 +3939,7 @@ int xbox_ContiguousFree(uint32_t addr)
      if (!xbox_HeapReclaimEnabled())
          return 0;
      AcquireSRWLockExclusive(&g_contig_lock);
@@ -49850,7 +51380,7 @@ index 4916a66..07fceea 100644
      for (i = 0; i < g_contig_block_count; i++) {
          if (g_contig_blocks[i].addr != addr || g_contig_blocks[i].free)
              continue;
-@@ -3752,8 +4016,24 @@ static int contig_block_at(uint32_t off, uint32_t *start_off, uint32_t *size)
+@@ -3752,8 +4020,24 @@ static int contig_block_at(uint32_t off, uint32_t *start_off, uint32_t *size)
      int i, found = 0;
      int it = 0;
  
@@ -49875,7 +51405,7 @@ index 4916a66..07fceea 100644
      for (i = 0; i < g_contig_block_count; i++) {
          uint32_t s;
          it++;
-@@ -3764,6 +4044,7 @@ static int contig_block_at(uint32_t off, uint32_t *start_off, uint32_t *size)
+@@ -3764,6 +4048,7 @@ static int contig_block_at(uint32_t off, uint32_t *start_off, uint32_t *size)
              if (start_off) *start_off = s;
              if (size)      *size = g_contig_blocks[i].size;
              found = 1;
@@ -49883,7 +51413,7 @@ index 4916a66..07fceea 100644
              break;
          }
      }
-@@ -3810,10 +4091,72 @@ int xbox_ContiguousOwnsHead(uint32_t offset)
+@@ -3810,10 +4095,72 @@ int xbox_ContiguousOwnsHead(uint32_t offset)
      return found;
  }
  
@@ -49958,7 +51488,7 @@ index 4916a66..07fceea 100644
  }
  
  /* Pages the APU actually wrote through the redirect (clash diagnostic). */
-@@ -4017,6 +4360,22 @@ uint8_t *xbox_ApuPhysicalPointer(uint64_t physical, uint32_t bytes)
+@@ -4017,6 +4364,22 @@ uint8_t *xbox_ApuPhysicalPointer(uint64_t physical, uint32_t bytes)
      return xbox_DmaPhysicalPointer(physical, bytes);
  }
  
@@ -50550,6 +52080,195 @@ index 22762ee..92b4e89 100644
  
  /* ---- Message-loop shims (PeekMessage etc. -- always "no messages") ---- */
  typedef struct tagMSG {
+diff --git a/src/usb/CMakeLists.txt b/src/usb/CMakeLists.txt
+index 7b0672c..ea8df96 100644
+--- a/src/usb/CMakeLists.txt
++++ b/src/usb/CMakeLists.txt
+@@ -3,6 +3,7 @@
+ add_library(xbox_usb STATIC
+     ohci.c
+     usb_gamepad.c
++    native_pads.c
+ )
+ 
+ target_include_directories(xbox_usb PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+diff --git a/src/usb/native_pads.c b/src/usb/native_pads.c
+new file mode 100644
+index 0000000..c29ecc2
+--- /dev/null
++++ b/src/usb/native_pads.c
+@@ -0,0 +1,131 @@
++/*
++ * native_pads.c -- the console's controllers without a USB bus (native_pads.h).
++ *
++ * A thread of its own reads the host, as a read can block for milliseconds
++ * (XInput asked about an empty slot), and the title picks up the last state
++ * whenever it asks. Controller 1, which the keyboard and mouse share, is read
++ * every 4 ms, the interval a real one reports at; the others every 16.
++ */
++#include "native_pads.h"
++#include "usb_gamepad.h"
++
++#include "../platform/xbox_winnt.h"
++#include <stdio.h>
++#include <string.h>
++
++#define READ_MS     4
++#define REST_READS  4           /* the others: one read in this many */
++
++extern void xbox_KbmSetMousePolls(int polls);
++
++typedef struct {
++    uint8_t state[XBOX_NATIVE_PAD_BYTES];
++    uint32_t packet;
++    uint32_t rumble;            /* wanted: left above, right below */
++} NativePad;
++
++static NativePad s_pads[USB_GAMEPAD_MAX];
++static CRITICAL_SECTION s_lock;
++static int s_count;
++
++static void read_pad(int pad)
++{
++    uint8_t report[20];         /* its id and length, then the state */
++    uint32_t rumble;
++    if (usb_gamepad_report(pad, report, sizeof report) != (int)sizeof report) return;
++    EnterCriticalSection(&s_lock);
++    if (memcmp(s_pads[pad].state, report + 2, XBOX_NATIVE_PAD_BYTES)) {
++        memcpy(s_pads[pad].state, report + 2, XBOX_NATIVE_PAD_BYTES);
++        s_pads[pad].packet++;
++    }
++    rumble = s_pads[pad].rumble;
++    LeaveCriticalSection(&s_lock);
++    usb_gamepad_rumble(pad, (uint16_t)(rumble >> 16), (uint16_t)rumble);   /* only a change reaches the host */
++}
++
++/* Until the next read is due: READ_MS after the last was, not after it ended,
++ * so the reads keep their rate. */
++static void rest(void)
++{
++    static LARGE_INTEGER frequency;
++    static LONGLONG next;
++    LARGE_INTEGER now;
++    LONGLONG period, left;
++    if (!frequency.QuadPart) QueryPerformanceFrequency(&frequency);
++    QueryPerformanceCounter(&now);
++    period = frequency.QuadPart * READ_MS / 1000;
++    next += period;
++    if (next <= now.QuadPart || next > now.QuadPart + period) {
++        if (now.QuadPart - next < 4 * period && next <= now.QuadPart) return;   /* a little late: catch up */
++        next = now.QuadPart + period;
++    }
++    left = (next - now.QuadPart) * 1000000 / frequency.QuadPart;                /* microseconds */
++#if defined(_WIN32)
++    /* Sleep ends on the system's 15.6 ms tick. */
++    static HANDLE timer;
++    static int tried;
++    LARGE_INTEGER due;
++    if (!tried) {
++        tried = 1;
++        timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* high resolution */, TIMER_ALL_ACCESS);
++    }
++    due.QuadPart = -left * 10;
++    if (timer && SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
++        WaitForSingleObject(timer, 100);
++        return;
++    }
++#endif
++    Sleep((DWORD)((left + 999) / 1000));
++}
++
++static DWORD WINAPI pads_thread(LPVOID unused)
++{
++    unsigned reads;
++    int pad;
++    (void)unused;
++    for (reads = 0;; reads++) {
++        read_pad(0);
++        if (reads % REST_READS == 0)
++            for (pad = 1; pad < s_count; pad++) read_pad(pad);
++        rest();
++    }
++    return 0;
++}
++
++void xbox_NativePadsStart(int count)
++{
++    HANDLE thread;
++    if (s_count) return;
++    s_count = count < 1 ? 1 : count > USB_GAMEPAD_MAX ? USB_GAMEPAD_MAX : count;
++    InitializeCriticalSection(&s_lock);
++    /* The mouse as a stick deflects it by the counts since the last read:
++     * taken every 16 ms, as over the emulated bus, not at every read. */
++    xbox_KbmSetMousePolls(16 / READ_MS);
++    thread = CreateThread(NULL, 0, pads_thread, NULL, 0, NULL);
++    if (thread) CloseHandle(thread);
++    else fprintf(stderr, "[PAD] no thread to read the controllers with\n");
++    fprintf(stderr, "[PAD] %d controllers, native\n", s_count);
++}
++
++uint32_t xbox_NativePadsConnected(void)
++{
++    return s_count ? (1u << s_count) - 1u : 0u;
++}
++
++int xbox_NativePadState(int pad, uint32_t *packet, uint8_t state[XBOX_NATIVE_PAD_BYTES])
++{
++    if (pad < 0 || pad >= s_count) return 0;
++    EnterCriticalSection(&s_lock);
++    *packet = s_pads[pad].packet;
++    memcpy(state, s_pads[pad].state, XBOX_NATIVE_PAD_BYTES);
++    LeaveCriticalSection(&s_lock);
++    return 1;
++}
++
++void xbox_NativePadRumble(int pad, uint16_t left, uint16_t right)
++{
++    if (pad < 0 || pad >= s_count) return;
++    EnterCriticalSection(&s_lock);
++    s_pads[pad].rumble = (uint32_t)left << 16 | right;
++    LeaveCriticalSection(&s_lock);
++}
+diff --git a/src/usb/native_pads.h b/src/usb/native_pads.h
+new file mode 100644
+index 0000000..842b26b
+--- /dev/null
++++ b/src/usb/native_pads.h
+@@ -0,0 +1,34 @@
++/*
++ * native_pads.h -- the console's controllers without a USB bus.
++ *
++ * For a title whose XAPI input calls (XInitDevices, XInputOpen,
++ * XInputGetState, ...) are replaced by hand: what those need from the host,
++ * with no host controller, no device and no transfers in between. A title that
++ * runs its own USB driver uses ohci.h instead; use one or the other.
++ */
++#ifndef XBOX_NATIVE_PADS_H
++#define XBOX_NATIVE_PADS_H
++
++#include <stdint.h>
++
++/* An XINPUT_GAMEPAD, as the title reads it: the buttons, eight analog ones,
++ * two sticks. */
++#define XBOX_NATIVE_PAD_BYTES 18
++
++/* Start reading host pads for controllers 1 to `count` (1 to 4). Once; a
++ * later call changes nothing. */
++void xbox_NativePadsStart(int count);
++
++/* A bit for each controller there is. One with nothing behind it on the host
++ * is still there and reports nothing pressed. */
++uint32_t xbox_NativePadsConnected(void);
++
++/* Controller `pad`'s last state and the count of its changes so far.
++ * Returns 0 if there is no such controller. */
++int xbox_NativePadState(int pad, uint32_t *packet, uint8_t state[XBOX_NATIVE_PAD_BYTES]);
++
++/* Its motors, 0 to 65535: left (large) and right (small). Returns at once;
++ * the reading thread passes them on. */
++void xbox_NativePadRumble(int pad, uint16_t left, uint16_t right);
++
++#endif /* XBOX_NATIVE_PADS_H */
 diff --git a/src/usb/ohci.c b/src/usb/ohci.c
 index d8dc03b..a35cebb 100644
 --- a/src/usb/ohci.c
@@ -52272,7 +53991,7 @@ index 734dbc8..a9d750e 100644
          target_compile_options(d3d8_smoke PRIVATE /W3)
      endif()
 diff --git a/tests/d3d8_smoke/test_nv2a_shader.c b/tests/d3d8_smoke/test_nv2a_shader.c
-index 0650472..d6c4f93 100644
+index 0650472..4cde854 100644
 --- a/tests/d3d8_smoke/test_nv2a_shader.c
 +++ b/tests/d3d8_smoke/test_nv2a_shader.c
 @@ -4,19 +4,24 @@
@@ -52937,7 +54656,7 @@ index 0650472..d6c4f93 100644
      nv2a_gpu_invalidate();
      state.textures[0].source = (const uint8_t *)texels; state.textures[0].source_bytes = 4;
      state.textures[0].width = state.textures[0].height = 1; state.textures[0].pitch = 4; state.textures[0].decode_context = texels;
-@@ -1128,15 +1243,311 @@ static void test_gpu(void)
+@@ -1128,15 +1243,315 @@ static void test_gpu(void)
      nv2a_gpu_invalidate();
  }
  
@@ -53219,6 +54938,10 @@ index 0650472..d6c4f93 100644
 +        check("nor where little of it is turned to the light", near_grey(shadow_face(map, in_shadow, beside, 0.2f, 1), 255));
 +        check("and has it in place, fading as it turns", near_grey(shadow_face(map, away, in_shadow, 0.8f, 1), 51));
 +        check("gone where it is turned away", near_grey(shadow_face(map, away, in_shadow, 0.02f, 1), 250));
++        /* The light runs down a wall: no bands of the map's texels on it. */
++        static const float under[3] = {4.4f, 0.3f, 4}, up_wall[3] = {4.5f, 9, 4}, up_ramp[3] = {14, 10, 4};
++        check("a slope has its whole shadow", near_grey(shadow_face(map, up_ramp, under, 0.8f, 0), 0));
++        check("a wall the light runs along has none", near_grey(shadow_face(map, up_wall, under, 0.8f, 0), 255));
 +    }
 +    nv2a_gpu_set_shadow_level(NULL, 0);
 +    check_color("a level taken away", shadow_receive(map, 3, 4, -8, 4), dark);
@@ -53252,7 +54975,7 @@ index 0650472..d6c4f93 100644
      check("DMA rejects overflowing address",
            xbox_DmaPhysicalPointer(UINT64_MAX, 4) == NULL);
      check("register aperture resolves DMA registers",
-@@ -1145,7 +1556,6 @@ int main(int argument_count, char **arguments)
+@@ -1145,7 +1560,6 @@ int main(int argument_count, char **arguments)
            xbox_Nv2aRegisterPointer(1, 4) == NULL);
      check("register aperture rejects out-of-bounds span",
            xbox_Nv2aRegisterPointer(sizeof nv2a_registers - 4, 8) == NULL);
@@ -53260,7 +54983,7 @@ index 0650472..d6c4f93 100644
      if (getenv("NV2A_GPU_DEPTH_ONLY")) {
          _putenv_s("RECOMP_GPU_EXPERIMENTAL_DEPTH", "1");
          check("minimal D3D11 device", nv2a_gpu_available());
-@@ -1153,31 +1563,27 @@ int main(int argument_count, char **arguments)
+@@ -1153,31 +1567,27 @@ int main(int argument_count, char **arguments)
          printf("nv2a_shader_depth: %s\n", failures ? "FAILED" : "ALL PASS");
          return failures ? 1 : 0;
      }
@@ -53309,7 +55032,7 @@ index 0650472..d6c4f93 100644
      method(0x1D90, 0xFF000000);
      method(0x1D8C, 0xFFFFFF00);
      method(0x1D94, 0xF3);
-@@ -1206,13 +1612,13 @@ int main(int argument_count, char **arguments)
+@@ -1206,13 +1616,13 @@ int main(int argument_count, char **arguments)
      method(0x0288, 0x0000000C);
      method(0x028C, 0x00001C80);
      draw(5, 3);
@@ -53326,7 +55049,7 @@ index 0650472..d6c4f93 100644
      method(0x1E70, 1);
      method(0x0AC0, 0x08040000);
      method(0x030C, 1);
-@@ -1226,7 +1632,7 @@ int main(int argument_count, char **arguments)
+@@ -1226,7 +1636,7 @@ int main(int argument_count, char **arguments)
          vertices[index].diffuse[0] = 1;
      }
      draw(5, 3);
@@ -53335,7 +55058,7 @@ index 0650472..d6c4f93 100644
      method(0x0300, 1);
      method(0x033C, 0x0204);
      method(0x0340, 128);
-@@ -1236,7 +1642,7 @@ int main(int argument_count, char **arguments)
+@@ -1236,7 +1646,7 @@ int main(int argument_count, char **arguments)
      }
      draw(5, 3);
      check("alpha discard preserves depth", (memory[0x2000 / 4 + 3 * 8 + 3] >> 8) == 100);
@@ -53344,7 +55067,7 @@ index 0650472..d6c4f93 100644
      method(0x0300, 0);
      method(0x030C, 0);
      method(0x1D94, 0xF0);
-@@ -1252,12 +1658,15 @@ int main(int argument_count, char **arguments)
+@@ -1252,12 +1662,15 @@ int main(int argument_count, char **arguments)
      vertices[2].position[0] = 8;
      vertices[3].position[1] = 8;
      draw(8, 4);
@@ -53363,7 +55086,7 @@ index 0650472..d6c4f93 100644
      vertices[1].position[3] = 1;
      method(0x0304, 0);
      method(0x1D94, 0xF0);
-@@ -1271,7 +1680,8 @@ int main(int argument_count, char **arguments)
+@@ -1271,7 +1684,8 @@ int main(int argument_count, char **arguments)
      float_method(0x0A20, 2); float_method(0x0A24, 2);
      float_method(0x0A28, 0); float_method(0x0A2C, 0);
      draw(5, 3);
@@ -53373,7 +55096,7 @@ index 0650472..d6c4f93 100644
      method(0x1D94, 0xF0);
      method(0x1E9C, 0);
      method(0x0B00, 0);
-@@ -1306,7 +1716,7 @@ int main(int argument_count, char **arguments)
+@@ -1306,7 +1720,7 @@ int main(int argument_count, char **arguments)
      method(0x0AC0, 0x08040000);
      memory[0x3000 / 4] = 0xFFFFFFFF;
      draw(5, 3);
@@ -53382,7 +55105,7 @@ index 0650472..d6c4f93 100644
      memory[0x1000 / 4 + 48] = 0x12345678;
      method(0x020C, 24u | (32u << 16));
      method(0x1D94, 0xF0);
-@@ -1314,7 +1724,7 @@ int main(int argument_count, char **arguments)
+@@ -1314,7 +1728,7 @@ int main(int argument_count, char **arguments)
      check("surface format is independent of clip-to-pitch ratio", memory[0x1000 / 4 + 3 * 6 + 3] == 0xFF204080);
      check("narrow render target preserves following memory", memory[0x1000 / 4 + 48] == 0x12345678);
      method(0x020C, 32u | (32u << 16));
@@ -53391,7 +55114,7 @@ index 0650472..d6c4f93 100644
          for (index = 0; index < 6; index++) memory[0x6000 / 4 + index * 32] = 0xFF804020;
          for (index = 0; index < 3; index++) {
              vertices[index].texture0[0] = 1; vertices[index].texture0[1] = vertices[index].texture0[2] = 0;
-@@ -1322,22 +1732,22 @@ int main(int argument_count, char **arguments)
+@@ -1322,22 +1736,22 @@ int main(int argument_count, char **arguments)
          method(0x1B00, 0x6000); method(0x1B04, (6u << 8) | (1u << 16) | 4u);
          method(0x1E70, 3); method(0x0AC0, 0x08200000); method(0x1D94, 0xF0);
          draw(5, 3);
@@ -53419,7 +55142,7 @@ index 0650472..d6c4f93 100644
          method(0x1E60, 1); method(0x0288, 0xC); method(0x028C, 0x1C80); method(0x1E70, 1);
          {
              uint32_t texels[16];
-@@ -1355,13 +1765,13 @@ int main(int argument_count, char **arguments)
+@@ -1355,13 +1769,13 @@ int main(int argument_count, char **arguments)
              method(0x0AC0, 0x0A200000); method(0x0260, 0x0000201A);
              method(0x1E70, 1u | (4u << 5) | (15u << 10)); method(0x1E78, 0); method(0x1D94, 0xF0);
              draw(5, 3);
@@ -53436,7 +55159,7 @@ index 0650472..d6c4f93 100644
              {
                  const uint32_t expected_dot_texels[4] = {13,9,10,6};
                  uint32_t mapping;
-@@ -1374,14 +1784,17 @@ int main(int argument_count, char **arguments)
+@@ -1374,14 +1788,17 @@ int main(int argument_count, char **arguments)
                  for (mapping = 0; mapping < 4; mapping++) {
                      method(0x1E74, mapping | (mapping << 4)); method(0x1D94, 0xF0);
                      draw(5, 3);

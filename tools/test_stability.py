@@ -84,7 +84,7 @@ def game_functions(root, output):
         (root / "src/weapon_pictures.c").read_text(encoding="utf-8"), encoding="utf-8")
     source = (root / "src/recomp_manual.c").read_text(encoding="utf-8")
     (output / "movie_subtitles_under_test.inc").write_text(
-        source[source.index("#define OVERLAY_KEEP_MS"):source.index("/* ── The sound chip's registers")] +
+        source[source.index("#define OVERLAY_KEEP_MS"):source.index("/* ── Controllers without the USB bus")] +
         source[source.index("/* ── Sound fades at any frame rate"):source.index("/* ── The voices' marks")] +
         source[source.index("/* How well a line is heard"):source.index("/* ── The weapon wheel (PC Settings")], encoding="utf-8")
     (output / "footsteps_under_test.inc").write_text(
@@ -100,8 +100,14 @@ def game_functions(root, output):
     sound_code = re.sub(r"MEM32\((-250\d+|0xFE82\w+)\) = ([^;]+);", r"APU_WRITE(\1, \2);", sound_code)
     sound_code = re.sub(r"MEM32\((-250\d+)\)", r"APU_READ(\1)", sound_code)
     (output / "sound_registers_generated.inc").write_text(sound_code, encoding="utf-8")
+    (output / "native_input_under_test.inc").write_text(
+        source[source.index("/* ── Controllers without the USB bus"):source.index("/* ── The sound chip's registers")], encoding="utf-8")
     (output / "sound_registers_under_test.inc").write_text(
-        source[source.index("/* ── The sound chip's registers"):source.index("/* ── Sound fades at any frame rate")] +
+        source[source.index("/* ── The sound chip's registers"):source.index("/* ── The sound without the sound chip")] +
+        # That is only for the emulated chip: the test's is one.
+        "int turok_native_sound(void) { return 0; }\n"
+        "static void native_volumes(uint32_t self) { (void)self; }\n"
+        "static void native_position(uint32_t self) { (void)self; }\n" +
         ("#define HAVE_GENERATED_SOUND_REGISTERS 1\n" if (root / "src/recomp/gen/recomp_0050.c").exists() else
          "void sub_001B3F21_gen(void) {}\nvoid sub_001B3BCA_gen(void) {}\nvoid sub_001B1FFE(void) {}\n"
          "void sub_001B2031(void) {}\nvoid sub_001B31CE(void) {}\nvoid sub_001B2E38(void) {}\n"), encoding="utf-8")
@@ -213,6 +219,7 @@ def main():
         ("footsteps.c", []),
         ("sound_fades.c", []),
         ("sound_registers.c", []),
+        ("native_input.c", []),
         ("game_files.c", ["user32.lib", "gdi32.lib"]),
         ("video_settings.c", ["user32.lib", "gdi32.lib"]),
         ("controls_startup.c", ["user32.lib"]),
@@ -235,6 +242,7 @@ def main():
         ("dlss_bridge.cpp", []),
         ("gpu_heat_haze.cpp", graphics),
         ("apu_voices.c", [str(root / "build/xboxrecomp/src/apu/Release/xbox_apu.lib")]),
+        ("native_sound.c", [str(root / "build/xboxrecomp/src/apu/Release/xbox_apu.lib")]),
     ):
         if len(sys.argv) > 1 and name not in sys.argv[1:]:
             continue

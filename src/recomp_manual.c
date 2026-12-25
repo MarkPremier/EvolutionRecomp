@@ -3960,6 +3960,115 @@ static uint32_t recording_playing(uint32_t sound, int depth)
     return 0;
 }
 
+/* ── Controllers without the USB bus ────────────────────────────────
+ *
+ * The title's XAPI drives the console's USB host controllers itself, which
+ * the toolkit emulates down to the transfers (ohci.c). The title only calls
+ * seven functions of it, so these answer them from the host's pads directly
+ * and the driver never starts. A pad is read every 4 ms instead of the 16 the
+ * emulated bus came to. RECOMP_NATIVE_USB=0: the title's driver, emulated. */
+extern void xbox_NativePadsStart(int count);
+extern uint32_t xbox_NativePadsConnected(void);
+extern int xbox_NativePadState(int pad, uint32_t *packet, uint8_t state[18]);
+extern void xbox_NativePadRumble(int pad, uint16_t left, uint16_t right);
+extern void sub_001F40F6_gen(void);
+extern void sub_001F40FB_gen(void);
+extern void sub_001F411D_gen(void);
+extern void sub_001F3FCD_gen(void);
+extern void sub_001F4023_gen(void);
+extern void sub_001F402F_gen(void);
+extern void sub_001F409E_gen(void);
+#define XDEVICE_TYPE_GAMEPAD 0x1F3254u   /* the title's own; memory units are 0x1F31D8 */
+#define PAD_HANDLE           0x50414430u /* a pad's, opaque to the title: this and its port */
+#define NOT_CONNECTED        0x48Fu
+static uint32_t s_pads_seen;             /* as of the title's last look */
+
+int turok_native_usb(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *value = getenv("RECOMP_NATIVE_USB");
+        on = !value || atoi(value) != 0;
+    }
+    return on;
+}
+
+static uint32_t input_argument(int index) { return TUROK_MEM32(g_esp + 4u + (uint32_t)index * 4u); }
+static void input_return(uint32_t value, uint32_t arguments) { g_eax = value; g_esp += 4u + arguments * 4u; }
+
+void sub_001F40F6(void)   /* XInitDevices(count, types) */
+{
+    const char *pads = getenv("RECOMP_USB_PADS");
+    if (!turok_native_usb()) { sub_001F40F6_gen(); return; }
+    xbox_NativePadsStart(pads ? atoi(pads) : 4);
+    input_return(0, 2);
+}
+
+void sub_001F40FB(void)   /* XGetDevices(type) */
+{
+    uint32_t there;
+    if (!turok_native_usb()) { sub_001F40FB_gen(); return; }
+    there = input_argument(0) == XDEVICE_TYPE_GAMEPAD ? s_pads_seen = xbox_NativePadsConnected() : 0;
+    input_return(there, 1);
+}
+
+void sub_001F411D(void)   /* XGetDeviceChanges(type, inserted, removed) */
+{
+    uint32_t there, inserted = 0, removed = 0;
+    if (!turok_native_usb()) { sub_001F411D_gen(); return; }
+    if (input_argument(0) == XDEVICE_TYPE_GAMEPAD) {
+        there = xbox_NativePadsConnected();
+        inserted = there & ~s_pads_seen;
+        removed = s_pads_seen & ~there;
+        s_pads_seen = there;
+    }
+    TUROK_MEM32(input_argument(1)) = inserted;
+    TUROK_MEM32(input_argument(2)) = removed;
+    input_return((inserted | removed) != 0, 3);
+}
+
+void sub_001F3FCD(void)   /* XInputOpen(type, port, slot, polling) */
+{
+    uint32_t port = input_argument(1);
+    if (!turok_native_usb()) { sub_001F3FCD_gen(); return; }
+    input_return(input_argument(0) == XDEVICE_TYPE_GAMEPAD && port < 4u && (xbox_NativePadsConnected() >> port & 1u)
+                 ? PAD_HANDLE + port : 0, 4);
+}
+
+void sub_001F4023(void)   /* XInputClose(handle) */
+{
+    if (!turok_native_usb()) { sub_001F4023_gen(); return; }
+    xbox_NativePadRumble((int)(input_argument(0) - PAD_HANDLE), 0, 0);
+    input_return(0, 1);
+}
+
+void sub_001F402F(void)   /* XInputGetState(handle, state) */
+{
+    uint32_t to = input_argument(1), packet, i;
+    uint8_t state[18];
+    if (!turok_native_usb()) { sub_001F402F_gen(); return; }
+    if (!xbox_NativePadState((int)(input_argument(0) - PAD_HANDLE), &packet, state)) { input_return(NOT_CONNECTED, 2); return; }
+    TUROK_MEM32(to) = packet;
+    for (i = 0; i < sizeof state; i++) TUROK_MEM8(to + 4u + i) = state[i];
+    input_return(0, 2);
+}
+
+void sub_001F409E(void)   /* XInputSetState(handle, feedback) */
+{
+    uint32_t pad = input_argument(0) - PAD_HANDLE, feedback = input_argument(1);
+    if (!turok_native_usb()) { sub_001F409E_gen(); return; }
+    if (pad >= 4u || !(xbox_NativePadsConnected() >> pad & 1u)) {
+        TUROK_MEM32(feedback) = NOT_CONNECTED;
+        input_return(NOT_CONNECTED, 2);
+        return;
+    }
+    TUROK_MEM8(feedback + 0x40u) = 0;          /* the report's id and length */
+    TUROK_MEM8(feedback + 0x41u) = 6;
+    xbox_NativePadRumble((int)pad, TUROK_MEM16(feedback + 0x42u), TUROK_MEM16(feedback + 0x44u));
+    TUROK_MEM32(feedback) = 0;                 /* done: ERROR_SUCCESS, not pending */
+    input_return(0, 2);
+}
+
 /* ── The sound chip's registers without faults ───────────────────────
  *
  * DirectSound writes the APU's registers as memory, and the emulated APU
@@ -3970,10 +4079,14 @@ static uint32_t recording_playing(uint32_t sound, int depth)
  * second. Here they call the APU itself, with the same registers in the same
  * order (tools/stability/sound_registers.c compares them with the original).
  * RECOMP_APU_DIRECT=0: as the original. */
-extern void sub_001B3F21_gen(void), sub_001B3BCA_gen(void);
+extern void sub_001B3F21_gen(void);
+extern void sub_001B3BCA_gen(void);
 extern void sub_001B1FFE(void), sub_001B2031(void), sub_001B31CE(void), sub_001B2E38(void);
 extern uint64_t mcpx_apu_mmio_read(MCPXAPUState *d, uint64_t addr, unsigned int size);
 extern void mcpx_apu_mmio_write(MCPXAPUState *d, uint64_t addr, uint64_t val, unsigned int size);
+int turok_native_sound(void);              /* below: "The sound without the sound chip" */
+static void native_volumes(uint32_t self);
+static void native_position(uint32_t self);
 #define APU_PIO_FREE      0x20010u   /* room in the method queue, bytes */
 #define APU_CURRENT_VOICE 0x202F8u
 #define APU_VOICE_LOCK    0x202FCu
@@ -4015,6 +4128,7 @@ static void sound_lock(uint32_t frame, uint32_t from, void (*call)(void))
 void sub_001B3F21(void)
 {
     uint32_t self = g_ecx, esi = g_esi, frame, voices, i;
+    if (turok_native_sound()) { native_volumes(self); return; }
     if (!sound_registers_direct()) { sub_001B3F21_gen(); return; }
     frame = sound_frame(0x2Cu);
     guest_push(esi);
@@ -4046,6 +4160,7 @@ void sub_001B3F21(void)
 void sub_001B3BCA(void)
 {
     uint32_t self = g_ecx, esi = g_esi, edi = g_edi, frame, last, voice, result = 0;
+    if (turok_native_sound()) { native_position(self); return; }
     if (!sound_registers_direct()) { sub_001B3BCA_gen(); return; }
     frame = sound_frame(8u);
     guest_push(esi);
@@ -4075,6 +4190,893 @@ void sub_001B3BCA(void)
     g_edi = edi;
     g_esi = esi;
     g_esp = frame + 8u;
+}
+
+/* ── The sound without the sound chip ────────────────────────────────
+ *
+ * DirectSound's own arithmetic (volumes, pitch, 3D, which filters place a
+ * sound) is compiled code and stays. Below it are some twenty-five functions
+ * that write the chip's registers, its lists and page tables, or wait for it;
+ * they are written here for the toolkit's mixer (native_sound.h) instead, each
+ * with the same effect on DirectSound's objects:
+ *
+ * - A buffer or a packet is played from the title's own memory: no page table.
+ * - A stop is over when it returns, so there is no "stopping" (flag 0x8000),
+ *   no wait for it and no timeout.
+ * - The chip's interrupt is turok_sound_service: a stream's slot that has been
+ *   played, a sound that has come to its end. What follows from either is
+ *   DirectSound's own again, on its DPC.
+ * - The disc's effects program has only its fixed way from the mix to the
+ *   speakers here (measured; in the mixer), and is not loaded.
+ *
+ * RECOMP_NATIVE_SOUND=0: the original functions, on the emulated chip. */
+typedef struct XboxSoundFormat { uint8_t adpcm, bits, channels, interleaved; } XboxSoundFormat;   /* native_sound.h */
+extern void xbox_SoundFormat(int voice, const XboxSoundFormat *format);
+extern void xbox_SoundSubmix(int voice, int bin, int clear);
+extern void xbox_SoundBins(int voice, const uint8_t bin[8]);
+extern void xbox_SoundVolumes(int voice, const uint16_t volume[8]);
+extern void xbox_SoundPitch(int voice, int pitch);
+extern void xbox_SoundLowPass(int voice, int on, const int16_t cutoff[2], const uint16_t damping[2]);
+extern void xbox_SoundPlace(int voice, const uint8_t *left, const uint8_t *right, int delay);
+extern void xbox_SoundHeadroom(int bin, int halvings);
+extern void xbox_SoundBuffer(int voice, const uint8_t *data, uint32_t end, int32_t loop);
+extern void xbox_SoundStream(int voice);
+extern int  xbox_SoundPacket(int voice, int slot, const uint8_t *data, uint32_t samples);
+extern void xbox_SoundCommit(const uint16_t *voices, int count, int slot);
+extern void xbox_SoundDrop(int voice, int slot);
+extern void xbox_SoundStart(const uint16_t *voices, int count, uint32_t position, int paused, int before);
+extern void xbox_SoundStop(const uint16_t *voices, int count);
+extern void xbox_SoundRelease(const uint16_t *voices, int count, int blocks);
+extern void xbox_SoundPause(const uint16_t *voices, int count, int paused);
+extern void xbox_SoundSeek(const uint16_t *voices, int count, uint32_t position);
+extern uint32_t xbox_SoundPosition(int voice);
+extern void xbox_SoundFree(int voice);
+extern uint32_t xbox_SoundEvents(int voice);
+extern void xbox_SoundHeard(int voice, uint32_t events);
+#define SOUND_SLOT0    1u
+#define SOUND_FINISHED 4u
+
+extern void sub_001AE7DC_gen(void);
+extern void sub_001B210D_gen(void);
+extern void sub_001B2277_gen(void);
+extern void sub_001B27F8_gen(void);
+extern void sub_001B2A80_gen(void);
+extern void sub_001B2F59_gen(void);
+extern void sub_001B306C_gen(void);
+extern void sub_001B36FD_gen(void);
+extern void sub_001B37DB_gen(void);
+extern void sub_001B3882_gen(void);
+extern void sub_001B3987_gen(void);
+extern void sub_001B3AD4_gen(void);
+extern void sub_001B3CE4_gen(void);
+extern void sub_001B3E60_gen(void);
+extern void sub_001B3FB9_gen(void);
+extern void sub_001B4137_gen(void);
+extern void sub_001B4332_gen(void);
+extern void sub_001B45D9_gen(void);
+extern void sub_001B471A_gen(void);
+extern void sub_001B4B41_gen(void);
+extern void sub_001B4BA9_gen(void);
+extern void sub_001B4DF4_gen(void);
+extern void sub_001B53B2_gen(void);
+extern void sub_001B5515_gen(void);
+extern void sub_001B58D3_gen(void);
+extern recomp_func_t recomp_lookup_kernel(uint32_t xbox_va);
+extern void sub_001B0F0F(void), sub_001B1FD4(void), sub_001B2170(void), sub_001B2204(void), sub_001B2E1C(void);
+extern void sub_001B30F4(void), sub_001B33DA(void), sub_001B345C(void), sub_001B3C73(void), sub_001B425B(void);
+extern void sub_001B4508(void), sub_001B4BFB(void), sub_001B4CE8(void), sub_001B4D64(void), sub_001B5806(void);
+void sub_001B3882(void);
+void sub_001B3FB9(void);
+void sub_001B4137(void);
+void sub_001B4332(void);
+void sub_001B37DB(void);
+
+/* A voice object's fields, and DirectSound's own. */
+#define V_SOUND      0x08u   /* DirectSound */
+#define V_HANDLES    0x0Cu   /* up to three: a pair of channels each */
+#define V_FLAGS      0x12u
+#define   VF_ALLOCATED 0x0001u
+#define   VF_PLAYING   0x0002u
+#define   VF_PAUSED    0x0404u
+#define   VF_RELEASING 0x0008u
+#define   VF_PERSIST   0x0010u
+#define   VF_MAPPED    0x0100u
+#define   VF_LOOPING   0x0200u
+#define V_FORMAT     0x14u   /* the chip's word: two bins, layout, stream, loop */
+#define   FMT_SUBMIX   0x00200000u
+#define   FMT_PERSIST  0x00800000u
+#define   FMT_STREAM   0x01000000u
+#define   FMT_LOOP     0x02000000u
+#define   FMT_CLEAR    0x04000000u
+#define   FMT_STEREO   0x08000000u
+#define V_LIST       0x4Cu   /* its place in the list of its kind */
+#define V_FINISHED   0x54u
+#define V_COUNT      0x64u   /* handles */
+#define V_KIND       0x65u   /* 0xFF: in no list */
+#define V_NOTIFIER   0x68u   /* 16 bytes a slot, the state last; 3: finished */
+#define V_SETTINGS   0x78u
+#define   S_FLAGS      0x08u
+#define     SF_3D        0x10u
+#define     SF_SUBMIX    0x82000u
+#define V_BUFFER     0x90u   /* its settings again, as a buffer's or a stream's */
+#define V_DATA       0x144u
+#define DS_BUSY      0x32Cu
+#define DS_VOICES    0x330u
+#define DS_LISTS     0x730u
+#define DS_FINISHED  0x748u
+#define DS_PENDING   0x760u  /* what its DPC is to do; 0x40: look at the voices */
+#define DS_DPC       0x770u
+#define NOTIFIERS    0x1CBE18u
+
+int turok_native_sound(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *value = getenv("RECOMP_NATIVE_SOUND");
+        on = !value || atoi(value) != 0;
+    }
+    return on;
+}
+
+/* A word of DirectSound's that its interrupt and its DPC share. */
+static uint32_t pending_exchange(uint32_t ds, uint32_t to)
+{
+    volatile uint32_t *word = (volatile uint32_t *)((uintptr_t)(ds + DS_PENDING) + g_xbox_mem_offset);
+#if defined(_MSC_VER)
+    return (uint32_t)_InterlockedExchange((volatile long *)word, (long)to);
+#else
+    return __atomic_exchange_n(word, to, __ATOMIC_SEQ_CST);
+#endif
+}
+
+static void pending_add(uint32_t ds, uint32_t what)
+{
+    volatile uint32_t *word = (volatile uint32_t *)((uintptr_t)(ds + DS_PENDING) + g_xbox_mem_offset);
+#if defined(_MSC_VER)
+    _InterlockedOr((volatile long *)word, (long)what);
+#else
+    __atomic_fetch_or(word, what, __ATOMIC_SEQ_CST);
+#endif
+}
+
+/* A guest function from here, with the registers it may keep put back. */
+static uint32_t sound_call(recomp_func_t function, uint32_t self, int count, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+{
+    const uint32_t esp = g_esp, ebx = g_ebx, esi = g_esi, edi = g_edi, ebp = g_ebp, seh = g_seh_ebp;
+    const uint32_t argument[4] = {a, b, c, d};
+    if (!function) return 0;
+    while (count > 0) guest_push(argument[--count]);
+    guest_push(0);
+    g_ecx = self;
+    function();
+    g_esp = esp; g_ebx = ebx; g_esi = esi; g_edi = edi; g_ebp = ebp; g_seh_ebp = seh;
+    return g_eax;
+}
+
+static recomp_func_t sound_function(uint32_t va)
+{
+    recomp_func_t function = recomp_lookup_manual(va);
+    if (!function) function = recomp_lookup(va);
+    return function ? function : recomp_lookup_kernel(va);
+}
+
+#define CALL0(f, self)             sound_call(f, self, 0, 0, 0, 0, 0)
+#define CALL1(f, self, a)          sound_call(f, self, 1, a, 0, 0, 0)
+#define CALL2(f, self, a, b)       sound_call(f, self, 2, a, b, 0, 0)
+#define KERNEL(thunk, n, a, b, c)  sound_call(sound_function(TUROK_MEM32(thunk)), 0, n, a, b, c, 0)
+#define VIRTUAL(self, slot, n, a, b, c, d) \
+    sound_call(sound_function(TUROK_MEM32(TUROK_MEM32(self) + (slot))), self, n, a, b, c, d)
+#define NATIVE_OR(original) do { if (!turok_native_sound()) { original(); return; } } while (0)
+
+static uint32_t sound_argument(int index) { return TUROK_MEM32(g_esp + 4u + (uint32_t)index * 4u); }
+static void sound_return(uint32_t value, uint32_t arguments) { g_eax = value; g_esp += 4u + arguments * 4u; }
+
+/* DirectSound's lock, the IRQL raised: eight bytes of the guest's stack. */
+static uint32_t sound_raise(void)
+{
+    const uint32_t at = g_esp -= 8u;
+    CALL0(sub_001B1FFE, at);
+    return at;
+}
+static void sound_lower(uint32_t at) { CALL0(sub_001B2031, at); g_esp = at + 8u; }
+
+static uint32_t sound_flags(uint32_t self) { return TUROK_MEM16(self + V_FLAGS); }
+static int sound_playing(uint32_t self) { return (sound_flags(self) & 3u) == 3u; }
+static uint32_t sound_settings_flags(uint32_t self) { return TUROK_MEM32(TUROK_MEM32(self + V_SETTINGS) + S_FLAGS); }
+
+static int sound_handles(uint32_t self, uint16_t handles[3])
+{
+    int count = TUROK_MEM8(self + V_COUNT), i;
+    if (count > 3) count = 3;
+    for (i = 0; i < count; i++) handles[i] = TUROK_MEM16(self + V_HANDLES + (uint32_t)i * 2u);
+    return count;
+}
+
+/* The bytes of one voice's channels: where the next one's begin. */
+static uint32_t sound_pair_bytes(uint32_t self) { return TUROK_MEM8(TUROK_MEM32(self + V_BUFFER) + 0xFu) * 2u / 8u; }
+static uint32_t sound_samples(uint32_t self, uint32_t bytes) { return CALL1(sub_001B4508, self, bytes); }
+static uint32_t sound_bytes(uint32_t self, uint32_t samples) { return CALL1(sub_001B2E38, self, samples); }
+
+/* The title's memory, if all of it is there. */
+static const uint8_t *sound_data(uint32_t va, uint32_t bytes)
+{
+    const uint32_t low = va & 0x7FFFFFFFu, ram = (uint32_t)g_xbox_total_ram;
+    if (low < 0x10000u || low >= ram || bytes > ram - low) {
+        static int reported;
+        if (va && reported++ < 8) fprintf(stderr, "[SOUND] data at %08X + %X is not memory: silence\n", va, bytes);
+        return NULL;
+    }
+    return (const uint8_t *)((uintptr_t)va + g_xbox_mem_offset);
+}
+
+/* ---- a voice's settings, from DirectSound's object to the mixer ---- */
+
+static void sound_set_format(uint32_t self)
+{
+    static const uint8_t k_bits[4] = {8, 16, 24, 32};
+    const uint32_t word = TUROK_MEM32(self + V_FORMAT);
+    XboxSoundFormat format;
+    uint16_t v[3];
+    int n = sound_handles(self, v), i;
+    format.adpcm = word >> 30 == 2u;
+    format.bits = k_bits[word >> 28 & 3u];
+    format.channels = word & FMT_STEREO ? 2 : 1;
+    format.interleaved = (uint8_t)((word >> 16 & 0x1Fu) + 1u);
+    for (i = 0; i < n; i++) {
+        if (!(word & FMT_SUBMIX)) xbox_SoundFormat(v[i], &format);
+        xbox_SoundSubmix(v[i], word & FMT_SUBMIX ? (int)(word >> 16 & 0x1Fu) : -1, (word & FMT_CLEAR) != 0);
+        if (word & FMT_STREAM) xbox_SoundStream(v[i]);
+    }
+}
+
+static void sound_set_volumes(uint32_t self)
+{
+    const uint32_t esp = g_esp, words = g_esp -= 9u * 4u;
+    uint16_t v[3];
+    int n = sound_handles(self, v), i;
+    CALL1(sub_001B31CE, self, words);                      /* three words a voice, as the chip packs eight volumes */
+    for (i = 0; i < n; i++) {
+        const uint32_t a = TUROK_MEM32(words + (uint32_t)i * 4u), b = TUROK_MEM32(words + 0xCu + (uint32_t)i * 4u);
+        const uint32_t c = TUROK_MEM32(words + 0x18u + (uint32_t)i * 4u);
+        uint16_t volume[8];
+        volume[0] = a >> 4 & 0xFFFu; volume[1] = (uint16_t)(a >> 20);
+        volume[2] = b >> 4 & 0xFFFu; volume[3] = (uint16_t)(b >> 20);
+        volume[4] = c >> 4 & 0xFFFu; volume[5] = (uint16_t)(c >> 20);
+        volume[6] = (uint16_t)((a & 0xFu) | (b & 0xFu) << 4 | (c & 0xFu) << 8);
+        volume[7] = (uint16_t)((a >> 16 & 0xFu) | (b >> 16 & 0xFu) << 4 | (c >> 16 & 0xFu) << 8);
+        xbox_SoundVolumes(v[i], volume);
+    }
+    g_esp = esp;
+}
+
+static void sound_set_bins(uint32_t self)                   /* and so the volumes, which go with them */
+{
+    const uint32_t esp = g_esp, word = g_esp -= 4u;
+    uint32_t six, two;
+    uint8_t bin[8];
+    uint16_t v[3];
+    int n = sound_handles(self, v), i;
+    CALL2(sub_001B30F4, self, word, self + V_FORMAT);
+    six = TUROK_MEM32(word);
+    two = TUROK_MEM32(self + V_FORMAT);
+    for (i = 0; i < 6; i++) bin[i] = six >> (i * 5 + (i > 2)) & 0x1Fu;
+    bin[6] = two & 0x1Fu;
+    bin[7] = two >> 5 & 0x1Fu;
+    for (i = 0; i < n; i++) xbox_SoundBins(v[i], bin);
+    g_esp = esp;
+    sound_set_volumes(self);
+}
+
+static void sound_set_pitch(uint32_t self)
+{
+    const uint32_t esp = g_esp, word = g_esp -= 4u;
+    uint16_t v[3];
+    int n = sound_handles(self, v), i, pitch;
+    CALL1(sub_001B33DA, self, word);
+    pitch = (int16_t)(TUROK_MEM32(word) >> 16) + (int8_t)(TUROK_MEM32(self + 0x1Cu) >> 24) * 32;
+    for (i = 0; i < n; i++) xbox_SoundPitch(v[i], pitch);
+    g_esp = esp;
+}
+
+static void sound_set_filter(uint32_t self)
+{
+    const uint32_t mode = TUROK_MEM32(self + 0x18u) >> 16 & 3u;
+    const int16_t cutoff[2] = {(int16_t)TUROK_MEM16(self + 0x38u), (int16_t)TUROK_MEM16(self + 0x3Cu)};
+    const uint16_t damping[2] = {TUROK_MEM16(self + 0x3Au), TUROK_MEM16(self + 0x3Eu)};
+    const int mono = !(sound_settings_flags(self) & SF_3D) && !(TUROK_MEM32(self + V_FORMAT) & FMT_STEREO);
+    uint16_t v[3];
+    int n = sound_handles(self, v), i;
+    for (i = 0; i < n; i++) xbox_SoundLowPass(v[i], mono ? (mode & 1u) != 0 : mode == 1u, cutoff, damping);
+}
+
+/* ---- DirectSound as a whole ---- */
+
+void sub_001B2A80(void)   /* its hardware: here what its DPC, timer and shutdown need */
+{
+    const uint32_t self = g_ecx;
+    uint32_t notifiers, device, speakers, i;
+    NATIVE_OR(sub_001B2A80_gen);
+    s_dsound = self;
+    notifiers = sound_call(sub_001B0F0F, 0, 3, 0x61645344u, (0x100u * 4u + 2u + 4u) * 16u, 1u, 0);
+    if (!notifiers) { sound_return(0x8007000Eu, 0); return; }
+    TUROK_MEM32(NOTIFIERS) = notifiers;
+    KERNEL(0x1FA3BCu, 3, self + DS_DPC, 0x1B2894u, self);      /* KeInitializeDpc */
+    KERNEL(0x1FA3B8u, 2, self + 0x790u, 0, 0);                 /* KeInitializeTimerEx */
+    KERNEL(0x1FA3BCu, 3, self + 0x7B8u, 0x1B2714u, self);
+    TUROK_MEM32(self + 0x7D4u) = 0x1B2720u;
+    KERNEL(0x1FA440u, 2, self + 0x7D4u, 1u, 0);                /* HalRegisterShutdownNotification */
+    device = TUROK_MEM32(self + 0xCu);
+    for (i = 0; i < 32u; i++) xbox_SoundHeadroom((int)i, TUROK_MEM8(device + 0x14u + i) & 7u);
+    speakers = TUROK_MEM32(device + 8u);
+    TUROK_MEM8(self + 0xD0u) = (int32_t)speakers >= 0 && ((speakers & 0xFFFFu) == 2u || (speakers & 0x10000u));
+    sound_return(0, 0);
+}
+
+void sub_001B210D(void)   /* everything off */
+{
+    const uint32_t self = g_ecx;
+    uint32_t held, kind;
+    NATIVE_OR(sub_001B210D_gen);
+    held = sound_raise();
+    for (kind = 0; kind < 3u; kind++) {
+        const uint32_t head = self + DS_LISTS + kind * 8u;
+        uint32_t node;
+        while ((node = TUROK_MEM32(head)) != head && dsound_link_ok(node)) {
+            CALL1(sub_001B4137, node - V_LIST, 0);
+            if (TUROK_MEM32(head) == node) CALL1(sub_001AE520, 0, node);
+        }
+    }
+    sound_lower(held);
+    sound_return(0, 0);
+}
+
+void sub_001B2277(void)   /* a wait for the effects program to have caught up */
+{
+    NATIVE_OR(sub_001B2277_gen);
+    sound_return(0, 0);
+}
+
+void sub_001B27F8(void)   /* its DPC */
+{
+    const uint32_t self = g_ecx;
+    uint32_t what;
+    NATIVE_OR(sub_001B27F8_gen);
+    while ((what = pending_exchange(self, 0)) != 0)
+        if (what & 0x40u) CALL0(sub_001B22DA, self);
+    sound_return(0, 0);
+}
+
+void sub_001AE7DC(void)   /* DownloadEffectsImage(image, size, location, description) */
+{
+    const uint32_t description = sound_argument(4);
+    NATIVE_OR(sub_001AE7DC_gen);
+    if (description) TUROK_MEM32(description) = 0;
+    sound_return(0, 5);
+}
+
+static void sound_queue_dpc(uint32_t ds)
+{
+    pending_add(ds, 0x40u);
+    KERNEL(0x1FA458u, 3, ds + DS_DPC, 0, 0);                   /* KeInsertQueueDpc */
+}
+
+/* What the chip's interrupt did: called by the mixer's thread as that was. */
+void turok_sound_service(void)
+{
+    const uint32_t ds = s_dsound;
+    int v;
+    for (v = 0; v < 0x100; v++) {
+        uint32_t told = xbox_SoundEvents(v), owner, head, slot;
+        uint16_t handles[3];
+        int count;
+        if (!told) continue;
+        owner = ds ? TUROK_MEM32(ds + DS_VOICES + (uint32_t)v * 4u) : 0;
+        count = owner ? sound_handles(owner, handles) : 0;
+        if (!count) { xbox_SoundHeard(v, told); continue; }
+        for (slot = 0; slot < 2u; slot++)
+            if ((told & SOUND_SLOT0 << slot) && v == handles[0] && TUROK_MEM32(owner + V_NOTIFIER)) {
+                TUROK_MEM8(TUROK_MEM32(owner + V_NOTIFIER) + slot * 16u + 0xFu) = 1;
+                sound_queue_dpc(ds);
+            }
+        if (told & SOUND_FINISHED) {
+            if (TUROK_MEM32(ds + DS_BUSY)) {                   /* its lists are being changed: again shortly */
+                xbox_SoundHeard(v, told & ~SOUND_FINISHED);
+                continue;
+            }
+            if (v == handles[count - 1] && TUROK_MEM32(owner + V_LIST) != owner + V_LIST) {
+                CALL1(sub_001AE520, 0, owner + V_LIST);
+                TUROK_MEM8(owner + V_KIND) = 0xFFu;
+                TUROK_MEM8(TUROK_MEM32(owner + V_NOTIFIER) + 0x3Fu) = 1;
+                head = ds + DS_FINISHED;
+                if (TUROK_MEM32(owner + V_FINISHED) == owner + V_FINISHED) {
+                    const uint32_t node = owner + V_FINISHED, last = TUROK_MEM32(head + 4u);
+                    TUROK_MEM32(node) = head;
+                    TUROK_MEM32(node + 4u) = last;
+                    TUROK_MEM32(last) = node;
+                    TUROK_MEM32(head + 4u) = node;
+                }
+                sound_queue_dpc(ds);
+            }
+        }
+        xbox_SoundHeard(v, told);
+    }
+}
+
+/* ---- a voice ---- */
+
+void sub_001B2F59(void)   /* its format */
+{
+    const uint32_t self = g_ecx, settings = TUROK_MEM32(self + V_SETTINGS);
+    uint32_t held, channels, count, word, result = 0;
+    NATIVE_OR(sub_001B2F59_gen);
+    held = sound_raise();
+    channels = TUROK_MEM8(settings + 0xEu);
+    count = (uint32_t)((int)(channels - 1u) >> 1) + 1u & 0xFFu;
+    if (count != TUROK_MEM8(self + V_COUNT) && (sound_flags(self) & VF_ALLOCATED)) {
+        result = 0x88780032u;
+    } else {
+        TUROK_MEM8(self + V_COUNT) = (uint8_t)count;
+        word = TUROK_MEM32(self + V_FORMAT);
+        if (TUROK_MEM16(settings + 0xCu) == 0x69u) {
+            word = (word & 0x0FFFFFFFu) | 0xA0000000u;
+        } else if (TUROK_MEM16(settings + 0xCu) == 1u) {
+            switch (TUROK_MEM8(settings + 0xFu)) {
+            case 8: word &= 0x0FFFFFFFu; break;
+            case 16: word = (word & 0x0FFFFFFFu) | 0x50000000u; break;
+            case 24: word = (word & 0x0FFFFFFFu) | 0xE0000000u; break;
+            case 32: word |= 0xF0000000u; break;
+            }
+        }
+        word = (word & ~0x001F0000u) | ((channels - 1u) << 16 & 0x001F0000u);
+        word = channels == 1u ? word & ~FMT_STEREO : word | FMT_STEREO;
+        TUROK_MEM32(self + V_FORMAT) = word;
+        if (sound_flags(self) & VF_ALLOCATED) sound_set_format(self);
+    }
+    sound_lower(held);
+    sound_return(result, 0);
+}
+
+void sub_001B3CE4(void)   /* its handles, and all it is set to */
+{
+    const uint32_t self = g_ecx;
+    uint32_t held, result = 0;
+    NATIVE_OR(sub_001B3CE4_gen);
+    held = sound_raise();
+    if (!(sound_flags(self) & VF_ALLOCATED) &&
+        (int32_t)(result = CALL1(sub_001B2170, TUROK_MEM32(self + V_SOUND), self)) >= 0) {
+        CALL1(sub_001B3C73, self + V_NOTIFIER, TUROK_MEM16(self + V_HANDLES));
+        TUROK_MEM16(self + V_FLAGS) |= VF_ALLOCATED;
+        if (TUROK_MEM32(self + 0x40u) >> 24) {
+            static int reported;
+            if (!reported++) fprintf(stderr, "[SOUND] a voice asks for an envelope (%08X): played without\n",
+                                     TUROK_MEM32(self + 0x40u));
+        }
+        sound_set_format(self);
+        sound_set_bins(self);
+        sound_set_pitch(self);
+        sound_set_filter(self);
+        if (sound_settings_flags(self) & SF_3D) {
+            CALL1(sound_function(TUROK_MEM32(0x1CB668u)), 0, TUROK_MEM32(self + 0x70u));
+            CALL0(sub_001B3882, self);
+        }
+    }
+    sound_lower(held);
+    sound_return(result, 0);
+}
+
+void sub_001B306C(void)   /* its handles, given back */
+{
+    const uint32_t self = g_ecx;
+    uint32_t held;
+    uint16_t v[3];
+    int n, i;
+    NATIVE_OR(sub_001B306C_gen);
+    held = sound_raise();
+    if (sound_flags(self) & VF_ALLOCATED) {
+        n = sound_handles(self, v);
+        for (i = 0; i < n; i++) xbox_SoundFree(v[i]);
+        TUROK_MEM32(self + V_NOTIFIER) = 0;
+        TUROK_MEM32(self + V_NOTIFIER + 4u) = 0;
+        CALL1(sub_001B2204, TUROK_MEM32(self + V_SOUND), self);
+        TUROK_MEM16(self + V_FLAGS) &= VF_PERSIST;
+    }
+    sound_lower(held);
+    sound_return(0, 0);
+}
+
+void sub_001B36FD(void)   /* let it die away */
+{
+    const uint32_t self = g_ecx;
+    uint32_t held;
+    uint16_t v[3];
+    NATIVE_OR(sub_001B36FD_gen);
+    held = sound_raise();
+    if (sound_playing(self)) {
+        TUROK_MEM16(self + V_FLAGS) |= VF_RELEASING;
+        TUROK_MEM32(self + V_FORMAT) &= ~FMT_PERSIST;
+        xbox_SoundRelease(v, sound_handles(self, v), (int)(TUROK_MEM32(self + 0x30u) & 0xFFFu) * 16);
+    }
+    sound_lower(held);
+    sound_return(0, 0);
+}
+
+void sub_001B37DB(void)   /* paused by the title (4), or for want of packets (0x400) */
+{
+    const uint32_t self = g_ecx, wanted = sound_argument(0) & VF_PAUSED;
+    uint32_t held, flags;
+    uint16_t v[3];
+    NATIVE_OR(sub_001B37DB_gen);
+    held = sound_raise();
+    flags = sound_flags(self);
+    if ((wanted != 0) != ((flags & VF_PAUSED) != 0) && sound_playing(self))
+        xbox_SoundPause(v, sound_handles(self, v), wanted != 0);
+    TUROK_MEM16(self + V_FLAGS) = (uint16_t)((flags & ~VF_PAUSED) | wanted);
+    sound_lower(held);
+    sound_return(0, 1);
+}
+
+void sub_001B3882(void)   /* the filters that place it */
+{
+    const uint32_t self = g_ecx;
+    uint32_t held, place, tables = 0x1CB548u, left, right;
+    int delay;
+    NATIVE_OR(sub_001B3882_gen);
+    held = sound_raise();
+    place = TUROK_MEM32(self + 0x70u);
+    if (TUROK_MEM32(TUROK_MEM32(TUROK_MEM32(self + V_SETTINGS) + 0xB4u) + 0x3Cu) != 2u &&
+        TUROK_MEM32(place + 0x44u) && TUROK_MEM32(place + 0x48u)) tables = place + 0x44u;
+    left = TUROK_MEM32(tables);
+    right = TUROK_MEM32(tables + 4u);
+    TUROK_MEM8(self + 0x66u) = !TUROK_MEM8(self + 0x66u);
+    delay = (int32_t)TUROK_MEM32(place + 0x10u) < 0 && TUROK_MEM32(place + 0x10u) != 0x80000000u ? -(int)TUROK_MEM8(right + 0x1Fu) : (int)TUROK_MEM8(left + 0x1Fu);
+    delay = ((delay & 0x7F) ^ 0x40) - 0x40;                    /* seven bits of it, signed */
+    xbox_SoundPlace(TUROK_MEM16(self + V_HANDLES), sound_data(left, 0x20u), sound_data(right, 0x20u), delay);
+    sound_lower(held);
+    sound_return(0, 0);
+}
+
+void sub_001B3987(void)   /* its low-pass filter: from the title, or as its place has it */
+{
+    const uint32_t self = g_ecx, from = sound_argument(0), flags = sound_settings_flags(self);
+    uint32_t held, mode, resonance, first, second, word;
+    NATIVE_OR(sub_001B3987_gen);
+    held = sound_raise();
+    word = TUROK_MEM32(self + 0x18u);
+    if (from) {
+        mode = TUROK_MEM32(from);
+        resonance = TUROK_MEM32(from + 4u);
+        first = (TUROK_MEM32(from + 8u) & 0xFFFFu) | TUROK_MEM32(from + 0xCu) << 16;
+        second = (TUROK_MEM32(from + 0x10u) & 0xFFFFu) | TUROK_MEM32(from + 0x14u) << 16;
+    } else {
+        mode = word >> 16 & 3u;
+        resonance = word >> 18 & 7u;
+        first = TUROK_MEM32(self + 0x38u);
+        second = TUROK_MEM32(self + 0x3Cu);
+    }
+    if ((flags & SF_3D) && !mode) mode = 3u;
+    TUROK_MEM32(self + 0x18u) = (word & 0xFFE0FFFFu) | ((resonance & 7u) << 2 | (mode & 3u)) << 16;
+    TUROK_MEM32(self + 0x38u) = first;
+    if (flags & SF_3D) {
+        const uint32_t place = TUROK_MEM32(self + 0x74u);
+        second = TUROK_MEM32(TUROK_MEM32(TUROK_MEM32(self + V_SETTINGS) + 0xB4u) + 0x3Cu) == 2u ? 0
+                 : (TUROK_MEM32(place + 0xCu) & 0xFFFFu) | TUROK_MEM32(place + 0x10u) << 16;
+    }
+    TUROK_MEM32(self + 0x3Cu) = second;
+    if (sound_flags(self) & VF_ALLOCATED) sound_set_filter(self);
+    sound_lower(held);
+    sound_return(0, 1);
+}
+
+void sub_001B3E60(void)   /* where it goes */
+{
+    const uint32_t self = g_ecx;
+    uint32_t held;
+    NATIVE_OR(sub_001B3E60_gen);
+    held = sound_raise();
+    if (sound_flags(self) & VF_ALLOCATED) sound_set_bins(self);
+    sound_lower(held);
+    sound_return(0, 0);
+}
+
+/* The voice of the submix this one feeds: 0, none. */
+static uint32_t sound_parent(uint32_t self)
+{
+    const uint32_t parent = TUROK_MEM32(TUROK_MEM32(self + V_SETTINGS) + 0xB0u);
+    return parent ? TUROK_MEM32(parent + 0x20u) : 0;
+}
+
+void sub_001B3AD4(void)   /* out of that submix */
+{
+    const uint32_t self = g_ecx;
+    uint32_t held;
+    NATIVE_OR(sub_001B3AD4_gen);
+    held = sound_raise();
+    if (sound_parent(self)) {
+        CALL1(sub_001AE520, 0, self + 0x5Cu);
+        if (sound_flags(self) & VF_ALLOCATED) {
+            sound_set_bins(self);
+            sound_set_pitch(self);
+        }
+    }
+    sound_lower(held);
+    sound_return(0, 0);
+}
+
+void sub_001B3FB9(void)   /* its pitch, or that of all that feed it */
+{
+    const uint32_t self = g_ecx;
+    uint32_t held;
+    NATIVE_OR(sub_001B3FB9_gen);
+    held = sound_raise();
+    if (sound_settings_flags(self) & SF_SUBMIX) {
+        const uint32_t head = self + 0x44u;
+        uint32_t node = TUROK_MEM32(head);
+        while (node != head && dsound_link_ok(node)) {
+            CALL0(sub_001B3FB9, node - 0x5Cu);
+            node = TUROK_MEM32(node);
+        }
+    } else if (sound_flags(self) & VF_ALLOCATED) {
+        sound_set_pitch(self);
+    }
+    sound_lower(held);
+    sound_return(0, 0);
+}
+
+void sub_001B4137(void)   /* stop */
+{
+    const uint32_t self = g_ecx;
+    uint32_t held, ds, parent;
+    uint16_t v[3];
+    NATIVE_OR(sub_001B4137_gen);
+    if (sound_playing(self)) {
+        held = sound_raise();
+        ds = TUROK_MEM32(self + V_SOUND);
+        TUROK_MEM32(ds + DS_BUSY) += 1u;
+        TUROK_MEM16(self + V_FLAGS) &= VF_ALLOCATED | VF_PERSIST | VF_MAPPED;
+        TUROK_MEM32(self + V_FORMAT) &= ~(FMT_PERSIST | FMT_LOOP);
+        xbox_SoundStop(v, sound_handles(self, v));
+        if (TUROK_MEM8(self + V_KIND) < 3u) {
+            CALL1(sub_001AE520, 0, self + V_LIST);
+            TUROK_MEM8(self + V_KIND) = 0xFFu;
+        }
+        TUROK_MEM32(ds + DS_BUSY) -= 1u;
+        if ((parent = sound_parent(self)) != 0) {              /* the last to feed a submix stops it */
+            const uint32_t head = parent + 0x44u;
+            uint32_t node = TUROK_MEM32(head);
+            while (node != head && dsound_link_ok(node) && !sound_playing(node - 0x5Cu)) node = TUROK_MEM32(node);
+            if (node == head) CALL1(sub_001B4D64, parent, 0);
+        }
+        sound_lower(held);
+    }
+    sound_return(0, 1);
+}
+
+static void sound_start(uint32_t self, uint32_t position)
+{
+    const uint32_t esp = g_esp, flags = sound_flags(self);
+    uint32_t held, ds, parent, after, kind, head, node;
+    uint16_t v[3], fed[3];
+    int n;
+    if (flags & VF_PLAYING) return;
+    TUROK_MEM16(self + V_FLAGS) = (uint16_t)(flags | VF_PLAYING);
+    if (sound_settings_flags(self) & SF_3D) CALL0(sub_001B425B, self);
+    if ((parent = sound_parent(self)) != 0) CALL1(sub_001B4CE8, parent, 1u);
+
+    held = sound_raise();
+    ds = TUROK_MEM32(self + V_SOUND);
+    TUROK_MEM32(ds + DS_BUSY) += 1u;
+    CALL0(sub_001B2E1C, self + V_NOTIFIER);
+    if (sound_flags(self) & VF_PERSIST) TUROK_MEM32(self + V_FORMAT) |= FMT_PERSIST;
+    else TUROK_MEM32(self + V_FORMAT) &= ~FMT_PERSIST;
+    g_esp -= 8u;
+    kind = g_esp;
+    after = g_esp + 4u;
+    CALL2(sub_001B345C, self, kind, after);                    /* its list, and the voice it follows there */
+    after = TUROK_MEM32(after);
+    kind = TUROK_MEM8(kind);
+
+    n = sound_handles(self, v);
+    xbox_SoundStart(v, n, position, (sound_flags(self) & VF_PAUSED) != 0,
+                    parent && sound_handles(parent, fed) ? fed[0] : -1);
+
+    node = self + V_LIST;
+    head = after ? after + V_LIST : ds + DS_LISTS + kind * 8u;
+    TUROK_MEM32(node) = TUROK_MEM32(head);
+    TUROK_MEM32(node + 4u) = head;
+    TUROK_MEM32(TUROK_MEM32(node) + 4u) = node;
+    TUROK_MEM32(head) = node;
+    TUROK_MEM8(self + V_KIND) = (uint8_t)kind;
+    TUROK_MEM32(ds + DS_BUSY) -= 1u;
+    g_esp = held;
+    sound_lower(held);
+    g_esp = esp;
+}
+
+void sub_001B4332(void)   /* start */
+{
+    const uint32_t self = g_ecx;
+    NATIVE_OR(sub_001B4332_gen);
+    sound_start(self, 0);
+    sound_return(sound_flags(self), 0);
+}
+
+/* ---- a buffer ---- */
+
+void sub_001B4B41(void)   /* its data: the title's own memory */
+{
+    const uint32_t self = g_ecx, buffer = TUROK_MEM32(self + V_BUFFER);
+    NATIVE_OR(sub_001B4B41_gen);
+    if (!(sound_flags(self) & VF_MAPPED)) {
+        TUROK_MEM16(self + V_FLAGS) |= VF_MAPPED;
+        TUROK_MEM32(self + V_DATA) = TUROK_MEM32(buffer + 0xB8u) + TUROK_MEM32(buffer + 0xC0u);
+    }
+    sound_return(0, 0);
+}
+
+void sub_001B4BA9(void)   /* the output of an effect: there are none */
+{
+    const uint32_t self = g_ecx;
+    NATIVE_OR(sub_001B4BA9_gen);
+    if (!(sound_flags(self) & VF_MAPPED)) {
+        TUROK_MEM16(self + V_FLAGS) |= VF_MAPPED;
+        TUROK_MEM32(self + V_DATA) = 0;
+        fprintf(stderr, "[SOUND] a buffer plays an effect's output: silent\n");
+    }
+    sound_return(0, 0);
+}
+
+static void sound_play(uint32_t self, uint32_t position, uint32_t flags)
+{
+    const uint32_t buffer = TUROK_MEM32(self + V_BUFFER), held = sound_raise();
+    const int playing = (sound_flags(self) & VF_PLAYING) != 0;
+    uint32_t end, bytes;
+    int32_t loop = -1;
+    uint16_t v[3];
+    int n = sound_handles(self, v), i;
+    if (flags & 1u) {
+        loop = (int32_t)sound_samples(self, TUROK_MEM32(buffer + 0xC8u));
+        bytes = TUROK_MEM32(buffer + 0xC8u) + TUROK_MEM32(buffer + 0xCCu);
+        TUROK_MEM32(self + V_FORMAT) |= FMT_LOOP;
+        TUROK_MEM16(self + V_FLAGS) |= VF_LOOPING;
+    } else {
+        bytes = TUROK_MEM32(buffer + 0xC4u);
+        TUROK_MEM32(self + V_FORMAT) &= ~FMT_LOOP;
+        TUROK_MEM16(self + V_FLAGS) &= (uint16_t)~VF_LOOPING;
+    }
+    end = sound_samples(self, bytes);
+    for (i = 0; i < n; i++) {
+        const uint8_t *data = sound_data(TUROK_MEM32(self + V_DATA), bytes);
+        xbox_SoundBuffer(v[i], data ? data + (uint32_t)i * sound_pair_bytes(self) : NULL, end, loop);
+    }
+    if (playing && (position || (flags & 2u))) xbox_SoundSeek(v, n, position);
+    sound_lower(held);
+    sound_start(self, position);
+    VIRTUAL(self, 0x1Cu, 1, 1u, 0, 0, 0);
+}
+
+void sub_001B45D9(void)   /* play(flags) */
+{
+    const uint32_t self = g_ecx, flags = sound_argument(0);
+    NATIVE_OR(sub_001B45D9_gen);
+    sound_play(self, 0, flags);
+    sound_return(0, 1);
+}
+
+void sub_001B471A(void)   /* play(from, flags) */
+{
+    const uint32_t self = g_ecx, from = sound_argument(0), flags = sound_argument(1);
+    NATIVE_OR(sub_001B471A_gen);
+    sound_play(self, sound_samples(self, from), flags);
+    sound_return(0, 2);
+}
+
+void sub_001B4DF4(void)   /* its place, in bytes */
+{
+    const uint32_t self = g_ecx, to = sound_argument(0), buffer = TUROK_MEM32(self + V_BUFFER);
+    uint32_t result = 0;
+    uint16_t v[3];
+    NATIVE_OR(sub_001B4DF4_gen);
+    if (sound_playing(self)) {
+        if ((sound_flags(self) & VF_LOOPING) && to >= TUROK_MEM32(buffer + 0xC8u) + TUROK_MEM32(buffer + 0xCCu))
+            result = CALL1(sub_001B4CE8, self, 0);
+        if ((int32_t)result >= 0) {
+            const uint32_t samples = sound_samples(self, to);
+            xbox_SoundSeek(v, sound_handles(self, v), samples);
+        }
+    } else {
+        TUROK_MEM32(self + 0x138u) = to;
+    }
+    CALL0(sub_001B4BFB, self);
+    sound_return(result, 1);
+}
+
+/* ---- a stream ---- */
+
+void sub_001B53B2(void)   /* a packet, or what a slot still takes of it: the bytes */
+{
+    const uint32_t self = g_ecx, slot = sound_argument(0), packet = sound_argument(1);
+    uint32_t entry, data, left, most, done = 0;
+    uint16_t v[3];
+    int n, i;
+    NATIVE_OR(sub_001B53B2_gen);
+    entry = self + 0x98u + slot * 16u;
+    data = TUROK_MEM32(packet + 8u) + TUROK_MEM32(packet + 0x20u);
+    left = TUROK_MEM32(packet + 0xCu) - TUROK_MEM32(packet + 0x20u);
+    most = sound_bytes(self, 0xFFFFu);
+    n = sound_handles(self, v);
+    while (done < left && TUROK_MEM32(entry + 8u) < 16u) {
+        const uint32_t samples = sound_samples(self, left - done < most ? left - done : most);
+        const uint32_t bytes = sound_bytes(self, samples);
+        const uint8_t *from;
+        if (!samples) break;
+        from = sound_data(data + done, bytes);
+        for (i = 0; from && i < n; i++)
+            xbox_SoundPacket(v[i], (int)slot, from + (uint32_t)i * sound_pair_bytes(self), samples);
+        done += bytes;
+        TUROK_MEM32(entry + 0xCu) += bytes;
+        TUROK_MEM32(entry + 8u) += 1u;
+    }
+    if (done >= left) CALL2(sub_001B1FD4, 0, entry, packet);   /* all of it is in: with the slot's */
+    else TUROK_MEM32(packet + 0x20u) += done;
+    sound_return(done, 2);
+}
+
+void sub_001B5515(void)   /* a slot is ready to be played */
+{
+    const uint32_t self = g_ecx, slot = sound_argument(0);
+    uint32_t before;
+    uint16_t v[3];
+    NATIVE_OR(sub_001B5515_gen);
+    TUROK_MEM8(TUROK_MEM32(self + V_NOTIFIER) + slot * 16u + 0xFu) = 0x80u;
+    xbox_SoundCommit(v, sound_handles(self, v), (int)slot);
+    before = TUROK_MEM32(self + 0x1A4u);
+    TUROK_MEM32(self + 0x1A4u) = before + 1u;
+    if (!before) TUROK_MEM32(self + 0x1A0u) = slot;
+    if (!(TUROK_MEM8(TUROK_MEM32(self + V_BUFFER) + 0xBu) & 0x40u)) VIRTUAL(self, 0x18u, 4, 2u, 0, 0, 0);
+    sound_start(self, 0);
+    CALL1(sub_001B37DB, self, sound_flags(self) & ~0x400u);
+    sound_return(0, 1);
+}
+
+void sub_001B58D3(void)   /* a slot is empty: its packets are the title's again */
+{
+    const uint32_t self = g_ecx, slot = sound_argument(0), status = sound_argument(1);
+    const uint32_t entry = self + 0x98u + slot * 16u;
+    uint32_t held;
+    uint16_t v[3];
+    int n, i;
+    NATIVE_OR(sub_001B58D3_gen);
+    held = sound_raise();
+    if (TUROK_MEM32(entry + 8u)) {
+        n = sound_handles(self, v);
+        for (i = 0; i < n; i++) xbox_SoundDrop(v[i], (int)slot);
+        CALL2(sub_001B5806, self, entry, status);
+        TUROK_MEM32(entry + 0xCu) = 0;
+        TUROK_MEM32(entry + 8u) = 0;
+        TUROK_MEM32(self + 0x1A4u) -= 1u;
+        TUROK_MEM32(self + 0x1A0u) = (TUROK_MEM32(self + 0x1A0u) - 1u) & 1u;
+    }
+    sound_lower(held);
+    sound_return(0, 2);
+}
+
+/* The two that come round for every voice in every frame. */
+static void native_volumes(uint32_t self)                  /* sub_001B3F21 */
+{
+    const uint32_t held = sound_raise();
+    if (sound_flags(self) & VF_ALLOCATED) sound_set_volumes(self);
+    sound_lower(held);
+    sound_return(0, 0);
+}
+
+static void native_position(uint32_t self)                 /* sub_001B3BCA */
+{
+    const uint32_t held = sound_raise();
+    uint32_t bytes = 0;
+    if (sound_flags(self) & VF_ALLOCATED)
+        bytes = sound_bytes(self, xbox_SoundPosition(TUROK_MEM16(self + V_HANDLES)));
+    sound_lower(held);
+    sound_return(bytes, 0);
 }
 
 /* ── Sound fades at any frame rate ──────────────────────────────

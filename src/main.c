@@ -78,6 +78,9 @@
  * guest starts with every register at zero and faults immediately, having
  * apparently ignored the setup that visibly ran. */
 extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+extern int turok_native_usb(void);   /* recomp_manual.c */
+extern int turok_native_sound(void);
+extern void turok_sound_service(void);
 extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
 extern RECOMP_TLS uint32_t g_seh_ebp;
 /* x87 and SSE state. Global for the same reason the volatile GPRs are: one
@@ -250,6 +253,7 @@ static void print_guest_context(void *rip)
  * the include path. */
 typedef struct MCPXAPUState MCPXAPUState;
 typedef uint8_t *(*APUPhysicalMemoryMapper)(uint64_t physical, uint32_t bytes);
+extern MCPXAPUState *xbox_SoundCreate(void (*service)(void));   /* native_sound.h */
 extern MCPXAPUState *mcpx_apu_init_standalone_mapped(uint8_t *ram_ptr, APUPhysicalMemoryMapper mapper);
 extern uint8_t *xbox_ApuPhysicalPointer(uint64_t physical, uint32_t bytes);
 extern bool apu_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
@@ -888,8 +892,11 @@ static int guest_main(void)
 
     /* The USB host controllers: traps their registers (they fault into the
      * VEH above) and attaches the host's XInput pad. After the memory layout,
-     * which maps the MCPX aperture the traps are placed in. */
-    xbox_OhciInit();
+     * which maps the MCPX aperture the traps are placed in. Only for the
+     * title's own USB driver: natively it never starts (recomp_manual.c,
+     * "Controllers without the USB bus"). */
+    if (!turok_native_usb())
+        xbox_OhciInit();
 
     /* Bring up the emulated APU.
      *
@@ -900,7 +907,9 @@ static int guest_main(void)
      * contiguous allocations (DirectSound's buffers among them) in a bank of
      * their own, so every APU access, the voices' as well as the DSP's, goes
      * through the kernel's resolver; the flat guess read unrelated RAM. */
-    if (getenv("RECOMP_AC97_READY")) {
+    if (turok_native_sound()) {      /* no chip: DirectSound's voices, mixed here */
+        g_apu_state = xbox_SoundCreate(turok_sound_service);
+    } else if (getenv("RECOMP_AC97_READY")) {
         g_apu_state = mcpx_apu_init_standalone_mapped((uint8_t *)xbox_GetMemoryBase(), xbox_ApuPhysicalPointer);
         fprintf(stderr, "[BOOT] emulated APU %s\n",
                 g_apu_state ? "up" : "FAILED to initialise");
