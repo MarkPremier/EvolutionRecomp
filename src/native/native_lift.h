@@ -59,6 +59,7 @@ NL_INLINE void S16(uint32_t a, uint32_t v) { NL_V(uint16_t, a) = (uint16_t)v; }
 NL_INLINE void S8(uint32_t a, uint32_t v) { NL_V(uint8_t, a) = (uint8_t)v; }
 NL_INLINE void SF(uint32_t a, float v) { NL_V(float, a) = v; }
 NL_INLINE void SD(uint32_t a, double v) { NL_V(double, a) = v; }
+NL_INLINE void S16N(uint32_t a, uint32_t v) { NL_V(uint16_t, a) = (uint16_t)v; }
 NL_INLINE void S32N(uint32_t a, uint32_t v) { NL_V(uint32_t, a) = v; }
 NL_INLINE void S8N(uint32_t a, uint32_t v) { NL_V(uint8_t, a) = (uint8_t)v; }
 #else
@@ -75,6 +76,7 @@ NL_INLINE void S8(uint32_t a, uint32_t v) { *NL_P(a) = (uint8_t)v; }
 NL_INLINE void SF(uint32_t a, float v) { memcpy(NL_P(a), &v, 4); }
 NL_INLINE void SD(uint32_t a, double v) { memcpy(NL_P(a), &v, 8); }
 /* the same, never traced (rep stos) */
+NL_INLINE void S16N(uint32_t a, uint32_t v) { uint16_t w = (uint16_t)v; memcpy(NL_P(a), &w, 2); }
 NL_INLINE void S32N(uint32_t a, uint32_t v) { memcpy(NL_P(a), &v, 4); }
 NL_INLINE void S8N(uint32_t a, uint32_t v) { *NL_P(a) = (uint8_t)v; }
 #endif

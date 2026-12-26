@@ -82,6 +82,15 @@ class Finder:
         return result
 
 
+def moves_frame(lift):
+    """Whether a function hands its caller another ebp (the C library's exception
+    prologue and epilogue): written, and never pushed. The generated code of its
+    callers reads the frame back; a lifted function would not."""
+    if any(i.mnemonic == "push" and i.op_str == "ebp" for i in lift.ins): return False
+    return any(i.mnemonic == "leave" or i.op_str.split(",")[0] == "ebp" and i.mnemonic not in ("cmp", "test", "push")
+               for i in lift.ins)
+
+
 def write_list(manifest):
     """The LIFTED_SHARED list in recomp_manual.c; LIFTED_BODY for what it wraps by hand."""
     text = MANUAL.read_bytes().decode()
@@ -125,6 +134,9 @@ def main():
             lift.run()
             missing = [c for c in lift.calls if c not in bounds]
             if missing: raise SystemExit("calls %08X, which is no function" % missing[0])
+            if moves_frame(lift): raise SystemExit("sets up its caller's frame")
+            helper = [c for c in lift.calls if moves_frame(finder.lift(c, {}, 0))]
+            if helper: raise SystemExit("its frame is set up by %08X" % helper[0])
         except (SystemExit, AssertionError, KeyError, IndexError) as error:
             print("%08X not lifted: %s" % (start, error))
             continue

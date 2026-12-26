@@ -75,10 +75,12 @@ class Lift:
         self.readmem = read
         self.switches = {}
         self.icall = False
-        # push ebp / mov ebp, esp: like the generated code, the frame is read
-        # from g_ebp and published to g_ebp and g_seh_ebp around every call
+        # push ebp / mov ebp, esp (or lea ebp, [esp - n]): like the generated
+        # code, the frame is read from g_ebp and published to g_ebp and g_seh_ebp
+        # around every call
         self.frame = (len(self.ins) > 1 and self.ins[0].mnemonic == 'push' and self.ins[0].op_str == 'ebp'
-                      and self.ins[1].mnemonic == 'mov' and self.ins[1].op_str == 'ebp, esp')
+                      and (self.ins[1].mnemonic == 'mov' and self.ins[1].op_str == 'ebp, esp'
+                           or self.ins[1].mnemonic == 'lea' and self.ins[1].op_str.startswith('ebp, [esp')))
 
     # ---- control flow and x87 depth -------------------------------------
     # Where control goes from here when it leaves the function: a tail jump, or
@@ -193,12 +195,14 @@ class Lift:
         if mem.base: parts.append(self.i.reg_name(mem.base))
         if mem.index: parts.append('%s*%d' % (self.i.reg_name(mem.index), mem.scale))
         if mem.disp or not parts: parts.append('0x%Xu' % (mem.disp & 0xFFFFFFFF))
-        if mem.segment: raise SystemExit('segment override at %x' % self.i.address)
+        if mem.segment:     # fs: the thread's block (the exception list at its start)
+            if self.i.reg_name(mem.segment) != 'fs': raise SystemExit('segment override at %x' % self.i.address)
+            parts.append('g_fs_base')
         return '(uint32_t)(' + ' + '.join(parts) + ')'
 
     # '_' for the accessors of the function's own stack (--shared)
     def own(self, op):
-        if not self.shared or not op.mem.base: return ''
+        if not self.shared or not op.mem.base or op.mem.segment: return ''
         r = self.i.reg_name(op.mem.base)
         return '_' if r == 'esp' or r == 'ebp' and self.frame else ''
 
@@ -458,8 +462,8 @@ class Lift:
         if m == 'rep movsb' or (m == 'rep' and 'movsb' in i.op_str) or (m == 'movsb' and i.prefix[0] == 0xF3):
             return ('{ int32_t s_ = g_df ? -1 : 1; for (; ecx; ecx--) { S8N(edi, L8(esi)); esi += (uint32_t)s_; '
                     'edi += (uint32_t)s_; } }')
-        if m in ('movsd', 'movsb') and not i.prefix[0] and i.bytes[0] in (0xA4, 0xA5):
-            k = 4 if m == 'movsd' else 1
+        if m in ('movsd', 'movsw', 'movsb') and not i.prefix[0] and i.opcode[0] in (0xA4, 0xA5):
+            k = {'movsd': 4, 'movsw': 2, 'movsb': 1}[m]
             return ('{ int32_t s_ = g_df ? -%d : %d; S%dN(edi, L%d(esi)); esi += (uint32_t)s_; edi += (uint32_t)s_; }'
                     % (k, k, k * 8, k * 8))
         if m.startswith('set') and 'j' + m[3:] in JCC:
@@ -502,8 +506,8 @@ class Lift:
         if m in ('rsqrtps', 'rcpps') and all(o.type == x86.X86_OP_REG for o in ops):
             return 'g_%s = %s(g_%s, g_%s);' % (i.reg_name(ops[0].reg), 'XMM_RSQRT' if m == 'rsqrtps' else 'XMM_RCP',
                                                i.reg_name(ops[0].reg), i.reg_name(ops[1].reg))
-        if m in ('stosd', 'stosb') and not i.prefix[0]:   # one
-            k = 4 if m == 'stosd' else 1
+        if m in ('stosd', 'stosw', 'stosb') and not i.prefix[0]:   # one
+            k = {'stosd': 4, 'stosw': 2, 'stosb': 1}[m]
             return '{ S%dN(edi, eax); edi += g_df ? (uint32_t)-%d : %du; }' % (k * 8, k, k)
         if m == 'rep stosd' or (m == 'rep' and 'stosd' in i.op_str) or m == 'stosd':
             return '{ int32_t s_ = g_df ? -4 : 4; for (; ecx; ecx--) { S32N(edi, eax); edi += (uint32_t)s_; } }'
