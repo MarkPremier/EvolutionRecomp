@@ -99,6 +99,9 @@ def game_functions(root, output):
         source[source.index("/* ── Walk bob (sub_00149BE0)"):source.index("/* ── Gun sway in the air")] +
         # A define only, for the test's stubs: the functions come after them.
         ("#define HAVE_GENERATED_BOB 1\n" if (root / "src/recomp/gen/recomp_0031.c").exists() else ""), encoding="utf-8")
+    (output / "bodies_under_test.inc").write_text(
+        (root / "src/bodies.c").read_text(encoding="utf-8").replace(
+            '#include "bodies.h"', (root / "src/bodies.h").read_text(encoding="utf-8")), encoding="utf-8")
     (output / "sound_replay_under_test.inc").write_text(
         function(source, "static float guest_float(") +
         source[source.index("#define WATER_FULL"):source.index("extern void sub_000D5530(void);")] +
@@ -230,6 +233,7 @@ def main():
         ("footsteps.c", []),
         ("sound_fades.c", []),
         ("sound_replay.c", []),
+        ("bodies.c", []),
         ("scene_lines.c", []),
         ("sound_registers.c", []),
         ("native_input.c", []),

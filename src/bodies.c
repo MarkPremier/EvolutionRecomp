@@ -37,12 +37,16 @@
  * Shots hit it as they hit the dead. What the level's sweep (sub_00053F50)
  * asks of an actor is +0x30 bit 0x80, its shapes at +0x8C and a category at
  * +0x24 that the mover looks for; the shapes lie along the joints of its
- * skeleton, +0x1E4, and its material, +0x1F4, picks the blood. The game puts
- * its dead in category 0x8000 (sub_0013CF20), which only shots look for:
- * nobody walks into them, and nobody's sight stops at them. So the body gets
- * the shapes, the skeleton, the material and that category; it has no health
- * and counts for nothing still. Which parts of a model are hidden, a leg shot
- * off, is the actor's as well, at +0x1CC, and goes with the model. */
+ * skeleton, +0x1E4, and its material picks the blood. The game puts its dead
+ * in category 0x8000 (sub_0013CF20), which only shots look for: nobody walks
+ * into them, and nobody's sight stops at them. So the body gets the shapes,
+ * the skeleton, the material and that category; it has no health and counts
+ * for nothing still. The material is one thing of many at +0x1F4,
+ * at its +0x50, shared and never freed. What moves an actor is there too, at
+ * its +0x20, and stays with the enemy: it calls the actor by the enemy's
+ * table, where a plain actor's has long ended (at +0x190), every frame. Which
+ * parts of a model are hidden, a leg shot off, is the actor's as well, at
+ * +0x1CC, and goes with the model. */
 
 #define ACTOR_VTABLE   0x00225808u
 #define NAME_ACTOR     0x001FB254u      /* "Actor" */
@@ -85,6 +89,7 @@ extern void sub_001250D0(void);         /* a thing worn: to its place on its own
 extern void sub_00125C50(void);         /* a thing strapped on: the same */
 extern void sub_000899E0(void);         /* the level's drawing grid: File(actor, where) */
 extern void sub_0015F0A0(void);         /* a plain actor's TakeDamage(record, 1) */
+extern void sub_00040C90(void);         /* actor: have what +0x1F4 is, below */
 extern void sub_000810A0(void);         /* skeleton: Joint(name), -1 for none */
 extern void sub_000810C0(void);         /* skeleton: one more uses it */
 extern void sub_00040460(void);         /* actor: JointMatrix(joint, matrix) */
@@ -323,7 +328,9 @@ static void leave_model(uint32_t self, int body)
     BYTE(stand + 0x23u) = 0;
     if (body && MEM(self + 0x8Cu) && MEM(self + 0x1E4u) && !MEM(stand + 0x1E4u)) {
         swap(stand + 0x8Cu, self + 0x8Cu);      /* each deletes the one it has */
-        swap(stand + 0x1F4u, self + 0x1F4u);
+        call(sub_00040C90, stand);              /* one of its own, with nothing in it but */
+        if (MEM(stand + 0x1F4u) && MEM(self + 0x1F4u))
+            MEM(MEM(stand + 0x1F4u) + 0x50u) = MEM(MEM(self + 0x1F4u) + 0x50u);
         MEM(stand + 0x1E4u) = MEM(self + 0x1E4u);
         call(sub_000810C0, MEM(stand + 0x1E4u));
         MEM(stand + 0x24u) = THE_DEAD;
@@ -444,10 +451,7 @@ void bodies_returned(uint32_t self)
         unsigned before = s_count;
         if (s_left[i].group != group || !owner || MEM(owner + 0x78u) || MEM(stand + 0x78u) != model) continue;
         end_twitch(stand);
-        if (s_left[i].body && MEM(stand + 0x24u) == THE_DEAD) {
-            swap(stand + 0x8Cu, owner + 0x8Cu);
-            swap(stand + 0x1F4u, owner + 0x1F4u);
-        }
+        if (s_left[i].body && MEM(stand + 0x24u) == THE_DEAD) swap(stand + 0x8Cu, owner + 0x8Cu);
         swap(stand + 0x1CCu, owner + 0x1CCu);
         MEM(stand + 0x78u) = 0;
         MEM(owner + 0x78u) = model;
