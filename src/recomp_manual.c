@@ -30,6 +30,7 @@
 #include <emmintrin.h>
 #include "platform/xbox_winnt.h"
 #endif
+#include "kernel/gpu_queue.h"
 
 #if defined(_MSC_VER)
 #define RECOMP_TLS __declspec(thread)
@@ -2984,6 +2985,40 @@ void sub_001ABF4D(void)
     loading_tick_between();
 }
 
+/* The loaded level's textures, given to the render thread to make while the
+ * loading screen is held (xbox_GpuPreloadTextures): its first frames made a
+ * hundred and more of them, 55 ms in one frame at 2160p. The game keeps them
+ * all in a table, [0x24EECC]: entries of 48 bytes at [+0], how many at [+4],
+ * the first in use at [+0xC], each one's next at +0x1C (-1: none). An entry's
+ * texture is at +0x14 and a second one at +0x24, and +0x28 is set when it is a
+ * render target, which has nothing to make. */
+static void preload_level_textures(void)
+{
+    static uint32_t words[2 * 0x720][3];
+    uint32_t table = TUROK_MEM32(0x24EECCu), entries, count, i, left, found = 0, part;
+    extern int prepare_levels(void);
+    if (!prepare_levels() || !table) return;
+    entries = TUROK_MEM32(table);
+    count = TUROK_MEM32(table + 4u);
+    if (!entries || count > 0x720u) return;
+    left = count;
+    for (i = TUROK_MEM32(table + 12u); i < count && left--; i = TUROK_MEM32(entries + i * 48u + 0x1Cu)) {
+        uint32_t entry = entries + i * 48u;
+        if (TUROK_MEM32(entry + 0x28u)) continue;
+        for (part = 0x14u; part <= 0x24u; part += 0x10u) {
+            uint32_t texture = TUROK_MEM32(entry + part);
+            /* a texture of Direct3D's: the kind in its first word's bits 16 to 18 */
+            if (texture < 0x10000u || (TUROK_MEM32(texture) & 0x70000u) != 0x40000u) continue;
+            words[found][0] = TUROK_MEM32(texture + 4u);
+            words[found][1] = TUROK_MEM32(texture + 12u);
+            words[found][2] = TUROK_MEM32(texture + 16u);
+            found++;
+        }
+    }
+    fprintf(stderr, "[TUROK] %u textures to have ready for the level\n", found);
+    xbox_GpuPreloadTextures((const uint32_t (*)[3])words, found);
+}
+
 void sub_000FFF20(void)
 {
     uint32_t self = g_ecx;
@@ -2991,9 +3026,20 @@ void sub_000FFF20(void)
             *(volatile uint8_t *)((uintptr_t)self + 0xB0u + g_xbox_mem_offset)) {
         fprintf(stderr, "[TUROK] level loaded in %ld ms; loading screen held to %ld ms%s\n",
                 loading_shown_ms(), loading_hold_ms(), loading_redraw() ? ", redrawn each frame" : "");
+        int awake = 0;
         s_loading_holding = 1;
-        while (loading_shown_ms() < loading_hold_ms()) {
+        preload_level_textures();
+        /* A second more at most for the textures. */
+        while (loading_shown_ms() < loading_hold_ms() ||
+               (xbox_GpuPreloading() && loading_hold_ms() && loading_shown_ms() < loading_hold_ms() + 1000)) {
             uint32_t eax = g_eax, edx = g_edx, esp = g_esp;
+            /* The last of it: the graphics card back at speed for the level. */
+            if (!awake && loading_shown_ms() >= loading_hold_ms() - 700) {
+                extern int prepare_levels(void);
+                extern void nv2a_gpu_keep_awake(uint32_t milliseconds);
+                if (prepare_levels()) nv2a_gpu_keep_awake(700);
+                awake = 1;
+            }
             g_esp -= 4;
             TUROK_MEM32(g_esp) = 0;   /* return address */
             g_ecx = self;
@@ -3002,6 +3048,7 @@ void sub_000FFF20(void)
             Sleep(1);
         }
         s_loading_holding = 0;
+        xbox_GpuPreloadTextures(NULL, 0);
     }
     if (s_loading_since && getenv("RECOMP_LOADING_LOG"))
         fprintf(stderr, "[TUROK] loading screen up %ld ms\n", loading_shown_ms());

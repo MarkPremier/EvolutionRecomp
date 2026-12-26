@@ -789,6 +789,9 @@ past the game's square.
   loader's own thread, with the guest's registers and FPU state put back
   afterwards. `RECOMP_LOADING_LOG=1` prints how long each loading screen was
   up.
+  Behind a level's loading screen its textures and the DLAA targets are made
+  ready, and for the last 0.7 s the graphics card is kept at speed, so that the
+  level starts without a stutter (`RECOMP_PREPARE_LEVEL=0` turns this off).
 - **Frame limit**: the game steps by a measured clock (`sub_00028B40`), so it
   runs at the right speed at any rate. The front end stays at 60, as its
   movies are paced by the vertical blank. The aim wobble of scoped weapons

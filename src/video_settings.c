@@ -76,6 +76,7 @@ extern void nv2a_gpu_set_shadow_mode(int mode);
 extern void nv2a_gpu_set_shadow_indoor(int indoor);
 extern void nv2a_gpu_set_pixel_lighting(int mode);
 extern void nv2a_gpu_allow_dlaa(int allowed);
+extern void nv2a_gpu_prepare_scene(float wide);
 extern void nv2a_gpu_set_scene_width(int screen);
 extern void mcpx_apu_set_resample_quality(int high);
 extern void nv2a_gpu_overlay_image(const uint32_t *bgra, uint32_t width, uint32_t height);
@@ -4185,6 +4186,18 @@ float video_settings_draw_distance(void)
     return (float)(1 << s_values[SET_DRAW_DISTANCE]);
 }
 
+/* RECOMP_PREPARE_LEVEL=0: nothing of a level made ahead of its first frame. */
+int prepare_levels(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *value = getenv("RECOMP_PREPARE_LEVEL");
+        on = !(value && *value == '0');
+    }
+    return on;
+}
+
+/* Called after apply_aspect: DLAA comes back on with the frame's new shape. */
 static void apply_dlaa_scene(void)
 {
     /* The front end and loading transitions use TAA when DLAA is selected.
@@ -4198,8 +4211,8 @@ void video_settings_screen(int front_end, int pause_menu)
     if (front_end == s_front_end) return;      /* the pause menu's: a cutscene paused goes on after it */
     s_front_end = front_end;
     s_cinema = 0;      /* a level left mid-cutscene */
-    apply_dlaa_scene();
     apply_aspect();
+    apply_dlaa_scene();
     apply_frames();
 }
 
@@ -4207,9 +4220,9 @@ void video_settings_cinema(int on)
 {
     if (on == s_cinema) return;
     s_cinema = on;
-    apply_dlaa_scene();
     fprintf(stderr, "[VIDEO] cutscene %s\n", !on ? "ends" : s_values[SET_CUTSCENES] ? "begins: wide" : "begins: 4:3");
     apply_aspect();
+    apply_dlaa_scene();
 }
 
 void video_settings_loading(int on)
@@ -4217,9 +4230,11 @@ void video_settings_loading(int on)
     if (on) s_cinema = 0;      /* a level left mid-cutscene for another */
     if (on == s_loading) return;
     s_loading = on;
-    apply_dlaa_scene();
     fprintf(stderr, "[VIDEO] level %s\n", on ? "loading: 4:3" : "begins");
     apply_aspect();
+    apply_dlaa_scene();
+    /* The level's own shape: what its first frame needs, made meanwhile. */
+    nv2a_gpu_prepare_scene(on && prepare_levels() ? aspect_ratio() * 3 / 4 : 0.0f);
 }
 
 /* ── Menu pointer ─────────────────────────────────────────────────

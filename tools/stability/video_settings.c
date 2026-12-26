@@ -5,8 +5,14 @@
 static int s_front_end = 1, s_pause_menu, s_cinema, s_loading, dlaa_allowed = -1;
 static int shadow_indoor;
 static void nv2a_gpu_set_shadow_indoor(int indoor) { shadow_indoor = indoor; }
-static void nv2a_gpu_allow_dlaa(int allowed) { dlaa_allowed = allowed; }
-static void apply_aspect(void) {}
+/* DLAA is told after the frame's shape each time: before it, the frame between had it at the old one. */
+static int shaped, told_early;
+static float prepared = -1.0f;
+static void nv2a_gpu_allow_dlaa(int allowed) { dlaa_allowed = allowed; if (!shaped) told_early = 1; shaped = 0; }
+static void apply_aspect(void) { shaped = 1; }
+static void nv2a_gpu_prepare_scene(float wide) { prepared = wide; }
+static int prepare_levels(void) { return 1; }
+static float aspect_ratio(void) { return 16.0f / 9; }
 static void apply_frames(void) {}
 #include "video_settings_under_test.inc"
 
@@ -148,17 +154,21 @@ int main(void)
     puts("PASS: controller aiming defaults to Original, supports Modern, and has distinct visible menu text");
     apply_dlaa_scene();
     assert(!dlaa_allowed);
+    told_early = 0;
     video_settings_loading(1);
+    assert(prepared > 1.33f && prepared < 1.34f);
     video_settings_screen(0, 0);
     assert(!dlaa_allowed);
     video_settings_loading(0);
-    assert(dlaa_allowed);
+    assert(dlaa_allowed && prepared == 0.0f);
     video_settings_cinema(1);
     assert(!dlaa_allowed);
     video_settings_cinema(0);
     assert(dlaa_allowed);
     video_settings_screen(1, 0);
     assert(!dlaa_allowed);
+    assert(!told_early);
     puts("PASS: DLAA is suspended in the front end, loading screens and cutscenes and resumes in gameplay");
+    puts("PASS: DLAA comes back with the picture's new shape, and a level's own shape is prepared while it loads");
     return 0;
 }
