@@ -5520,7 +5520,9 @@ static void subtitles(void)
  * +0x138, the frame just had at +0x148) keeps the time, at their 30 frames a
  * second; the text is under the same speech in the sound bank, which has it
  * too, to the millisecond, in every language: the chosen one's shows, though
- * the USA disc has only the English videos. */
+ * the USA disc has only the English videos. One can lead straight into another
+ * (scity.xmv, with nothing said, into Tyrannus's after Chapter 11): each has a
+ * time of its own. */
 static void video_subtitles(uint32_t video, int next)
 {
     static const struct { const char *name; uint32_t english, french, german, italian, spanish; } videos[] = {
@@ -5528,26 +5530,38 @@ static void video_subtitles(uint32_t video, int next)
         {"\\tyrannus", 11316, 11317, 11318, 11319, 11320}, {"\\end.", 11298, 11299, 11300, 11301, 11302},
     };
     const int language = video_settings_language();
-    static uint32_t frames, last;
+    static uint32_t frames, last, told;
+    static char playing[256];
+    static int trace = -1;
     const char *file = (const char *)((uintptr_t)(video + 0x1Cu) + g_xbox_mem_offset);
     uint32_t now = video_settings_ticks(), i, recording = 0;
     SubtitleLine line;
     char name[256];
-    if (now - last > 1000u) frames = 0;                     /* another one */
-    last = now;
-    frames += next != 0;
-    if (!video_settings_subtitles()) return;
     for (i = 0; i + 1 < sizeof name && file[i]; i++) name[i] = file[i] >= 'A' && file[i] <= 'Z' ? file[i] + 32 : file[i];
     name[i] = 0;
+    if (now - last > 1000u || strcmp(name, playing)) {      /* another one */
+        if (trace < 0) trace = getenv("RECOMP_VOICE_TRACE") != NULL;
+        if (trace) fprintf(stderr, "[VOICE] t %u video %s, after %u frames of the last\n", now, name, frames);
+        strcpy(playing, name);
+        frames = told = 0;
+    }
+    last = now;
+    frames += next != 0;
+    if (TUROK_MEM32(video + 0x138u)) playing[0] = 0;        /* over: the next is another, the same file's too */
+    if (!video_settings_subtitles()) return;
     for (i = 0; i < sizeof videos / sizeof *videos; i++)
         if (strstr(name, videos[i].name))
             recording = language == 3 ? videos[i].french : language == 4 ? videos[i].german :
                         language == 6 ? videos[i].spanish : language == 7 ? videos[i].italian : videos[i].english;
     s_movie = 1;
     s_movie_at = now;
-    overlay_subtitles(recording && !TUROK_MEM32(video + 0x138u) &&
-                              subtitles_line(recording, (uint32_t)((uint64_t)frames * 1000u / 30u), 0, &line)
-                          ? (uint32_t)subtitles_build(&line, 1, nv2a_gpu_presented_aspect(), 1, s_subtitles) : 0);
+    i = recording && !TUROK_MEM32(video + 0x138u) &&
+        subtitles_line(recording, (uint32_t)((uint64_t)frames * 1000u / 30u), 0, &line);
+    if (trace > 0 && i && told != (uint32_t)(uintptr_t)line.text) {
+        told = (uint32_t)(uintptr_t)line.text;
+        fprintf(stderr, "[VOICE] t %u frame %u: %s\n", now, frames, line.text);
+    }
+    overlay_subtitles(i ? (uint32_t)subtitles_build(&line, 1, nv2a_gpu_presented_aspect(), 1, s_subtitles) : 0);
 }
 
 /* ── The weapon wheel (PC Settings, off by default; issue #45) ────
