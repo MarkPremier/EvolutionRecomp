@@ -255,10 +255,10 @@ static const VideoSetting k_settings[SETTING_COUNT] = {
     /* On Sound Options, under Audio out. */
     {"audio_resampling", "resampling", k_resamplings, COUNT(k_resamplings), 0},
     {"skip_intro", "skip intro", k_switches, COUNT(k_switches), 0},
-    /* The front end's menus at 4:3, as the console's, or before a stage as wide
-     * as the screen, built at the next start ("The menus' stage"; issue #38). On
-     * Game Options, at the end (add_game_rows). */
-    {"menus", "menus", k_cutscenes, COUNT(k_cutscenes), 0},
+    /* The front end's menus at 4:3, as the console's, or (the default) before a
+     * stage as wide as the screen, built at the next start ("The menus' stage";
+     * issue #38). On Game Options, at the end (add_game_rows). */
+    {"menus", "menus", k_cutscenes, COUNT(k_cutscenes), 1},
     /* Video Options' first row (video_row_setting); applies at the next start. */
     {"renderer", "renderer", k_renderers, COUNT(k_renderers), DEFAULT_RENDERER},
     /* On Video Options, under Heat haze (video_row_setting). Fixed: what is in
@@ -741,7 +741,7 @@ static void tree_build(PatchFile *files, size_t count, Buffer *out)
 typedef struct Node Node;
 struct Node {
     uint8_t kind, flags, level;
-    char name[24];
+    char name[32];              /* the levels' longest is 24 letters */
     uint8_t *value;             /* a value's bytes, or a kind-2 node's text (no NUL) */
     uint32_t value_size;
     uint16_t stored_count;      /* a plain value's child count, kept as read */
@@ -2874,6 +2874,76 @@ static int edit_texts(Trees *trees, PatchFile *out, int room)
     return used;
 }
 
+/* ── Lines the scenes cut short (issue #54) ───────────────────────
+ *
+ * A cutscene is a list of events, each with its second (ED). Two on the disc,
+ * the Xbox's and the PC's alike, go on to the next line on the same sound
+ * channel in the middle of one, which stops it: Chapter 5's sergeant starts
+ * on what happens to soldiers who sound false alarms four seconds into his
+ * eight, and the Wise Father, whose line has a stop of its own, never says
+ * that the guards are about to change. Two more are cut in dubs longer than the
+ * English: the stealth level's first alarm (German by 0.8 s, Spanish 0.3) and
+ * a rider's before Dark Jungle's graveyard (German, 0.5). Here what follows
+ * such a line waits for its end, in the slowest of the five languages, with
+ * what is left of the scene: skipping it is a list apart. The other lines with
+ * a stop in them (3600, 3627, 3639, 3745) are trimmed between two sentences,
+ * and what comes next counts on it: they stay.
+ * RECOMP_FULL_LINES=0 leaves the scenes as they are. */
+static const struct SceneShift {
+    const char *line;           /* the list is the one that plays this sound */
+    const char *only;           /* this sound's event, or every one but sounds */
+    float from, add;            /* those from this second on, by so many */
+} k_scene_shifts[] = {
+    {"S=4355", "S=4340", 9.0f, 4.75f},      /* 8.6 s, from 5 on */
+    {"S=4355", "S=4346", 14.5f, 3.5f},      /* 4.1 s */
+    {"S=4355", "S=4329", 22.5f, 2.0f},      /* 5.5 s; then Tal'Set's, */
+    {"S=4355", NULL, 21.5f, 2.0f},          /* once the scene is over */
+    {"S=4400", "S=4400", 7.0f, 5.0f},       /* 9.6 s, from 2.5 on: its stop, */
+    {"S=4400", "S=4401", 7.5f, 5.0f},       /* and all after it */
+    {"S=4400", "S=4402", 12.0f, 5.0f},
+    {"S=4400", "S=4384", 19.75f, 5.0f},
+    {"S=4400", NULL, 7.0f, 5.0f},
+    {"S=3001", "S=3004", 4.0f, 1.1f},       /* 4.75 s; four loudspeakers */
+    {"S=3424", "S=3425", 26.0f, 0.6f},      /* 4.45 s, from 22 on */
+};
+static const char *const k_scene_files[] = {
+    "data\\levels\\pod-06-rescue-war-plans\\rwp1b\\rwp1b.ati",
+    "data\\levels\\pod-06-rescue-war-plans\\rwp6\\rwp6.ati",
+    "data\\levels\\pod-05-stealth-entrance\\stealthpart3\\stealthpart3.ati",
+    "data\\levels\\pod-07-dark-jungle\\darkjungle_5\\darkjungle_5.ati",
+};
+
+/* How many events of `node`'s lists moved. */
+static int shift_scene(Node *node)
+{
+    int moved = 0, k;
+    uint32_t i, j;
+    for (i = 0; i < node->count; i++) moved += shift_scene(node->children[i]);
+    for (k = 0; k < COUNT(k_scene_shifts); k++) {
+        const struct SceneShift *shift = &k_scene_shifts[k];
+        for (i = 0; i < node->count && !is_text(child(node->children[i], "SOUNDFILE"), shift->line); i++) {}
+        if (i == node->count) continue;
+        for (j = 0; j < node->count; j++) {
+            Node *event = node->children[j], *sound = child(event, "SOUNDFILE"), *at = child(event, "ED");
+            float second;
+            if (strcmp(event->name, "EVENT") || !at || at->value_size != 4) continue;
+            if (shift->only ? !is_text(sound, shift->only) : sound != NULL) continue;
+            memcpy(&second, at->value, 4);
+            if (second < shift->from) continue;
+            second += shift->add;
+            memcpy(at->value, &second, 4);
+            moved++;
+        }
+    }
+    return moved;
+}
+
+static int full_lines(Node *level, const char *unused)
+{
+    (void)unused;
+    return shift_scene(level) > 0;
+}
+
 static int write_patch(const char *game_dir)
 {
     /* Per menu: its Options screen, the video page and its .atr, the
@@ -2883,7 +2953,7 @@ static int write_patch(const char *game_dir)
            SOUND_OPTIONS, PAUSE_SOUND_OPTIONS, GAME_OPTIONS, PAUSE_GAME_OPTIONS, BOOT_SCREEN, SPACE_CHECK_SCREEN,
            CONTROL_HISTORY, PC_CONTROLS_HISTORY, GAME_TEXT, CONTROL_SCREENS,
            MOVIE_SCREENS = CONTROL_SCREENS + 4, LANGUAGE_TEXT = MOVIE_SCREENS + COUNT(k_movie_screens), EDITED_TEXT = LANGUAGE_TEXT + 2 * COUNT(k_text_languages),
-           FILE_COUNT = EDITED_TEXT + TEXT_EDIT_FILES + 3 };
+           FILE_COUNT = EDITED_TEXT + TEXT_EDIT_FILES + COUNT(k_scene_files) + 3 };
     PatchFile files[FILE_COUNT];
     size_t options_text_size, game_text_size, used = EDITED_TEXT;
     Trees trees;
@@ -3033,6 +3103,8 @@ static int write_patch(const char *game_dir)
             buffer_put(&out->data, from_text->data.data + base, from_text->data.size - base);
         }
     used += edit_texts(&trees, &files[EDITED_TEXT], TEXT_EDIT_FILES);
+    for (i = 0; i < COUNT(k_scene_files) && !(getenv("RECOMP_FULL_LINES") && *getenv("RECOMP_FULL_LINES") == '0'); i++)
+        if (patch_screen(&trees, k_scene_files[i], k_scene_files[i], &files[used], full_lines, NULL)) used++;
     {
         const char *splash = SCREENS "splashsequence\\splashsequence.ati", *background = STAGE ".ati";
         PatchFile *model = &files[used];

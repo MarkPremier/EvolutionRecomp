@@ -39,7 +39,10 @@ def generated_fixture(generated, signatures, tag, icall_body="(g_esp = (saved))"
 '''
         integration = integration.replace("#define RECOMP_ICALL_SAFE_AT(va, saved, site) (g_esp = (saved))",
                                           "#define RECOMP_ICALL_SAFE_AT(va, saved, site) " + icall_body)
-        integration += "".join(function(lifted, signature) for signature in signatures)
+        # A function tools/find_lifts.py has listed since is generated as sub_X_gen.
+        for signature in signatures:
+            made = signature if signature + "\n" in lifted else signature.replace("(void)", "_gen(void)")
+            integration += function(lifted, made).replace(made, signature)
         integration += '\n#pragma warning(pop)\n#undef eax\n#undef ecx\n#undef edx\n#undef esp\n#undef ebx\n#undef esi\n#undef edi\n'
     return integration
 
@@ -72,6 +75,10 @@ def game_functions(root, output):
         settings[settings.index("static int s_flying_level;"):settings.index("/* Keep weapons: the weapons you own")] +
         settings[settings.index("static void apply_dlaa_scene("):settings.index("/* ── Menu pointer")],
         encoding="utf-8")
+    (output / "scene_lines_under_test.inc").write_text(
+        settings[settings.index("typedef struct Buffer {"):settings.index("static void buffer_text(")] +
+        settings[settings.index("typedef struct Node Node;"):settings.index("static void set_text(")] +
+        settings[settings.index("/* ── Lines the scenes cut short"):settings.index("static int write_patch(")], encoding="utf-8")
     (output / "weapon_wheel.h").write_text((root / "src/weapon_wheel.h").read_text(encoding="utf-8"), encoding="utf-8")
     (output / "weapon_wheel_under_test.inc").write_text(
         (root / "src/weapon_wheel.c").read_text(encoding="utf-8"), encoding="utf-8")
@@ -218,6 +225,7 @@ def main():
         ("game_fixes.c", []),
         ("footsteps.c", []),
         ("sound_fades.c", []),
+        ("scene_lines.c", []),
         ("sound_registers.c", []),
         ("native_input.c", []),
         ("game_files.c", ["user32.lib", "gdi32.lib"]),

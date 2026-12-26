@@ -47,6 +47,9 @@ int main(void)
     assert(SET_SUBTITLES >= SETTINGS_ROWS_END && strlen(k_settings[SET_SUBTITLES].label) <= 15);
     assert(in_game_text(SET_SUBTITLES) &&
            text_label(SET_SUBTITLES) == text_label(SET_WEAPON_WHEEL) + 1 + k_settings[SET_WEAPON_WHEEL].count);
+    /* Menus (issue #38): as wide as the screen by default. */
+    assert(k_settings[SET_MENUS].count == 2 && k_settings[SET_MENUS].fallback == 1);
+    assert(value_index(SET_MENUS, "original") == 0 && value_index(SET_MENUS, "Wide") == 1);
     /* Dialogue (issue #39): the console's by default, Sound Options' last. */
     assert(k_settings[SET_DIALOGUE].count == 2 && k_settings[SET_DIALOGUE].fallback == 0 && SET_DIALOGUE >= SETTINGS_ROWS_END);
     assert(strlen(k_settings[SET_DIALOGUE].label) <= 15 && in_game_text(SET_DIALOGUE));
