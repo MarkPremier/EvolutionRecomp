@@ -24,6 +24,7 @@ float video_settings_draw_distance(void) { return 1.0f; }
 void video_settings_level(const char *path) { (void)path; }
 int video_settings_indoor_level(void) { return 0; }
 int video_settings_keep_decals(void) { return 0; }
+int video_settings_keep_bodies(void) { return 0; }
 float video_settings_wide_factor(void) { return 1.0f; }
 
 void video_settings_mouse_look(void) {}

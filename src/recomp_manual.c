@@ -991,8 +991,8 @@ void sub_001267D0(void)   /* turret fire toss (this-call, ret; 1 = fired) */
  * loads. Its eighth value is the particle's life in seconds -- 3 to 20 for
  * these -- which the parser stores through sub_000AF2A0 (+0x7C). The
  * definitions whose texture or mesh is a splat, a bullet hole, a scorch or
- * a gore piece get a minute instead, except in the flying levels
- * (video_settings_keep_decals). Effect parts with attached emitters retain
+ * a gore piece get a minute instead, or ten (Video Options, Keep decals),
+ * except in the flying levels (video_settings_keep_decals). Effect parts with attached emitters retain
  * their own life, even if their parent definition uses a decal texture (as
  * several steam effects do). Every such definition is remembered with its
  * own life, so the rule re-applies when it changes (keep_decals_frame);
@@ -1003,7 +1003,9 @@ extern void sub_000AF2A0_gen(void);
 extern void sub_000AF9A0_gen(void);
 extern int video_settings_keep_decals(void);
 
-#define KEEP_DECAL_SECONDS 60.0f
+#define KEEP_DECAL_SECONDS 60.0f        /* Keep decals 1 (1 min) */
+#define KEEP_DECAL_LONG    600.0f       /* and 2 (10 min) */
+static float keep_decal_seconds(int keep) { return keep == 2 ? KEEP_DECAL_LONG : KEEP_DECAL_SECONDS; }
 #define KEEP_DECAL_DEFS 1024
 static int s_partdef_keepsake;   /* the PARTDEF being parsed is a decal or gib */
 static struct { uint32_t def; float own, set; int emitter_parent; } s_keep_defs[KEEP_DECAL_DEFS];
@@ -1086,10 +1088,11 @@ void sub_000AF2A0(void)
         }
     if (s_partdef_keepsake) {
         float own = fabsf(guest_float(g_esp + 4)), set = own;
+        int keep = video_settings_keep_decals();
         i = s_keep_count;
-        if (i < KEEP_DECAL_DEFS && video_settings_keep_decals() && own < KEEP_DECAL_SECONDS) {
+        if (i < KEEP_DECAL_DEFS && keep && own < keep_decal_seconds(keep)) {
             uint32_t bits;
-            set = KEEP_DECAL_SECONDS;
+            set = keep_decal_seconds(keep);
             memcpy(&bits, &set, 4);
             TUROK_MEM32(g_esp + 4) = bits;
         }
@@ -1143,8 +1146,8 @@ static void keep_decals_frame(void)
         float now = guest_float(s_keep_defs[i].def + 0x7Cu), want;
         uint32_t bits;
         if (now != s_keep_defs[i].set) continue;
-        want = keep && !s_keep_defs[i].emitter_parent && s_keep_defs[i].own < KEEP_DECAL_SECONDS
-            ? KEEP_DECAL_SECONDS : s_keep_defs[i].own;
+        want = keep && !s_keep_defs[i].emitter_parent && s_keep_defs[i].own < keep_decal_seconds(keep)
+            ? keep_decal_seconds(keep) : s_keep_defs[i].own;
         memcpy(&bits, &want, 4);
         TUROK_MEM32(s_keep_defs[i].def + 0x7Cu) = bits;
         s_keep_defs[i].set = want;
@@ -2041,6 +2044,33 @@ void sub_000B9700(void)
     }
 }
 
+/* ── Bodies that stay (Video Options, Keep bodies; bodies.c) ─────── */
+#include "bodies.h"
+extern void sub_0013D000_gen(void);
+
+void sub_0013D000(void)
+{
+    bodies_update();
+}
+
+/* An AI actor's Reset, and any actor's Destroy (both this-call, no arguments). */
+extern void sub_0013FDC0_gen(void);
+extern void sub_00044BA0_gen(void);
+
+void sub_0013FDC0(void)
+{
+    uint32_t self = g_ecx;
+    bodies_returned(self);
+    g_ecx = self;
+    sub_0013FDC0_gen();
+}
+
+void sub_00044BA0(void)
+{
+    bodies_deleted(g_ecx);
+    sub_00044BA0_gen();
+}
+
 /* ── Corpse trace (RECOMP_CORPSE_TRACE=1) ──────────────────────
  *
  * Finding what makes bodies vanish: when each actor first runs the Dead
@@ -2145,7 +2175,7 @@ void sub_00136030(void)
  * sub_001354C0, 0x8B0) record them, and once a frame (sub_00104600) every
  * word that has changed at most four times is reported -- flags and states,
  * not positions or timers. */
-#define WATCH_ACTORS 96
+#define WATCH_ACTORS 256
 #define WATCH_WORDS  (0x8B0 / 4)
 static struct {
     uint32_t actor, words;
@@ -2157,6 +2187,9 @@ static struct {
 extern void sub_0012F130_gen(void);
 extern void sub_001354C0_gen(void);
 extern void sub_00104600_gen(void);
+extern void sub_000A0A00(void);     /* a damage record: (amount, by) */
+extern void sub_001356D0(void);     /* HumanAI's and AnimalAI's TakeDamage(record, flag) */
+extern void sub_0013C600(void);
 
 static void watch_actor(uint32_t actor, uint32_t bytes)
 {
@@ -2173,14 +2206,27 @@ static void watch_actor(uint32_t actor, uint32_t bytes)
     }
 }
 
+static int debug_kill(void)
+{
+    static int kill = -1;
+    if (kill < 0) kill = getenv("RECOMP_DEBUG_KILL") ? atoi(getenv("RECOMP_DEBUG_KILL")) : 0;
+    return kill;
+}
+
+/* RECOMP_DEBUG_KILL=<s>,<units>: how near, 14 by default. */
+static float debug_kill_reach(void)
+{
+    const char *value = getenv("RECOMP_DEBUG_KILL"), *comma = value ? strchr(value, ',') : NULL;
+    return comma ? (float)atof(comma + 1) : 14.0f;
+}
+
 static clock_t s_level_start;   /* RECOMP_DEBUG_KILL's clock: the last level load */
-static int s_level_killed;
 
 void corpse_watch_reset(void)
 {
     memset(s_watch, 0, sizeof s_watch);
+    bodies_reset();
     s_level_start = clock();
-    s_level_killed = 0;
 }
 
 static void unwatch_actor(uint32_t actor)
@@ -2194,14 +2240,14 @@ void sub_0012F130(void)
 {
     uint32_t self = g_ecx;
     sub_0012F130_gen();
-    if (corpse_trace()) watch_actor(self, 0x7CC);
+    if (corpse_trace() || debug_kill()) watch_actor(self, 0x7CC);
 }
 
 void sub_001354C0(void)
 {
     uint32_t self = g_ecx;
     sub_001354C0_gen();
-    if (corpse_trace()) watch_actor(self, 0x8B0);
+    if (corpse_trace() || debug_kill()) watch_actor(self, 0x8B0);
 }
 
 static int watched(uint32_t actor)
@@ -2223,10 +2269,12 @@ void sub_00040DB0(void)
                 g_ecx, guest_float(g_esp + 4));
         corpse_callers();
     }
+    if (bodies_hold_alpha()) { g_esp += 8u; return; }   /* ret 4 */
     sub_00040DB0_gen();
 }
 
 static void hurt_frame(void);   /* RECOMP_FALL_TRACE, below */
+static float frame_seconds(void);   /* the game's frame time, below */
 static void put_guest_float(uint32_t va, float value);   /* below */
 extern float video_settings_look_limit(void);
 
@@ -2234,9 +2282,11 @@ extern void shadow_level_frame(uint32_t level);   /* shadow_level.h */
 
 void sub_00104600(void)
 {
+    uint32_t level = g_ecx;
     s_particle_frame++;
-    shadow_level_frame(g_ecx);
+    shadow_level_frame(level);
     sub_00104600_gen();
+    bodies_frame(level, frame_seconds());
     keep_decals_frame();
     hurt_frame();
     /* Look limit (PC Settings): the game's pitch limit, [0x221420] (70
@@ -2247,25 +2297,42 @@ void sub_00104600(void)
         float limit = video_settings_look_limit();
         if (guest_float(0x00221420u) != limit) put_guest_float(0x00221420u, limit);
     }
-    /* RECOMP_DEBUG_KILL=<s>: that long after a level's actors were made,
-     * every watched AnimalAI's health (+0x1D0, a float) is set to 0 once --
-     * a dinosaur to watch die without a fight. */
-    {
-        static int kill = -1;
-        if (kill < 0) kill = getenv("RECOMP_DEBUG_KILL") ? atoi(getenv("RECOMP_DEBUG_KILL")) : 0;
-        if (kill > 0) {
-            unsigned i;
-            uint32_t zero = 0;
-            if (s_level_start && !s_level_killed && clock() - s_level_start > kill * CLOCKS_PER_SEC) {
-                s_level_killed = 1;
-                for (i = 0; i < WATCH_ACTORS; i++)
-                    if (s_watch[i].actor && s_watch[i].words == 0x7CC / 4) {
-                        fprintf(stderr, "[CORPSE] %.2f s debug kill %08X (health %.1f)\n",
-                                (double)clock() / CLOCKS_PER_SEC, s_watch[i].actor,
-                                guest_float(s_watch[i].actor + 0x1D0u));
-                        TUROK_MEM32(s_watch[i].actor + 0x1D0u) = zero;
-                    }
-            }
+    /* RECOMP_DEBUG_KILL=<s>[,<units>]: from that long after a level's load, once a
+     * second, every AnimalAI and HumanAI near the player (14 units) and four
+     * seconds old takes
+     * its health in damage (TakeDamage, +0xE0; much more blows it apart) --
+     * enemies to watch die without a fight. */
+    if (debug_kill() > 0 && s_level_start && clock() - s_level_start > debug_kill() * CLOCKS_PER_SEC) {
+        uint32_t player = TUROK_MEM32(0x00257E90u);
+        float reach = debug_kill_reach();
+        unsigned i;
+        s_level_start = clock() - (debug_kill() - 1) * CLOCKS_PER_SEC;
+        for (i = 0; player && i < WATCH_ACTORS; i++) {
+            uint32_t actor = s_watch[i].actor, health, damage, esp = g_esp;
+            float x, y, z;
+            if (!actor || TUROK_MEM32(actor + 0x48u) != TUROK_MEM32(player + 0x48u) ||
+                    clock() - s_watch[i].born < 4 * CLOCKS_PER_SEC) continue;
+            health = TUROK_MEM32(actor + 0x1E8u);
+            x = guest_float(actor + 0x38u) - guest_float(player + 0x38u);
+            y = guest_float(actor + 0x3Cu) - guest_float(player + 0x3Cu);
+            z = guest_float(actor + 0x40u) - guest_float(player + 0x40u);
+            if (!health || guest_float(health) <= 0.0f || x * x + y * y + z * z > reach * reach) continue;
+            fprintf(stderr, "[CORPSE] %.2f s debug kill %08X (health %.1f)\n", (double)clock() / CLOCKS_PER_SEC,
+                    actor, guest_float(health));
+            damage = g_esp -= 0x14u;
+            g_ecx = damage;
+            TUROK_MEM32(g_esp -= 4u) = 0;
+            TUROK_MEM32(g_esp -= 4u) = TUROK_MEM32(health);
+            TUROK_MEM32(g_esp -= 4u) = 0;
+            sub_000A0A00();
+            TUROK_MEM32(damage + 4u) = 1;
+            g_ecx = actor;
+            TUROK_MEM32(g_esp -= 4u) = 1;
+            TUROK_MEM32(g_esp -= 4u) = damage;
+            TUROK_MEM32(g_esp -= 4u) = 0;
+            if (TUROK_MEM32(TUROK_MEM32(actor) + 0xE0u) == 0x001356D0u) sub_001356D0();
+            else sub_0013C600();
+            g_esp = esp;
         }
     }
     if (corpse_trace()) {
@@ -3437,6 +3504,8 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 
     if (xbox_va == 0x0003B210u) return sound_reach_sub_0003B210;
     if (xbox_va == 0x0004E1A0u) return video_settings_draw_menu_widget;
+    if (xbox_va == 0x0015F0A0u) return bodies_damage;
+    if (xbox_va == 0x00133B00u) return bodies_twitch_joint;
     return (recomp_func_t)0;
 }
 

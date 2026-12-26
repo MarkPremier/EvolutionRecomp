@@ -91,7 +91,8 @@ enum { SET_RESOLUTION, SET_ASPECT, SET_CUTSCENES, SET_DISPLAY, SET_VSYNC, SET_FR
        SET_MOUSE_LOOK, SET_MOUSE_SPEED, SET_FLIGHT_MOUSE, SET_FLIGHT_SPEED, SET_FLIGHT_INVERT,
        SET_CONTROLLER_AIM, SET_LADDER_FREELOOK, SET_LOOK_LIMIT, SET_CLUB_HOLD, SET_KEEP_WEAPONS,
        SET_WEAPON_WHEEL, SET_FALL_DAMAGE, SET_CROSSHAIR, SET_CROSSHAIR_SIZE, SET_AUDIO_OUTPUT, SET_RESAMPLING, SET_SKIP_INTRO,
-       SET_MENUS, SET_RENDERER, SET_EFFECT_ORDER, SET_SUBTITLES, SET_DIALOGUE, SETTING_COUNT };
+       SET_MENUS, SET_RENDERER, SET_EFFECT_ORDER, SET_SUBTITLES, SET_DIALOGUE,
+       SET_KEEP_BODIES, SET_KEEP_DECALS, SETTING_COUNT };
 /* PC Settings' rows end here; Fall damage, the crosshair, Skip intro and Menus are
  * on Game Options (add_game_rows), Audio out, Resampling, Subtitles and
  * Dialogue on Sound Options (add_audio_rows). */
@@ -207,6 +208,7 @@ static const char *const k_resamplings[] = {"standard", "high"};
 static const char *const k_audio_outputs[] = {"auto", "stereo", "5.1", "7.1", "mono"};
 static const char *const k_speeds[] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "10"};
 static const char *const k_effect_orders[] = {"original", "fixed"};
+static const char *const k_decal_lives[] = {"original", "1 min", "10 min"};
 static const char *const k_dialogues[] = {"original", "centre"};
 #define COUNT(array) ((int)(sizeof array / sizeof *array))
 
@@ -271,6 +273,10 @@ static const VideoSetting k_settings[SETTING_COUNT] = {
     /* The last of Sound Options (issue #39): the story's lines from the
      * centre (recomp_manual.c, "The voices' marks"). */
     {"dialogue", "dialogue", k_dialogues, COUNT(k_dialogues), 0},
+    /* On Video Options, under Effect order: the dead stay where they fell
+     * (bodies.c), and how long blood, bullet holes, scorch marks and gibs last. */
+    {"keep_bodies", "keep bodies", k_switches, COUNT(k_switches), 0},
+    {"keep_decals", "keep decals", k_decal_lives, COUNT(k_decal_lives), 1},
 };
 
 static int s_values[SETTING_COUNT];
@@ -446,6 +452,10 @@ static int value_index(int setting, const char *text)
     if (setting == SET_SHADOWS && text) {    /* to v0.7.54, Enhanced+ apart from Enhanced */
         if (!_stricmp(text, "xbox")) return 0;
         if (!_stricmp(text, "enhanced+")) return 1;
+    }
+    if (setting == SET_KEEP_DECALS && text) {   /* its first version's off and on: ten minutes */
+        if (!_stricmp(text, "off")) return 0;
+        if (!_stricmp(text, "on")) return 2;
     }
     if (setting == SET_LIGHTING && text) {   /* Beta v0.7.42's values */
         if (!_stricmp(text, "original")) return 0;
@@ -1024,7 +1034,9 @@ static int values_of(int setting)
 #define GAME_TEXT_WEAPON_WHEEL (GAME_TEXT_EFFECT_ORDER + 1 + COUNT(k_effect_orders))
 #define GAME_TEXT_SUBTITLES (GAME_TEXT_WEAPON_WHEEL + 1 + COUNT(k_switches))
 #define GAME_TEXT_DIALOGUE (GAME_TEXT_SUBTITLES + 1 + COUNT(k_subtitle_names))
-#define GAME_TEXT_RESTART (GAME_TEXT_DIALOGUE + 1 + COUNT(k_dialogues))   /* Video Options' note */
+#define GAME_TEXT_KEEP_BODIES (GAME_TEXT_DIALOGUE + 1 + COUNT(k_dialogues))
+#define GAME_TEXT_KEEP_DECALS (GAME_TEXT_KEEP_BODIES + 1 + COUNT(k_switches))
+#define GAME_TEXT_RESTART (GAME_TEXT_KEEP_DECALS + 1 + COUNT(k_decal_lives))   /* Video Options' note */
 #define GAME_TEXT_BLANK (GAME_TEXT_RESTART + 1)                             /* (and the note when not shown) */
 #define GAME_TEXT_WHEEL_KEY (GAME_TEXT_BLANK + 1)                           /* PC Controls' last row's label */
 
@@ -1038,7 +1050,7 @@ static int in_game_text(int setting)
            setting == SET_FALL_DAMAGE || setting == SET_CROSSHAIR || setting == SET_CROSSHAIR_SIZE ||
            setting == SET_SKIP_INTRO || setting == SET_MENUS || setting == SET_RENDERER ||
            setting == SET_EFFECT_ORDER || setting == SET_WEAPON_WHEEL || setting == SET_SUBTITLES ||
-           setting == SET_DIALOGUE;
+           setting == SET_DIALOGUE || setting == SET_KEEP_BODIES || setting == SET_KEEP_DECALS;
 }
 
 static int text_label(int setting)
@@ -1069,6 +1081,8 @@ static int text_label(int setting)
     if (setting == SET_WEAPON_WHEEL) return GAME_TEXT_WEAPON_WHEEL;
     if (setting == SET_SUBTITLES) return GAME_TEXT_SUBTITLES;
     if (setting == SET_DIALOGUE) return GAME_TEXT_DIALOGUE;
+    if (setting == SET_KEEP_BODIES) return GAME_TEXT_KEEP_BODIES;
+    if (setting == SET_KEEP_DECALS) return GAME_TEXT_KEEP_DECALS;
     for (s = 0; s < setting; s++)
         if (!in_game_text(s)) key += 1 + (values_of(s) == s ? k_settings[s].count : 0);
     return key;
@@ -1317,9 +1331,9 @@ typedef struct PageRow {
 #define VIDEO_STEP  2.1f
 #define VIDEO_SHOWN 12
 #ifdef _WIN32
-#define VIDEO_ROWS  (SET_MOUSE_LOOK + 2)
+#define VIDEO_ROWS  (SET_MOUSE_LOOK + 4)
 #else
-#define VIDEO_ROWS  (SET_MOUSE_LOOK + 1)   /* no Renderer: Vulkan alone */
+#define VIDEO_ROWS  (SET_MOUSE_LOOK + 3)   /* no Renderer: Vulkan alone */
 #endif
 /* Video Options' rows top to bottom, in groups: the screen, the picture, the
  * world and the interface (Video.hst's items are in the order they were
@@ -1328,6 +1342,7 @@ static const uint8_t k_video_order[] = {
     SET_RENDERER, SET_RESOLUTION, SET_ASPECT, SET_DISPLAY, SET_VSYNC, SET_FRAMES,
     SET_ANISOTROPY, SET_MSAA, SET_FOLIAGE_AA, SET_TAA, SET_SCENE_WIDTH,
     SET_DRAW_DISTANCE, SET_LOD_RANGE, SET_SHADOWS, SET_LIGHTING, SET_HEAT_HAZE, SET_EFFECT_ORDER,
+    SET_KEEP_BODIES, SET_KEEP_DECALS,
     SET_CUTSCENES, SET_ICONS,
 };
 static int video_row_setting(int row)
@@ -3874,6 +3889,8 @@ static void apply_setting(int setting)
     case SET_SKIP_INTRO:             /* read when building the startup screens */
     case SET_RENDERER:               /* read at start-up */
     case SET_EFFECT_ORDER:           /* read each frame */
+    case SET_KEEP_BODIES:
+    case SET_KEEP_DECALS:
     case SET_SUBTITLES:
     case SET_DIALOGUE:               /* read each frame */
     case SET_AUDIO_OUTPUT: break;
@@ -4058,16 +4075,17 @@ float video_settings_take_mouse_turn(int axis)
 /* Draw distance: how much further than the game's own distances (A_NDD
  * where an actor starts to fade, A_MDD where it is gone: grass and plants
  * have 15 to 25) actors with one are drawn. */
-/* Decals -- blood splats, bullet holes, scorch marks and gibs -- last a
- * minute instead of the game's 3 to 20 seconds, from the next level load
+/* Keep decals: blood splats, bullet holes, scorch marks and gibs last a
+ * minute, or ten, instead of the game's 3 to 20 seconds
  * (recomp_manual.c, sub_000B0110). Not in the flying levels (the
  * pod-02/09/13/17 "flight" chapters): there what is shot down falls out of
  * sight, and its gibs, kept, only crowd the particles the fighting needs.
  *
- * (The "Keep bodies" option, which held the dead where they fell, and with
- * it "Keep decals", were removed: too much of the game waits on bodies
- * being removed -- the stealth level's alarms, generators that open doors
- * once their spawns are gone -- and kept bodies softlocked it.) */
+ * Keep bodies: the dead stay where they fell (bodies.c). The game still
+ * removes the enemy itself on time, as much of it waits for that -- the
+ * stealth level's alarms, generators that open doors once their spawns are
+ * gone. (An earlier option held the enemy, which softlocked it.) Not in the
+ * flying levels either. */
 static int s_flying_level;
 /* Indoors (the base interiors of pod 06, Sleg City's pods 10-12): a room
  * under a roof is all in shadow, so the shadow map's edge beside the player
@@ -4109,7 +4127,14 @@ int video_settings_enhanced_shadows(void)
 
 int video_settings_keep_decals(void)
 {
-    return !s_flying_level;
+    return s_flying_level ? 0 : s_values[SET_KEEP_DECALS];
+}
+
+int video_settings_keep_bodies(void)
+{
+    static int forced = -2;     /* RECOMP_KEEP_BODIES=0 or 1 */
+    if (forced == -2) forced = getenv("RECOMP_KEEP_BODIES") ? atoi(getenv("RECOMP_KEEP_BODIES")) : -1;
+    return (forced >= 0 ? forced : s_values[SET_KEEP_BODIES]) && !s_flying_level;
 }
 
 /* Keep weapons: the weapons you own stay yours from level to level

@@ -19,6 +19,8 @@ static unsigned killed;
 static void video_settings_draw_menu_widget(void) {}
 static void sound_reach_sub_0003B210(void) {}
 
+void bodies_damage(void) {}  /* bodies.c, not under test here */
+void bodies_twitch_joint(void) {}
 #include "game_overrides_under_test.inc"
 #include "effect_part_generated.inc"
 
@@ -111,6 +113,10 @@ static void test_decals(void)
     assert(guest_float(0x2007C) == 3);
     keep = 1; keep_decals_frame();
     assert(guest_float(0x2007C) == 60);
+    keep = 2; keep_decals_frame();
+    assert(guest_float(0x2007C) == 600);
+    keep = 0; keep_decals_frame();
+    assert(guest_float(0x2007C) == 3);
 
     /* World teardown followed by another object at exactly the same address. */
     keep_decals_reset();

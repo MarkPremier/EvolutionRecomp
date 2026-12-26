@@ -55,7 +55,15 @@ int main(void)
     assert(strlen(k_settings[SET_DIALOGUE].label) <= 15 && in_game_text(SET_DIALOGUE));
     assert(text_label(SET_DIALOGUE) == text_label(SET_SUBTITLES) + 1 + k_settings[SET_SUBTITLES].count);
     assert(value_index(SET_DIALOGUE, "original") == 0 && value_index(SET_DIALOGUE, "Centre") == 1);
-    assert(GAME_TEXT_RESTART == text_label(SET_DIALOGUE) + 1 + k_settings[SET_DIALOGUE].count &&
+    /* Keep bodies: off, as the console's. Keep decals: a minute. */
+    assert(k_settings[SET_KEEP_BODIES].count == 2 && k_settings[SET_KEEP_BODIES].fallback == 0);
+    assert(k_settings[SET_KEEP_DECALS].count == 3 && k_settings[SET_KEEP_DECALS].fallback == 1);
+    assert(value_index(SET_KEEP_DECALS, "original") == 0 && value_index(SET_KEEP_DECALS, "10 Min") == 2);
+    assert(strlen(k_settings[SET_KEEP_BODIES].label) <= 15 && in_game_text(SET_KEEP_BODIES) &&
+           strlen(k_settings[SET_KEEP_DECALS].label) <= 15 && in_game_text(SET_KEEP_DECALS));
+    assert(text_label(SET_KEEP_BODIES) == text_label(SET_DIALOGUE) + 1 + k_settings[SET_DIALOGUE].count &&
+           text_label(SET_KEEP_DECALS) == text_label(SET_KEEP_BODIES) + 1 + k_settings[SET_KEEP_BODIES].count);
+    assert(GAME_TEXT_RESTART == text_label(SET_KEEP_DECALS) + 1 + k_settings[SET_KEEP_DECALS].count &&
            GAME_TEXT_WHEEL_KEY == GAME_TEXT_BLANK + 1 && GAME_TEXT_WHEEL_KEY < 256);
     /* Video Options' rows: Renderer first, then every setting before Mouse look once, Effect order after Heat haze,
      * in four groups. */
@@ -63,7 +71,8 @@ int main(void)
         int row, seen[SETTING_COUNT] = {0};
         for (row = 0; row < VIDEO_ROWS; row++) seen[video_row_setting(row)]++;
         for (row = 0; row < SETTING_COUNT; row++)
-            assert(seen[row] == (row < SET_MOUSE_LOOK || row == SET_RENDERER || row == SET_EFFECT_ORDER));
+            assert(seen[row] == (row < SET_MOUSE_LOOK || row == SET_RENDERER || row == SET_EFFECT_ORDER ||
+                                 row == SET_KEEP_BODIES || row == SET_KEEP_DECALS));
         for (row = 0; video_row_setting(row) != SET_HEAT_HAZE; row++) {}
         assert(video_row_setting(0) == SET_RENDERER && video_row_setting(row + 1) == SET_EFFECT_ORDER);
         for (row = 0, seen[0] = 0; row < VIDEO_ROWS; row++) seen[0] += starts_group(video_row_setting(row));
@@ -103,6 +112,7 @@ int main(void)
     assert(value_index(SET_SHADOWS, "Original") == 0 && value_index(SET_SHADOWS, "xbox") == 0);   /* as saved to v0.7.54 */
     assert(value_index(SET_SHADOWS, "Enhanced") == 1);
     assert(value_index(SET_SHADOWS, "enhanced+") == 1);
+    assert(value_index(SET_KEEP_DECALS, "off") == 0 && value_index(SET_KEEP_DECALS, "on") == 2);
     for (int setting = 0; setting < SETTING_COUNT; setting++) {
         if (!in_game_text(setting)) continue;
         /* Clear of the weapon rows' labels, and every key below 188. */

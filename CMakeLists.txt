@@ -73,6 +73,7 @@ set(GAME_SOURCES
     src/native_d3d.c
     src/vy_watch.c
     src/game_files.c
+    src/bodies.c
     # Add game-specific sources here, e.g.:
     # src/asset_loader.c
     # src/custom_renderer.c

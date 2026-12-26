@@ -638,6 +638,8 @@ effect at once and are kept in `turok_settings.ini` beside the exe:
 | LOD range | original, 2x, 4x, max (original by default: characters and other models switch to their less detailed versions at the game's own distances. 2x and 4x keep the detailed ones twice or four times as far, max at any distance, for a little frame rate: about 8% at max in the Chapter 1 jungle. A model with only one version does not change; issue #34's distant guard was one, its lighting coarse because the game lights per vertex. `RECOMP_LOD_TRACE=1` logs what the two detail choices see) | |
 | Heat haze | off, xbox, enhanced, gamecube (enhanced by default; off removes distortion; xbox keeps the original effect; enhanced refracts the full-resolution scene with filtered offsets and feathered edges; gamecube recreates the GameCube release's haze, see below) | |
 | Effect order | original, fixed (fixed by default: what is in front covers what is behind it. The game draws its lamps after its explosions and its particles after its water, so wall lamps showed through rocket fire, and blood, bullet holes, gibs and dust showed crisp over rivers, waterfalls and mist, as they do on the Xbox. "original" keeps that) | `RECOMP_PARTICLES_LAST` (`0` original, `1` fixed), `RECOMP_SEE_THROUGH_FADE=0` (only the fade behind water off) |
+| Keep bodies | off, on (off by default, as on the Xbox; always off in the flying levels) | `RECOMP_KEEP_BODIES`, `RECOMP_BODIES` (how many, default 40) |
+| Keep decals | original, 1 min, 10 min (1 min by default; the game's own in the flying levels) | |
 | Shadows | original, enhanced (default; sharper, farther, and they stop at floors and walls). Settings saved as xbox or enhanced+ carry over | `RECOMP_SHADOW_LEVEL`, `RECOMP_SHADOW_EXACT`, `RECOMP_SHADOW_SCALE`, `RECOMP_SHADOW_FAR_LIT` override parts |
 | PPL (per-pixel lighting) | off (default), on. The game lights its models per vertex, so on a low-polygon character large areas of the arms and head share a few lighting values, which jump together as it moves or a light comes into range (issue #34). On lights creatures and people per pixel: the GPU runs the game's own lighting program again for each pixel, from the vertices' position and normal, so the lights, falloff and highlights are the game's, only smooth. No measurable cost. The scenery stays per vertex: its lights were placed for that, and per pixel a light's pool ends partway across a wall | `RECOMP_PIXEL_LIGHTING=0/1` overrides |
 
@@ -922,27 +924,43 @@ past the game's square.
   Off-screen pickups and wildlife, and all enemies, retain their original
   update limits. Any other class seen frozen on screen is named once in the
   log (`[UPDATE] drawn but beyond its update distance`).
-- **Decals last longer**: blood splats, bullet holes, scorch marks and gibs
-  last a minute instead of the game's 3 to 20 seconds. They are particles,
+- **Keep decals**: blood splats, bullet holes, scorch marks and gibs
+  last a minute (or ten) instead of the game's 3 to 20 seconds. They are particles,
   each kind a PARTDEF text the particle system parses as a level loads
   (`sub_000B0110`); its eighth value, the life in seconds, is stored by
   `sub_000AF2A0`. Definitions whose texture or mesh is a splat, bullet hole,
   scorch or gore piece get the longer life, except camera-facing (`SCREEN`)
   sprites. A blood spurt from a wound can land standing up and then stays
-  the minute too: its definition is the same as the blood pools'.
+  as long: its definition is the same as the blood pools'.
   `RECOMP_PARTICLE_TRACE=1` lists the definitions. Effect parts with attached emitters keep their original
   lifetime (`sub_000AF9A0`): some steam controllers reuse a bullet-hole
   texture, and extending them made pipe steam accumulate and overlap.
   Explosion fireballs (`1txt_fireB3_.tga`) are not extended: they play their
   texture over their life. In the flying levels (the "flight" chapters, pod
-  02, 09, 13 and 17) decals keep the game's lives. Dead bodies fade and are
-  removed as on the Xbox: an earlier "Keep bodies" option was dropped
-  because too much of the game waits on them being removed -- the stealth
-  level's alarms (`sub_00128380` counts the Slegs left near an alarm box),
-  and generators (the Senate Chambers' roof drop) that open a door only once
-  their spawns are destroyed. `RECOMP_CORPSE_TRACE=1` logs deaths, fades and
-  actor changes; `RECOMP_DEBUG_KILL=<s>` zeroes the dinosaurs' health that
-  long into a level.
+  02, 09, 13 and 17) decals keep the game's lives.
+- **Keep bodies** (`src/bodies.c`): the dead stay where they fell. The game
+  fades a dead enemy (`sub_0013D000`), hides it in the state "Limbo" five
+  seconds after its death and deletes it, and much of it waits for that: the
+  stealth level's alarms (`sub_00128380` counts the Slegs left near an alarm
+  box), and generators, which send the next enemy only once the last is gone
+  (the Senate Chambers' roof drop, whose door opens after 24). An earlier
+  option held the enemy itself and softlocked those. This one lets it go on
+  time, without the fade, and hands its model, in the pose it lies in, with
+  what it wore and held, to a plain actor that nothing counts. 40 stay
+  (`RECOMP_BODIES`); beyond that the oldest fades. Enemies blown apart and
+  those that come back leave none, and the flying levels keep none. What is
+  left counts for nothing in the game, but shots hit it as they hit the
+  dead: it bleeds, a soldier's twitches and loses the arm, leg or head that
+  was hit, and one shot of more than 220 damage blows it apart (as on the
+  Xbox, the rocket launcher's blast leaves the dead alone). Nobody walks
+  into a body and nobody's sight stops at one. A plain actor's model is
+  never posed again, so a twitching body's is, each frame, with what it wears
+  and holds. The game moves a twitch on by one of its 49 steps a frame, the
+  living's too; above 60 fps that is now 60 a second. `RECOMP_KEEP_BODIES=0` or `1`
+  overrides the option, `RECOMP_BODY_TRACE=1` logs each body.
+  `RECOMP_CORPSE_TRACE=1` logs deaths, fades and actor changes;
+  `RECOMP_DEBUG_KILL=<s>[,<units>]` kills the enemies near the player from
+  that long into a level.
 - **Particle limit**: a level's particle manager holds at least
   `RECOMP_PARTICLES` particles (default 4000, 1000 to 20000; the game asks
   for 1000). Before an effect is emitted (`sub_000B9700`) the game drops it
@@ -1035,6 +1053,7 @@ and the pickup checks run the original visibility and update-distance gates.
 | `src/vy_watch.c` | Diagnostic: a CPU data breakpoint on one guest dword of the game thread, recording each writing instruction (resolve with the build's .map) and the values written; under `RECOMP_FALL_TRACE`, `RECOMP_VY_WATCH=1` watches the player's vertical speed, `=y` its height, `=p` its path position, `=g` the gun's sideways offset, reported every quarter second (`RECOMP_BOB_TRACE=1` also logs the walk bob's sideways target, sub_0017F8C0 from 0x149FB5) |
 | `src/native_d3d.c` | The game's Direct3D library as native code: its functions keep the device object and render state where the game has them, and hand each draw to the renderer's thread through the toolkit's `gpu_queue`. Their originals in `src/recomp/gen` are renamed `_gen` when it is generated |
 | `src/shadow_level.c` | The level's floors, walls and ceilings read from the game's memory, for the shadow map (Shadows "enhanced") |
+| `src/bodies.c` | Keep bodies: a dead enemy's model and gear handed to plain actors as the game removes it, what shots do to them, their limit and their fade |
 | `src/shader_seed.c`, `src/shader_seed.inc` | The pixel shaders to compile at a machine's first start |
 | `src/d3d_wait.c` | D3D BlockOnTime's lost wake-up: it patches a software method into the fence slot it waits for and sleeps until the method runs, trusting the slot while DMA GET is 8 KB short of it; the executor left GET unpublished while it took a call to be open, which was most of the time, so the patch could land in a slot already read and the game froze with the GPU idle past the fence. The cause is fixed in the toolkit's walker (a called buffer's JUMP back to its CALL now closes the call, so GET is published through the walk; `RECOMP_PB_JUMP_RETURN=0` undoes it). As a backstop a watcher sets the wait's event once it has lasted 5 ms with the GPU past the time waited for on two looks running (`RECOMP_BLOCK_WATCH=0` turns it off, `RECOMP_BLOCK_WATCH_MS` sets the 5; `RECOMP_BLOCK_WATCH_TEST=<n>` loses every n-th wake-up to exercise it) |
 | `seeds/manual_seeds.json` | Functions only reached through pointers (XPP init) |
