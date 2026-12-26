@@ -6,12 +6,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* How the game holds them (USA build):
  *   level +0x9C   the first of its objects, each linked to the next at +0x14
  *   object +0     0x225808 for one that does not act: the level itself, which
- *                 stands at the origin, and the things placed in it
- *          +0x1E shown, +0x34 bit 0x1000 not drawn, +0x78 -> +4 its model
+ *                 stands at the origin, and the things placed in it;
+ *                 0x214670 a Door: what a level can move -- gates, slabs,
+ *                 lifts and the stone pillars of Through the Jungle
+ *          +0x1E shown, +0x30 bits 0x210000 both set: casts a shadow itself,
+ *          +0x34 bit 0x1000 not drawn, +0x78 -> +4 its model
  *          +0x130 its place in the world (row vectors, translation last)
  *   model  +4 kind (1 plain, 2 jointed), +0x5C its mesh
  *   mesh   +0x10 materials (16 bytes each, the renderer's number at +4),
@@ -139,11 +143,16 @@ static void put_node(uint32_t mesh, uint32_t node, int depth)
 static uint32_t mix(uint32_t hash, uint32_t value) { return (hash ^ value) * 16777619u; }
 
 #define STATIC_OBJECT 0x00225808u
+#define DOOR_OBJECT 0x00214670u
+#define CASTS_SHADOW 0x00210000u     /* as the shadow pass asks (sub_0017E2D0) */
 
 static uint32_t mesh_of(uint32_t object)    /* 0: not a plain shown one */
 {
     uint32_t model = word(word(object + 0x78u) + 4u);
-    if (word(object) != STATIC_OBJECT || !(word(object + 0x1Cu) >> 16 & 0xFFu) || (word(object + 0x34u) & 0x1000u)) return 0;
+    uint32_t kind = word(object);
+    /* A door that casts would end its own shadow at itself. */
+    if (kind != STATIC_OBJECT && (kind != DOOR_OBJECT || (word(object + 0x30u) & CASTS_SHADOW) == CASTS_SHADOW)) return 0;
+    if (!(word(object + 0x1Cu) >> 16 & 0xFFu) || (word(object + 0x34u) & 0x1000u)) return 0;
     return model && word(model + 4u) == 1u ? word(model + 0x5Cu) : 0;
 }
 
@@ -183,6 +192,7 @@ void shadow_level_frame(uint32_t level)
     static uint32_t before, level_before, builds;
     static uint32_t pieces[4096], places[4096];
     static int wanted_before;
+    struct timespec began, done;
     uint32_t object, mesh, hash = 2166136261u, i, n, count = 0;
     const int wanted = nv2a_gpu_shadow_level_wanted();
 
@@ -207,6 +217,7 @@ void shadow_level_frame(uint32_t level)
         hash = mix(mix(mix(hash, object), word(mesh + 0x60u)), place);
     }
     if (hash == before) return;
+    timespec_get(&began, TIME_UTC);
     hash = 2166136261u;                 /* of those with something to them, as from the next frame */
     s_count = s_sections = s_bad = s_seethrough = 0;
     for (n = 0; n < count; n++) {
@@ -229,10 +240,12 @@ void shadow_level_frame(uint32_t level)
             for (k = 0; k < 3; k++) p[k] = x * m[k] + y * m[4 + k] + z * m[8 + k] + m[12 + k];
         }
     }
+    timespec_get(&done, TIME_UTC);
     before = hash;
     s_count -= s_count % 3u;                                              /* out of memory within a triangle */
     if (builds++ < 40u)
-        fprintf(stderr, "[SHADOW] level surfaces: %u pieces, %u sections (%u see-through left out), %u triangles, %u not understood\n",
-                count, s_sections, s_seethrough, s_count / 3u, s_bad);
+        fprintf(stderr, "[SHADOW] level surfaces: %u pieces, %u sections (%u see-through left out), %u triangles, %u not understood, %.1f ms\n",
+                count, s_sections, s_seethrough, s_count / 3u, s_bad,
+                (done.tv_sec - began.tv_sec) * 1e3 + (done.tv_nsec - began.tv_nsec) / 1e6);
     nv2a_gpu_set_shadow_level(s_out, s_count);
 }

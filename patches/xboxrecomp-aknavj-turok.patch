@@ -24570,10 +24570,10 @@ index 0000000..9401d7a
 +}  /* namespace gfx */
 diff --git a/src/kernel/gpu_queue.c b/src/kernel/gpu_queue.c
 new file mode 100644
-index 0000000..5afcc1a
+index 0000000..e3af226
 --- /dev/null
 +++ b/src/kernel/gpu_queue.c
-@@ -0,0 +1,283 @@
+@@ -0,0 +1,293 @@
 +/* The host's graphics queue (gpu_queue.h): a ring of records, one writer and
 + * one reader. */
 +#include <stdio.h>
@@ -24613,7 +24613,13 @@ index 0000000..5afcc1a
 +static volatile uint64_t s_written;     static uint8_t pad0[56];
 +static volatile uint64_t s_read;        static uint8_t pad1[56];
 +static volatile uint32_t s_done;
-+static volatile uint32_t s_reader_sleeps, s_writer_sleeps;
++static volatile uint32_t s_reader_sleeps;
++/* What the writer sleeps for, and the position or serial that ends it: the
++ * reader wakes it once, there. Waking it for every record on the way cost the
++ * render thread more than the drawing, the more the faster the title ran. */
++enum { AWAKE, FOR_ROOM, FOR_FENCE };
++static volatile uint32_t s_writer_sleeps, s_wanted_serial;
++static volatile uint64_t s_wanted_position;
 +static HANDLE s_more, s_less;
 +
 +int xbox_GpuQueueUse(void) { return s_use; }
@@ -24671,10 +24677,11 @@ index 0000000..5afcc1a
 +    show();
 +    while (LOAD64(&s_read) < position) {
 +        if (spins++ < 200) { YieldProcessor(); continue; }
-+        STORE32(&s_writer_sleeps, 1);
++        STORE64(&s_wanted_position, position);
++        STORE32(&s_writer_sleeps, FOR_ROOM);
 +        FENCE();
 +        if (LOAD64(&s_read) < position) WaitForSingleObject(s_less, 2);
-+        STORE32(&s_writer_sleeps, 0);
++        STORE32(&s_writer_sleeps, AWAKE);
 +    }
 +}
 +
@@ -24806,10 +24813,11 @@ index 0000000..5afcc1a
 +    show();
 +    while ((int32_t)(LOAD32(&s_done) - serial) < 0) {
 +        if (spins++ < 200) { YieldProcessor(); continue; }
-+        STORE32(&s_writer_sleeps, 1);
++        STORE32(&s_wanted_serial, serial);
++        STORE32(&s_writer_sleeps, FOR_FENCE);
 +        FENCE();
 +        if ((int32_t)(LOAD32(&s_done) - serial) < 0) WaitForSingleObject(s_less, 2);
-+        STORE32(&s_writer_sleeps, 0);
++        STORE32(&s_writer_sleeps, AWAKE);
 +    }
 +}
 +
@@ -24840,14 +24848,16 @@ index 0000000..5afcc1a
 +void gpu_queue_took(const GpuRecord *record)
 +{
 +    static uint64_t shown;
++    int wanted;
 +    r.at += record->bytes;
-+    /* Often enough that a waiting writer never waits long, not for every
++    wanted = LOAD32(&s_writer_sleeps) == FOR_ROOM && r.at >= LOAD64(&s_wanted_position);
++    /* Often enough that a writer short of room finds it, not for every
 +     * four-byte record. */
-+    if (r.at - shown >= 64u * 1024u || LOAD32(&s_writer_sleeps)) {
++    if (r.at - shown >= 64u * 1024u || (wanted && shown < LOAD64(&s_wanted_position))) {
 +        shown = r.at;
 +        STORE64(&s_read, r.at);
 +        FENCE();
-+        if (LOAD32(&s_writer_sleeps)) SetEvent(s_less);
++        if (LOAD32(&s_writer_sleeps) == FOR_ROOM && r.at >= LOAD64(&s_wanted_position)) SetEvent(s_less);
 +    }
 +}
 +
@@ -24855,7 +24865,7 @@ index 0000000..5afcc1a
 +{
 +    STORE32(&s_done, serial);
 +    FENCE();
-+    if (LOAD32(&s_writer_sleeps)) SetEvent(s_less);
++    if (LOAD32(&s_writer_sleeps) == FOR_FENCE && (int32_t)(serial - LOAD32(&s_wanted_serial)) >= 0) SetEvent(s_less);
 +}
 diff --git a/src/kernel/gpu_queue.h b/src/kernel/gpu_queue.h
 new file mode 100644
@@ -25667,7 +25677,7 @@ index 9f71e6b..91741ed 100644
  int     xbox_IrqlEnterInterrupt(int level);     /* around host-run ISRs and DPCs */
  void    xbox_IrqlLeaveInterrupt(int saved);
 diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
-index 2f6660a..f67ccb9 100644
+index 2f6660a..549aa35 100644
 --- a/src/kernel/kernel_bridge.c
 +++ b/src/kernel/kernel_bridge.c
 @@ -382,12 +382,16 @@ static BOOL CALLBACK kernel_audio_guard_init(PINIT_ONCE once, PVOID parameter,
@@ -26203,7 +26213,29 @@ index 2f6660a..f67ccb9 100644
      g_eax = 0;
  }
  
-@@ -9849,10 +10113,15 @@ static void kernel_thunk_dispatch_body(void)
+@@ -9794,6 +10058,13 @@ void guest_cpu_part(void)
+     t_guest_thread = 0;
+ }
+ 
++/* Kernel calls this thread has made: between two equal counts nothing outside
++ * the guest's memory changed and no other guest thread ran, so what it did can
++ * be undone and done again (a project's comparison of two versions of a
++ * function). */
++static RECOMP_TLS unsigned t_kernel_calls;
++unsigned xbox_KernelCallsMade(void) { return t_kernel_calls; }
++
+ /* A guest thread lets go of the guest CPU for the length of every kernel
+  * call. */
+ static void kernel_thunk_dispatch(void)
+@@ -9804,6 +10075,7 @@ static void kernel_thunk_dispatch(void)
+         LeaveCriticalSection(&g_guest_cpu);
+     }
+     t_dispatch_depth++;
++    t_kernel_calls++;
+     kernel_thunk_dispatch_body();
+     t_dispatch_depth--;
+     /* Back to guest code: take the CPU again. Only at the outermost call --
+@@ -9849,10 +10121,15 @@ static void kernel_thunk_dispatch_body(void)
      }
  
      {
@@ -33729,10 +33761,10 @@ index 0000000..bfb7176
 +}  /* namespace gfx */
 diff --git a/src/kernel/nv2a_gpu.cpp b/src/kernel/nv2a_gpu.cpp
 new file mode 100644
-index 0000000..04234fe
+index 0000000..671b330
 --- /dev/null
 +++ b/src/kernel/nv2a_gpu.cpp
-@@ -0,0 +1,8528 @@
+@@ -0,0 +1,8538 @@
 +#include "nv2a_gpu.h"
 +#include <d3d11.h>
 +#include <d3d11_1.h>
@@ -39105,7 +39137,7 @@ index 0000000..04234fe
 +    uint64_t drawn, frame;
 +} level_receiver;
 +
-+static bool level_screen_rows(const Nv2aGpuDraw &state, const Constants &constants, float rows[3][4]);
++static bool level_screen_rows(const Nv2aGpuDraw &state, const Constants &constants, float rows[3][4], bool placed = false);
 +
 +/* Such a draw's levelShadow rows, or false where it is not one. */
 +static bool level_shadow_rows(const Nv2aGpuDraw &state, const Constants &constants, float rows[3][4])
@@ -39125,12 +39157,13 @@ index 0000000..04234fe
 +/* The rows for a level surface: its place in the world comes back from the
 + * screen: c96, c97 and c99 are the world's x, y and w there (c96 as uploaded,
 + * so with the widescreen factor), c58 and c59 the console screen's scale and
-+ * centre. */
-+static bool level_screen_rows(const Nv2aGpuDraw &state, const Constants &constants, float rows[3][4])
++ * centre. A placed thing's have its own place in the world in c100..c102, and
++ * c96.. start from the thing's. */
++static bool level_screen_rows(const Nv2aGpuDraw &state, const Constants &constants, float rows[3][4], bool placed)
 +{
 +    if (projection_register(state) != 96) return false;
 +    const float (*c)[4] = constants.vertex_constants;
-+    for (int row = 0; row < 3; row++)   /* a piece at the world's own place */
++    for (int row = 0; row < 3 && !placed; row++)   /* a piece at the world's own place */
 +        for (int column = 0; column < 4; column++)
 +            if (c[100 + row][column] != (row == column ? 1.0f : 0.0f)) return false;
 +    double width = constants.viewport[0], height = constants.viewport[1], a[3][4], inverse[3][3];
@@ -39148,7 +39181,11 @@ index 0000000..04234fe
 +    double y_scale = -height / (2 * (double)c[58][1]), y_offset = (height / 2 - c[59][1]) / c[58][1];
 +    static const int from[3] = {0, 1, 3};   /* s, t, q */
 +    for (int row = 0; row < 3; row++) {
-+        const float *light = level_receiver.rows[from[row]];
++        const float *world = level_receiver.rows[from[row]];
++        double light[4] = {world[0], world[1], world[2], world[3]};
++        for (int column = 0; placed && column < 4; column++)
++            light[column] = (double)world[0] * c[100][column] + (double)world[1] * c[101][column] + (double)world[2] * c[102][column] +
++                            (column == 3 ? world[3] : 0.0f);
 +        double scale = row < 2 ? 1.0 / level_receiver.size[row] : 1.0, g[3] = {};
 +        for (int column = 0; column < 3; column++)
 +            for (int axis = 0; axis < 3; axis++) g[column] += scale * light[axis] * inverse[axis][column] / determinant;
@@ -39167,13 +39204,15 @@ index 0000000..04234fe
 + * together), so the bit of shadow at the lit one was drawn out into a spike
 + * across the whole wall. With enhanced shadows each pixel's place is worked
 + * out from the screen's, like a shiny floor's, and what is left of q says how
-+ * much of the face there is turned to the light (262144 in textureInfo). */
-+static bool level_shadow_placed(const Nv2aGpuDraw &state, const Constants &constants, const gfx::Texture *map, float rows[3][4])
++ * much of the face there is turned to the light (262144 in textureInfo).
++ * The things placed in it (the map in stage 2) have their true place in the
++ * map everywhere, and need this for which way a face is turned. */
++static bool level_shadow_placed(const Nv2aGpuDraw &state, const Constants &constants, const gfx::Texture *map, bool placed, float rows[3][4])
 +{
 +    return map && level_receiver.map.get() == map && level_receiver.frame == surface_frame_serial &&
 +           state.vertex_program && state.vertex_constants &&
 +           !std::memcmp(level_receiver.rows, state.vertex_constants + 144, sizeof level_receiver.rows) &&
-+           level_screen_rows(state, constants, rows);
++           level_screen_rows(state, constants, rows, placed);
 +}
 +
 +static gfx::Texture *get_texture(const Nv2aGpuTexture &binding, const Surface &destination)
@@ -41641,8 +41680,11 @@ index 0000000..04234fe
 +        default: break;
 +        }
 +    }
-+    if ((shadow_limited & 8u) && level_shadow_placed(*state, constants, views[3].get(), constants.level_shadow))
-+        constants.texture_info[3][3] += 262144.0f;
++    if (shadow_limited & 12u) {
++        const int stage = shadow_limited & 8u ? 3 : 2;
++        if (level_shadow_placed(*state, constants, views[stage].get(), stage == 2, constants.level_shadow))
++            constants.texture_info[stage][3] += 262144.0f;
++    }
 +    gfx::Ref<gfx::Texture> level_shadow_map;
 +    if (level_shadow_rows(*state, constants, constants.level_shadow)) {
 +        level_shadow_map = level_receiver.map;
@@ -45947,7 +45989,7 @@ index 0000000..5aa75f1
 +HRESULT nv2a_native_blob(size_t size, ID3DBlob **blob);
 +#define D3DCreateBlob nv2a_native_blob
 diff --git a/src/kernel/nv2a_gpu_shader.h b/src/kernel/nv2a_gpu_shader.h
-index e27083f..1bc2469 100644
+index e27083f..94906e0 100644
 --- a/src/kernel/nv2a_gpu_shader.h
 +++ b/src/kernel/nv2a_gpu_shader.h
 @@ -30,7 +30,17 @@ cbuffer State : register(b0) {
@@ -46406,7 +46448,7 @@ index e27083f..1bc2469 100644
  #endif
   return output;
  }
-@@ -400,13 +726,131 @@ float4 texture_color_sign(float4 color,uint mask) {
+@@ -400,13 +726,134 @@ float4 texture_color_sign(float4 color,uint mask) {
   if(mask&1)color.a=2*color.a-1;
   return color;
  }
@@ -46490,21 +46532,24 @@ index e27083f..1bc2469 100644
 + float size=dot(normal,normal)*dot(at,at);
 + return size>0?smoothstep(0.08,0.25,abs(dot(normal,at))/sqrt(size)):1;
 +}
++/* Whether the pixel's face is turned from the light: the camera and the light
++   (at the origin of its own measure) on different sides of its plane. */
++bool turned_from_light(float3 place) {
++ float3 normal=cross(ddx(place),ddy(place)),camera=float3(levelShadow[0].w,levelShadow[1].w,levelShadow[2].w);
++ return dot(normal,camera-place)*dot(normal,-place)<=0;
++}
 +#ifdef NV_LEVEL_SHADOW
 +/* The shadow on a level surface whose four textures leave no stage for the
 +   shadow map (level_shadow_rows, nv2a_gpu.cpp): the compare the title's other
 +   surfaces make in stage 3 (below), at the place found from the screen's.
 +   1 lit, 0 shadowed. A surface turned from the light takes none, as in the
-+   title's terrain programs: the camera and the light on different sides of
-+   its plane, both at known places in the light's own measure (the light at
-+   its origin). */
++   title's terrain programs. */
 +float level_shadow(Pixel input) {
 + float4 at=float4(input.motionNow.xy,input.motionNow.w,1);
 + float3 place=float3(dot(levelShadow[0],at),dot(levelShadow[1],at),dot(levelShadow[2],at));
-+ float3 across=ddx(place),down=ddy(place),normal=cross(across,down);
 + float grazing=light_grazing(place);
-+ float3 camera=float3(levelShadow[0].w,levelShadow[1].w,levelShadow[2].w);
-+ if(!(place.z>0) || dot(normal,camera-place)*dot(normal,-place)<=0)return 1;
++ bool turned=turned_from_light(place);
++ if(!(place.z>0) || turned)return 1;
 + float2 uv=place.xy/place.z;
 + if(any(uv<=0) || any(uv>=1))return 1;
 + float left=shadowLight.y/place.z,depth=shadowLight.x-left;
@@ -46538,7 +46583,7 @@ index e27083f..1bc2469 100644
    float4 coordinate=coordinates[stage]; float4 value=float4(0,0,0,1);
    if(mode==4)value=coordinate;
    if(mode==9 || mode==11 || mode==12 || mode==14 || mode==17 || mode==18) {
-@@ -444,14 +888,48 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -444,14 +891,48 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
          uint sourceSign=TEXTURE_SIGN(sourceStage);
          if(sourceSign&8)perturbation.x=registers[8+sourceStage].b;
          if(sourceSign&4)perturbation.y=registers[8+sourceStage].g;
@@ -46589,7 +46634,7 @@ index e27083f..1bc2469 100644
    float2 gradientX=ddx(uv),gradientY=ddy(uv);
    if(textureFlags&4)uv.x=saturate(uv.x);
    if(textureFlags&8)uv.y=saturate(uv.y);
-@@ -471,8 +949,95 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -471,8 +952,111 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
    default:value=cube3.Sample(sampler3,direction);break;
     }
    }
@@ -46601,17 +46646,26 @@ index e27083f..1bc2469 100644
 +   if(textureInfo[stage].z!=0)uv/=textureInfo[stage].xy;
 +   /* 262144: a level surface (level_shadow_placed, nv2a_gpu.cpp). Its own
 +    * coordinate is no place in the map on a face partly turned from the
-+    * light, but its q is the true one's share turned to it. */
++    * light, but its q is the true one's share turned to it. A placed thing
++    * (a door, a pillar: stage 2) has its true place wherever it is turned.
++    * Its own dark side keeps its own shadow; what comes through it from the
++    * other side is ended below (turned). */
 +   float facing=1;
-+   if((textureFlags&262144) && stage==3) {
++   bool turned=false;
++   if((textureFlags&262144) && stage>=2) {
 +    float4 at=float4(input.motionNow.xy,input.motionNow.w,1);
 +    float3 place=float3(dot(levelShadow[0],at),dot(levelShadow[1],at),dot(levelShadow[2],at));
-+    facing=light_grazing(place);
-+    facing*=place.z>0?saturate(coordinate.w/place.z):0;
-+    if(facing>0) {
-+     uv=place.xy/place.z;
-+     uvw.z=shadowLight.x-shadowLight.y/place.z;
++    float grazing=light_grazing(place),share=place.z>0?coordinate.w/place.z:0;
++    turned=turned_from_light(place);
++    if(stage==3) {
++     facing=grazing*saturate(share);
++     if(facing>0) {
++      uv=place.xy/place.z;
++      uvw.z=shadowLight.x-shadowLight.y/place.z;
++     }
 +    }
++    else if(abs(share-1)>0.01)turned=false;   /* not where it was taken to be */
++    else if(!turned)facing=grazing;
 +   }
 +   float maxDepth=(textureFlags&128)?16777215.0:65535.0;
 +   float reference=clamp(uvw.z,0,maxDepth);   /* stored OP reference, as xemu does */
@@ -46664,14 +46718,21 @@ index e27083f..1bc2469 100644
 +    if(gap.y>gap.x)lit[tap]=max(lit[tap],smoothstep(gap.x,gap.y,uvw.z-depth));
 +   }
 +   if(textureFlags&131072) {
-+    /* Each of the four texels against the limit of its own block. */
++    /* Each of the four texels against the limit of its own block. That is
++     * the first surface beyond the caster and kShadowReach (1, nv2a_gpu.cpp)
++     * more, for the surface itself to take the shadow. A face turned from
++     * the light is never that surface: down a pillar's far side the shadow
++     * on its top went on for the reach. */
++    float beyond=uvw.z;
++    if(turned && shadowLight.y>0 && beyond<shadowLight.x)
++     beyond=min(shadowLight.x-shadowLight.y/(shadowLight.y/(shadowLight.x-beyond)+1.1),maxDepth);
 +    float2 limitSize;
 +    shadowLimit.GetDimensions(limitSize.x,limitSize.y);
 +    float2 first=floor(uv*size-0.5);
 +    bool ended=false;
 +    [unroll]for(uint corner=0;corner<4;corner++) {
 +     float2 texel=clamp(first+float2(corner==1||corner==2,corner<2),0,size-1);
-+     if(lit[corner]<1 && uvw.z>shadowLimit.Load(int3(texel*limitSize/size,0))*maxDepth) {lit[corner]=1;ended=true;}
++     if(lit[corner]<1 && beyond>shadowLimit.Load(int3(texel*limitSize/size,0))*maxDepth) {lit[corner]=1;ended=true;}
 +    }
 +#ifdef NV_SHADOW_LIMIT_SHOW
 +    if(ended)discard;
@@ -46687,7 +46748,7 @@ index e27083f..1bc2469 100644
     float3 gradientX=ddx(uvw),gradientY=ddy(uvw);
     if(textureFlags&4)uvw.x=saturate(uvw.x);
     if(textureFlags&8)uvw.y=saturate(uvw.y);
-@@ -517,6 +1082,9 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -517,6 +1101,9 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
    store(registers,COMBINER_STAGES[stage].z,false,rgbAB,rgbCD,rgbSum);
    store(registers,COMBINER_STAGES[stage].w,true,alphaAB,alphaCD,alphaSum);
   }
@@ -46697,7 +46758,7 @@ index e27083f..1bc2469 100644
   registers[1]=factors[16];registers[2]=factors[17];
   float4 specular=registers[5],temporary=registers[12];
   if(NV_FINAL1&0x40)specular=1-specular;
-@@ -524,12 +1092,16 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -524,12 +1111,16 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
   registers[14]=specular+temporary; if(NV_FINAL1&0x80)registers[14]=saturate(registers[14]);
   registers[15]=mapped(registers,NV_FINAL1>>24,false)*mapped(registers,NV_FINAL1>>16,false);
   registers[14].a=0;registers[15].a=0;
@@ -55462,7 +55523,7 @@ index 734dbc8..8561d27 100644
          target_compile_options(d3d8_smoke PRIVATE /W3)
      endif()
 diff --git a/tests/d3d8_smoke/test_nv2a_shader.c b/tests/d3d8_smoke/test_nv2a_shader.c
-index 0650472..475692f 100644
+index 0650472..3913d18 100644
 --- a/tests/d3d8_smoke/test_nv2a_shader.c
 +++ b/tests/d3d8_smoke/test_nv2a_shader.c
 @@ -4,19 +4,24 @@
@@ -56127,7 +56188,7 @@ index 0650472..475692f 100644
      nv2a_gpu_invalidate();
      state.textures[0].source = (const uint8_t *)texels; state.textures[0].source_bytes = 4;
      state.textures[0].width = state.textures[0].height = 1; state.textures[0].pitch = 4; state.textures[0].decode_context = texels;
-@@ -1128,15 +1243,412 @@ static void test_gpu(void)
+@@ -1128,15 +1243,431 @@ static void test_gpu(void)
      nv2a_gpu_invalidate();
  }
  
@@ -56282,28 +56343,40 @@ index 0650472..475692f 100644
 + * place `share` of the way from its far side to that corner. The far side's
 + * two corners are turned from the light where asked: the title's programs
 + * give those a place in the map of 0, 0, 0, 0. */
-+static uint32_t shadow_face(uint8_t *map, const float from[3], const float at[3], float share, int turned)
++static uint32_t shadow_face(uint8_t *map, const float from[3], const float at[3], float share, int turned, int placed)
 +{
 +    static uint32_t color[64], depth[64];
 +    const float view[3][3] = {{4, 0.5f, 0.3f}, {0.2f, 1.0f, 4}, {0.1f, -1.0f, 0.05f}}, middle[3] = {-2.5f, 2.5f, 20};
++    /* A placed thing's place in the world: turned a quarter, half as large
++     * again and moved. The renderer has the projection from its own. */
++    static const float thing[3][4] = {{0,0,1.5f,7}, {0,1.5f,0,-3}, {-1.5f,0,0,11}};
 +    const float beyond = share / (1 - share);
++    const uint32_t stage = placed ? 2 : 3;
++    float seen_by[3][4];
 +    uint32_t valid[136] = {15,15,15,15};
 +    uint32_t program[136][4] = {
 +        {0, (1u << 21) | (96u << 13) | 0x1Bu, 3u << 26, 0xF800u | (4u << 3)},
 +        {0, (1u << 21) | (3u << 9) | 0x1Bu, 2u << 26, 0xF800u | (3u << 3)},
-+        {0, (1u << 21) | (12u << 9) | 0x1Bu, 2u << 26, 0xF800u | (12u << 3)},
++        {0, (1u << 21) | ((9u + stage) << 9) | 0x1Bu, 2u << 26, 0xF800u | ((9u + stage) << 3)},
 +        {0, (3u << 21) | 0x1Bu, (2u << 26) | (0x1Bu << 2), (3u << 28) | 0xF800u | 1u}
 +    };
 +    float constants[192][4] = {{0}};
 +    Nv2aGpuDraw state = {0};
 +    Nv2aGpuVertex vertices[3] = {0};
-+    Nv2aGpuTexture *texture = &state.textures[3];
++    Nv2aGpuTexture *texture = &state.textures[stage];
 +    uint32_t vertex, row, axis;
 +    for (row = 0; row < 3; row++) {
-+        float *to = constants[row == 2 ? 99 : 96 + row];
-+        to[3] = middle[row];
-+        for (axis = 0; axis < 3; axis++) { to[axis] = view[row][axis]; to[3] -= view[row][axis] * at[axis]; }
-+        constants[100 + row][row] = 1;
++        float *to = constants[row == 2 ? 99 : 96 + row], *by = seen_by[row];
++        by[3] = middle[row];
++        for (axis = 0; axis < 3; axis++) { by[axis] = view[row][axis]; by[3] -= view[row][axis] * at[axis]; }
++        if (placed) {
++            for (axis = 0; axis < 4; axis++)
++                to[axis] = by[0] * thing[0][axis] + by[1] * thing[1][axis] + by[2] * thing[2][axis] + (axis == 3 ? by[3] : 0);
++            memcpy(constants[100 + row], thing[row], sizeof thing[row]);
++        } else {
++            memcpy(to, by, sizeof seen_by[row]);
++            constants[100 + row][row] = 1;
++        }
 +    }
 +    constants[58][0] = 4; constants[58][1] = -4; constants[59][0] = constants[59][1] = 4;
 +    memcpy(constants[144], shadow_light, sizeof shadow_light);
@@ -56313,10 +56386,10 @@ index 0650472..475692f 100644
 +    state.width = state.height = state.clip_width = state.clip_height = 8;
 +    state.pitch = 32; state.bytes_per_pixel = 4; state.color_mask = 0x01010101;
 +    state.vertex_program = program; state.vertex_valid = valid; state.vertex_constants = constants;
-+    state.attribute_mask = (1u << 0) | (1u << 3) | (1u << 12);
-+    state.stage_program = 2u << 15;
++    state.attribute_mask = (1u << 0) | (1u << 3) | (1u << (9 + stage));
++    state.stage_program = 2u << (stage * 5);
 +    state.combiners.control = 1;
-+    state.combiners.rgb_input[0] = (11u << 24) | 0x00040000u; state.combiners.alpha_input[0] = 0x00002014;
++    state.combiners.rgb_input[0] = ((8u + stage) << 24) | 0x00040000u; state.combiners.alpha_input[0] = 0x00002014;
 +    state.combiners.rgb_output[0] = state.combiners.alpha_output[0] = 0xC00;
 +    state.combiners.final_input[0] = 0x0000000C; state.combiners.final_input[1] = 0x00001C80;
 +    texture->source = map; texture->source_bytes = 4096 * 2048; texture->width = texture->height = 2048;
@@ -56330,14 +56403,14 @@ index 0650472..475692f 100644
 +            corner[2] += vertex == 1 ? -30 : 30;
 +        }
 +        for (row = 0; row < 3; row++) {
-+            const float *by = constants[row == 2 ? 99 : 96 + row];
++            const float *by = seen_by[row];
 +            seen[row] = by[0] * corner[0] + by[1] * corner[1] + by[2] * corner[2] + by[3];
 +        }
 +        vertices[vertex].attributes[0][0] = 4 * seen[0] / seen[2] + 4;
 +        vertices[vertex].attributes[0][1] = 4 - 4 * seen[1] / seen[2];
 +        vertices[vertex].attributes[0][3] = seen[2];
 +        for (axis = 0; axis < 4; axis++) vertices[vertex].attributes[3][axis] = 1;
-+        if (!vertex || !turned) shadow_place(corner[0], corner[1], corner[2], vertices[vertex].attributes[12]);
++        if (!vertex || !turned) shadow_place(corner[0], corner[1], corner[2], vertices[vertex].attributes[9 + stage]);
 +    }
 +    check("face accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
 +    return color[3 * 8 + 3];
@@ -56404,16 +56477,23 @@ index 0650472..475692f 100644
 +         * its map coordinates is always the lit corner's: a shadow there was
 +         * drawn out along the face, one elsewhere on it was lost. */
 +        static const float in_shadow[3] = {4, 0, 4}, beside[3] = {14, 0, 4}, away[3] = {-6, 0, 4};
-+        check("a face turned to the light has no shadow beside the caster's", near_grey(shadow_face(map, in_shadow, beside, 0.8f, 0), 255));
-+        check("and its shadow in place", near_grey(shadow_face(map, away, in_shadow, 0.8f, 0), 0));
-+        check("a face partly turned away does not draw its shadow out", near_grey(shadow_face(map, in_shadow, beside, 0.8f, 1), 255));
-+        check("nor where little of it is turned to the light", near_grey(shadow_face(map, in_shadow, beside, 0.2f, 1), 255));
-+        check("and has it in place, fading as it turns", near_grey(shadow_face(map, away, in_shadow, 0.8f, 1), 51));
-+        check("gone where it is turned away", near_grey(shadow_face(map, away, in_shadow, 0.02f, 1), 250));
++        check("a face turned to the light has no shadow beside the caster's", near_grey(shadow_face(map, in_shadow, beside, 0.8f, 0, 0), 255));
++        check("and its shadow in place", near_grey(shadow_face(map, away, in_shadow, 0.8f, 0, 0), 0));
++        check("a face partly turned away does not draw its shadow out", near_grey(shadow_face(map, in_shadow, beside, 0.8f, 1, 0), 255));
++        check("nor where little of it is turned to the light", near_grey(shadow_face(map, in_shadow, beside, 0.2f, 1, 0), 255));
++        check("and has it in place, fading as it turns", near_grey(shadow_face(map, away, in_shadow, 0.8f, 1, 0), 51));
++        check("gone where it is turned away", near_grey(shadow_face(map, away, in_shadow, 0.02f, 1, 0), 250));
 +        /* The light runs down a wall: no bands of the map's texels on it. */
 +        static const float under[3] = {4.4f, 0.3f, 4}, up_wall[3] = {4.5f, 9, 4}, up_ramp[3] = {14, 10, 4};
-+        check("a slope has its whole shadow", near_grey(shadow_face(map, up_ramp, under, 0.8f, 0), 0));
-+        check("a wall the light runs along has none", near_grey(shadow_face(map, up_wall, under, 0.8f, 0), 255));
++        check("a slope has its whole shadow", near_grey(shadow_face(map, up_ramp, under, 0.8f, 0, 0), 0));
++        check("a wall the light runs along has none", near_grey(shadow_face(map, up_wall, under, 0.8f, 0, 0), 255));
++        /* Things placed in the level: a pillar's side turned from the light,
++         * right under the top its caster stands on. */
++        static const float below[3] = {4, -0.9f, 4}, up_side[3] = {3.64f, 8.1f, 4}, above[3] = {4, 0.5f, 4}, up_back[3] = {3.64f, 9.5f, 4};
++        check("a placed thing's far side has no shadow from its top", near_grey(shadow_face(map, up_side, below, 0.8f, 0, 1), 255));
++        check("its dark side keeps its own", near_grey(shadow_face(map, up_back, above, 0.8f, 0, 1), 0));
++        check("a placed slope has its whole shadow", near_grey(shadow_face(map, up_ramp, under, 0.8f, 0, 1), 0));
++        check("a placed wall the light runs along has none", near_grey(shadow_face(map, up_wall, under, 0.8f, 0, 1), 255));
 +    }
 +    nv2a_gpu_set_shadow_level(NULL, 0);
 +    check_color("a level taken away", shadow_receive(map, 3, 4, -8, 4), dark);
@@ -56543,7 +56623,7 @@ index 0650472..475692f 100644
      check("DMA rejects overflowing address",
            xbox_DmaPhysicalPointer(UINT64_MAX, 4) == NULL);
      check("register aperture resolves DMA registers",
-@@ -1145,7 +1657,6 @@ int main(int argument_count, char **arguments)
+@@ -1145,7 +1676,6 @@ int main(int argument_count, char **arguments)
            xbox_Nv2aRegisterPointer(1, 4) == NULL);
      check("register aperture rejects out-of-bounds span",
            xbox_Nv2aRegisterPointer(sizeof nv2a_registers - 4, 8) == NULL);
@@ -56551,7 +56631,7 @@ index 0650472..475692f 100644
      if (getenv("NV2A_GPU_DEPTH_ONLY")) {
          _putenv_s("RECOMP_GPU_EXPERIMENTAL_DEPTH", "1");
          check("minimal D3D11 device", nv2a_gpu_available());
-@@ -1153,31 +1664,28 @@ int main(int argument_count, char **arguments)
+@@ -1153,31 +1683,28 @@ int main(int argument_count, char **arguments)
          printf("nv2a_shader_depth: %s\n", failures ? "FAILED" : "ALL PASS");
          return failures ? 1 : 0;
      }
@@ -56601,7 +56681,7 @@ index 0650472..475692f 100644
      method(0x1D90, 0xFF000000);
      method(0x1D8C, 0xFFFFFF00);
      method(0x1D94, 0xF3);
-@@ -1206,13 +1714,13 @@ int main(int argument_count, char **arguments)
+@@ -1206,13 +1733,13 @@ int main(int argument_count, char **arguments)
      method(0x0288, 0x0000000C);
      method(0x028C, 0x00001C80);
      draw(5, 3);
@@ -56618,7 +56698,7 @@ index 0650472..475692f 100644
      method(0x1E70, 1);
      method(0x0AC0, 0x08040000);
      method(0x030C, 1);
-@@ -1226,7 +1734,7 @@ int main(int argument_count, char **arguments)
+@@ -1226,7 +1753,7 @@ int main(int argument_count, char **arguments)
          vertices[index].diffuse[0] = 1;
      }
      draw(5, 3);
@@ -56627,7 +56707,7 @@ index 0650472..475692f 100644
      method(0x0300, 1);
      method(0x033C, 0x0204);
      method(0x0340, 128);
-@@ -1236,7 +1744,7 @@ int main(int argument_count, char **arguments)
+@@ -1236,7 +1763,7 @@ int main(int argument_count, char **arguments)
      }
      draw(5, 3);
      check("alpha discard preserves depth", (memory[0x2000 / 4 + 3 * 8 + 3] >> 8) == 100);
@@ -56636,7 +56716,7 @@ index 0650472..475692f 100644
      method(0x0300, 0);
      method(0x030C, 0);
      method(0x1D94, 0xF0);
-@@ -1252,12 +1760,15 @@ int main(int argument_count, char **arguments)
+@@ -1252,12 +1779,15 @@ int main(int argument_count, char **arguments)
      vertices[2].position[0] = 8;
      vertices[3].position[1] = 8;
      draw(8, 4);
@@ -56655,7 +56735,7 @@ index 0650472..475692f 100644
      vertices[1].position[3] = 1;
      method(0x0304, 0);
      method(0x1D94, 0xF0);
-@@ -1271,7 +1782,8 @@ int main(int argument_count, char **arguments)
+@@ -1271,7 +1801,8 @@ int main(int argument_count, char **arguments)
      float_method(0x0A20, 2); float_method(0x0A24, 2);
      float_method(0x0A28, 0); float_method(0x0A2C, 0);
      draw(5, 3);
@@ -56665,7 +56745,7 @@ index 0650472..475692f 100644
      method(0x1D94, 0xF0);
      method(0x1E9C, 0);
      method(0x0B00, 0);
-@@ -1306,7 +1818,7 @@ int main(int argument_count, char **arguments)
+@@ -1306,7 +1837,7 @@ int main(int argument_count, char **arguments)
      method(0x0AC0, 0x08040000);
      memory[0x3000 / 4] = 0xFFFFFFFF;
      draw(5, 3);
@@ -56674,7 +56754,7 @@ index 0650472..475692f 100644
      memory[0x1000 / 4 + 48] = 0x12345678;
      method(0x020C, 24u | (32u << 16));
      method(0x1D94, 0xF0);
-@@ -1314,7 +1826,7 @@ int main(int argument_count, char **arguments)
+@@ -1314,7 +1845,7 @@ int main(int argument_count, char **arguments)
      check("surface format is independent of clip-to-pitch ratio", memory[0x1000 / 4 + 3 * 6 + 3] == 0xFF204080);
      check("narrow render target preserves following memory", memory[0x1000 / 4 + 48] == 0x12345678);
      method(0x020C, 32u | (32u << 16));
@@ -56683,7 +56763,7 @@ index 0650472..475692f 100644
          for (index = 0; index < 6; index++) memory[0x6000 / 4 + index * 32] = 0xFF804020;
          for (index = 0; index < 3; index++) {
              vertices[index].texture0[0] = 1; vertices[index].texture0[1] = vertices[index].texture0[2] = 0;
-@@ -1322,22 +1834,22 @@ int main(int argument_count, char **arguments)
+@@ -1322,22 +1853,22 @@ int main(int argument_count, char **arguments)
          method(0x1B00, 0x6000); method(0x1B04, (6u << 8) | (1u << 16) | 4u);
          method(0x1E70, 3); method(0x0AC0, 0x08200000); method(0x1D94, 0xF0);
          draw(5, 3);
@@ -56711,7 +56791,7 @@ index 0650472..475692f 100644
          method(0x1E60, 1); method(0x0288, 0xC); method(0x028C, 0x1C80); method(0x1E70, 1);
          {
              uint32_t texels[16];
-@@ -1355,13 +1867,13 @@ int main(int argument_count, char **arguments)
+@@ -1355,13 +1886,13 @@ int main(int argument_count, char **arguments)
              method(0x0AC0, 0x0A200000); method(0x0260, 0x0000201A);
              method(0x1E70, 1u | (4u << 5) | (15u << 10)); method(0x1E78, 0); method(0x1D94, 0xF0);
              draw(5, 3);
@@ -56728,7 +56808,7 @@ index 0650472..475692f 100644
              {
                  const uint32_t expected_dot_texels[4] = {13,9,10,6};
                  uint32_t mapping;
-@@ -1374,14 +1886,17 @@ int main(int argument_count, char **arguments)
+@@ -1374,14 +1905,17 @@ int main(int argument_count, char **arguments)
                  for (mapping = 0; mapping < 4; mapping++) {
                      method(0x1E74, mapping | (mapping << 4)); method(0x1D94, 0xF0);
                      draw(5, 3);
@@ -57780,22 +57860,23 @@ index bf2faa3..a445693 100644
          # Exit trace, for functions that return with a register the caller
          # relied on holding something else. Entry tracing alone cannot show
 diff --git a/tools/recomp/manual_scan.py b/tools/recomp/manual_scan.py
-index b74a7c7..6c1b96f 100644
+index b74a7c7..3686004 100644
 --- a/tools/recomp/manual_scan.py
 +++ b/tools/recomp/manual_scan.py
-@@ -21,6 +21,11 @@ _SUB_DEF_RE = re.compile(r"^void (sub_([0-9A-Fa-f]{8}))\(void\)\s*(?:\{|$)", re.
+@@ -21,6 +21,12 @@ _SUB_DEF_RE = re.compile(r"^void (sub_([0-9A-Fa-f]{8}))\(void\)\s*(?:\{|$)", re.
  # recomp_manual.c wraps rather than replaces some functions: it defines sub_X
  # itself and calls the generated body as sub_X_gen.
  _WRAP_RE = re.compile(r"^extern void (sub_([0-9A-Fa-f]{8}))_gen\(void\);", re.M)
 +# A macro wrapper, LIFTED_LEAF(XXXXXXXX): it expands to an `extern void
 +# sub_X_gen(void);` and a `void sub_X(void)` definition that the regexes above
-+# cannot see through the token pasting, so it counts as both. LIFTED_D3D and
++# cannot see through the token pasting, so it counts as both. LIFTED_SHARED is
++# the same for those tools/find_lifts.py found. LIFTED_D3D and
 +# NATIVE_D3D list the functions a second hand-written file wraps.
-+_LIFTED_RE = re.compile(r"^(?:LIFTED_LEAF|LIFTED_D3D|NATIVE_D3D)\(([0-9A-Fa-f]{8})\)", re.M)
++_LIFTED_RE = re.compile(r"^(?:LIFTED_LEAF|LIFTED_SHARED|LIFTED_D3D|NATIVE_D3D)\(([0-9A-Fa-f]{8})\)", re.M)
  
  
  def strip_disabled(src):
-@@ -89,4 +94,5 @@ def scan(path):
+@@ -89,4 +95,5 @@ def scan(path):
      skip = {int(m.group(2), 16) for m in _SUB_DEF_RE.finditer(live)}
      wrap = {int(m.group(2), 16) for m in _WRAP_RE.finditer(live)}
      referenced = {int(m.group(1), 16) for m in _REF_RE.finditer(live)}

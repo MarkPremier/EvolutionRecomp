@@ -76,6 +76,9 @@ CPU-renderer build (about 9 fps on the title screen).
   room's wall. The level is now drawn from the light as well, and a shadow
   ends at the first surface beyond its creature. Glass, water and leaves do
   not stop one, nor does a lift or a door while it moves.
+  Things a level can move -- doors, slabs, the stone pillars of Through the
+  Jungle -- stop one while they stand still, and a side turned from the light
+  takes none through them (a shadow showed on a pillar's side from its top).
   The game's own shadow positions on a wall smear where part of the wall
   faces away from the light, which drew a creature's shadow out into a thin
   spike up the wall (on the console too). They are worked out per pixel
@@ -404,6 +407,16 @@ Recomp/
    it off): it inlines the generated functions' small callees across files
    and is worth about a quarter more frame rate in busy scenes.
 
+   **Profile-guided build** (MSVC). The exe can also be laid out for
+   what the game really runs: configure a folder of its own with
+   `-DRECOMP_PROFILE=generate`, build, play that exe through a few levels
+   (with Visual Studio's `pgort140.dll` on the PATH; it is several times
+   slower), save its counts while it runs with
+   `pgosweep turok_evolution.exe "build\turok_evolution!1.pgc"`, then
+   configure with `-DRECOMP_PROFILE=use` and build again. The counts are made
+   from the game's code, so they stay on your machine, and small changes to
+   the source do not spoil them.
+
 5. **Run**
 
    ```
@@ -617,7 +630,7 @@ effect at once and are kept in `turok_settings.ini` beside the exe:
 | Fall damage | original, half, off (original by default; on Game Options; see below) | |
 | Style (crosshair) | original, cross, dot, x, circle (original by default; on Game Options, under the game's own Crosshair on/off; see below) | |
 | Size (crosshair) | tiny, small, medium, full (full by default: a quarter, half, three quarters or all of the game's crosshair; on Game Options) | |
-| Menus | original, wide (original by default; on Game Options. "original" keeps the front end's menus at 4:3 as on the console; "wide" widens their jungle scene to the screen, its trees, cliffs and plants moved out to the sides rather than stretched, the menus keeping their shape. The scene is built when the game starts: until a restart after changing this, or after changing Aspect ratio with it on, the scene is only as wide as it was built, with black at its sides) | |
+| Menus | original, wide (wide by default; on Game Options. At 4:3 the two are the same. "original" keeps the front end's menus at 4:3 as on the console; "wide" widens their jungle scene to the screen, its trees, cliffs and plants moved out to the sides rather than stretched, the menus keeping their shape. The scene is built when the game starts: until a restart after changing this, or after changing Aspect ratio with it on, the scene is only as wide as it was built, with black at its sides) | |
 | Resampling | standard, high (standard by default; on the game's Sound Options page, under Audio out; how sounds are converted to 48 kHz, see below) | `RECOMP_APU_RESAMPLE` (`fast`, `high`) |
 | Subtitles | off, story, all (off by default; on the game's Sound Options page, under Resampling; what is said, as text, see below) | |
 | Dialogue | original, centre (original by default, as on the console; on the game's Sound Options page, at the end; the story's lines from the centre speaker, see below) | |
@@ -794,6 +807,15 @@ past the game's square.
   sound, the wind in flight) ran fast: the sound engine takes one step of a
   fade a frame, so at 240 fps they took a quarter of the time they do at 60. Above 60 fps
   they now last as long as at 60 (`RECOMP_SOUND_FADE_FIX=0` for the old way).
+- **Whole lines in Chapter 5** (issue #54): two of its scenes start the next
+  line in the middle of one, on the disc itself and in the PC version too, so
+  the sergeant never got to show his soldiers what happens to those who sound
+  false alarms, nor the Wise Father to warn that the guards were about to
+  change. What follows now waits for them, so the scenes run 2 and 5 seconds
+  longer. Two more lines lost their last word or two only in dubs longer than
+  the English, the stealth level's first alarm (German and Spanish) and a
+  rider's in Dark Jungle (German), and they too now end
+  (`RECOMP_FULL_LINES=0` as the disc has them).
 - **Audio out**: the console's own audio setting.
   - **5.1** sets the console to Dolby Digital. The game then mixes six
     channels for the console's AC-3 encoder, and they go to Windows as 5.1
@@ -1129,10 +1151,34 @@ scene went to about 419 fps at 480p, 340 to 357 at 1440p and 181 to 185 at
 2160p. `RECOMP_LIFT_VERIFY` again found no difference beyond the generated
 code against itself.
 
+A sixth round (2026-12-26) lifted 285 more at once. What was left was spread
+thin: the busiest was under 5% of the game thread, and 270 functions shared
+the rest. `tools/find_lifts.py` takes a list of addresses (from a profile of
+sixteen levels), works out by itself which calls leave a float on the x87
+stack -- the one thing a lift had to be told -- and lists what it can lift in
+`native_lifts.json` and `src/recomp_manual.c`. Nobody has read them, so they
+keep the game's memory accesses in its order but for their own stack
+(`--shared`). `RECOMP_LIFT_VERIFY` now also checks each function's 1st, 2nd,
+4th, 8th... call, leaves out calls that reach the kernel, which cannot be
+undone, and can start late (`RECOMP_LIFT_VERIFY_AFTER=<s>`) or take named ones
+alone (`RECOMP_LIFT_VERIFY_ONLY=<names>`): over 40,000 checks in some fifteen
+levels found nothing the generated code does not show against itself (three
+tiny ones, `sub_00024AA0`, `sub_000B6490` and `sub_00104C8C`, never came up
+and were read instead). 389 lifted.
+
+Together with the profile-guided build ("Build", above), at 480p on DX12 with
+no frame limit: Dark Jungle 4 went from 400 to 480 fps with the lifts and to
+580 guided, the first combat flight from about 510 to 820 and 910, the bowl
+of Enemy Patrols from 1000 to 1170 and 1230. Where the render thread is the
+limit there is little (the T-Rex's area 615 to 650). A faster game thread
+first made some of those slower: while the game waited for a fence, the
+render thread set an event for every record it read, a third of its time. It
+now sets one, at the record waited for (`gpu_queue.c`).
+
 | Variable | What it does |
 |----------|--------------|
 | `RECOMP_NATIVE=0` | Runs the generated code for all of them (`run_original_code.bat`), to tell whether one is behind a problem |
-| `RECOMP_NATIVE_ANIM=0`, `RECOMP_NATIVE_MATRIX4=0`, `RECOMP_NATIVE_LIGHTING=0`, `RECOMP_NATIVE_LEAF=0` (the three native leaves), `RECOMP_NATIVE_LIFTED=0` (the 103 lifted ones) | The same for one |
+| `RECOMP_NATIVE_ANIM=0`, `RECOMP_NATIVE_MATRIX4=0`, `RECOMP_NATIVE_LIGHTING=0`, `RECOMP_NATIVE_LEAF=0` (the three native leaves), `RECOMP_NATIVE_LIFTED=0` (the 389 lifted ones) | The same for one |
 | `RECOMP_ANIM_VERIFY=1`, `RECOMP_MATRIX_VERIFY=1` (also the native leaves), `RECOMP_LIGHTING_VERIFY=<n>`, `RECOMP_LIFT_VERIFY=<n>` (the lifted leaves) | Run both and report any difference (lighting and lifted leaves: every nth call, from guest RAM snapshots; `RECOMP_LIGHTING_VERIFY_AFTER=<s>` starts it later, `RECOMP_LIGHTING_TRACE=1` with the traced copies from `tools/lift_trace.py` names the first differing block and store) |
 
 Useful while debugging:
