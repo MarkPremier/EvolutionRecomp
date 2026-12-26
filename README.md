@@ -1027,7 +1027,14 @@ waterfall within 15 units, for a sound that carries 120 -- so it was silent
 until close by, came on at full volume and was never silenced after. They now
 update out to the sound's range, so it fades in and out with distance like the
 same waterfalls in Chapter 1. This is in the Xbox game's own data and code;
-`RECOMP_SOUND_REACH=0` restores it.
+`RECOMP_SOUND_REACH=0` restores it. 120 units is nearly all of that level, so
+its waterfall, river and shore also fade out from 20 units on, to silence at
+60; `RECOMP_WATER_FADE=0` keeps them audible out to 120.
+
+A sound stopped at the edge of its range and played again while it was still
+fading out sank to silence while playing, and stayed silent for the rest of the
+level. The fade is now turned round. This is the Xbox game's own fault too;
+`RECOMP_SOUND_REPLAY_FIX=0` restores it.
 
 ## Project files
 

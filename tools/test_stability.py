@@ -99,6 +99,10 @@ def game_functions(root, output):
         source[source.index("/* ── Walk bob (sub_00149BE0)"):source.index("/* ── Gun sway in the air")] +
         # A define only, for the test's stubs: the functions come after them.
         ("#define HAVE_GENERATED_BOB 1\n" if (root / "src/recomp/gen/recomp_0031.c").exists() else ""), encoding="utf-8")
+    (output / "sound_replay_under_test.inc").write_text(
+        function(source, "static float guest_float(") +
+        source[source.index("#define WATER_FULL"):source.index("extern void sub_000D5530(void);")] +
+        source[source.index("/* ── A sound played again"):source.index("/* ── Sound fades at any frame rate")], encoding="utf-8")
     (output / "sound_fades_under_test.inc").write_text(
         source[source.index("/* ── Sound fades at any frame rate"):source.index("/* ── The voices' marks")], encoding="utf-8")
     sound_code = generated_fixture(root / "src/recomp/gen/recomp_0050.c",
@@ -225,6 +229,7 @@ def main():
         ("game_fixes.c", []),
         ("footsteps.c", []),
         ("sound_fades.c", []),
+        ("sound_replay.c", []),
         ("scene_lines.c", []),
         ("sound_registers.c", []),
         ("native_input.c", []),

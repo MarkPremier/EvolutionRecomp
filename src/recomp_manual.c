@@ -3267,6 +3267,71 @@ static void far_update(uint32_t actor)
     if (on && !g_eax && updates_while_drawn(actor, table)) g_eax = 1;
 }
 
+/* How far that water is heard. Out to 120 units is nearly all of Chapter 4
+ * Level 2, so with the above its waterfall, river and shore were heard
+ * wherever the player went. Up to 20 units they are as loud as before; from
+ * there they fade, to silence at 60. The game's own fall-off is near distance
+ * over distance, so it is the near distance that shrinks, given to the sound
+ * engine as the game would (sub_000D5530, property 2); the range by which
+ * the record is silenced shrinks with it. Only these sounds, and only where
+ * the actor's AU_D cut them short: Chapter 1's have none and stay as they
+ * are. RECOMP_WATER_FADE=0 leaves the disc's. */
+#define SOUND_LISTENER    0x2154u   /* in the sound engine: where the player hears from */
+#define SOUND_DISTANCES   2u        /* near, far and two scales, 4 floats at the place's +0x18 */
+#define WATER_FULL        20.0f
+#define WATER_SILENT      60.0f
+
+static float water_heard(float distance)
+{
+    if (distance <= WATER_FULL) return 1.0f;
+    return distance >= WATER_SILENT ? 0.0f : (WATER_SILENT - distance) / (WATER_SILENT - WATER_FULL);
+}
+
+extern void sub_000D5530(void);
+static void water_fades(uint32_t actor)
+{
+    static struct { uint32_t sound; float near_distance, set; } known[8];
+    static int next, on = -1;
+    uint32_t engine = TUROK_MEM32(0x00254530u), sounds = TUROK_MEM32(actor + 0x1E0u), at, end;
+    if (on < 0) { const char *text = getenv("RECOMP_WATER_FADE"); on = !text || atoi(text) != 0; }
+    if (!on || !engine || !sounds) return;
+    for (at = TUROK_MEM32(sounds), end = TUROK_MEM32(sounds + 4u); at < end; at += 0x34u) {
+        uint32_t sound = TUROK_MEM32(at + 0x18u), data, id, place, range, eax, ecx, edx;
+        float distance = 0.0f, set, now;
+        int i, k;
+        if (!sound || !(data = TUROK_MEM32(sound + 8u)) || !(place = TUROK_MEM32(sound + 0x6Cu))) continue;
+        id = TUROK_MEM32(data + 4u);
+        if (id != 274u && id != 1721u && id != 1724u) continue;   /* waterfall, rapid river, water lapping */
+        range = TUROK_MEM32(at + 0xCu);
+        if ((int32_t)range >> 16 > (int32_t)WATER_SILENT)
+            TUROK_MEM32(at + 0xCu) = (range & 0xFFFFu) | (uint32_t)WATER_SILENT << 16;
+        for (k = 0; k < 3; k++) {
+            float d = guest_float(place + 4u * k) - guest_float(engine + SOUND_LISTENER + 4u * k);
+            distance += d * d;
+        }
+        now = guest_float(place + 0x18u);
+        for (i = 0; i < 8 && known[i].sound != sound; i++) {}
+        if (i == 8) { i = next; next = (next + 1) % 8; known[i].sound = sound; known[i].set = -1.0f; }
+        if (now != known[i].set) known[i].near_distance = now;    /* a new sound, or one the game gave its own */
+        set = known[i].near_distance * water_heard(sqrtf(distance));
+        if (set < 0.001f) set = 0.001f;
+        known[i].set = set;
+        if (set == now) continue;
+        eax = g_eax; ecx = g_ecx; edx = g_edx;
+        g_esp -= 16;
+        for (k = 0; k < 4; k++) TUROK_MEM32(g_esp + 4u * k) = TUROK_MEM32(place + 0x18u + 4u * k);
+        memcpy((void *)((uintptr_t)g_esp + g_xbox_mem_offset), &set, 4);
+        range = g_esp;                                            /* the four floats */
+        g_esp -= 4; TUROK_MEM32(g_esp) = range;
+        g_esp -= 4; TUROK_MEM32(g_esp) = SOUND_DISTANCES;
+        g_esp -= 4; TUROK_MEM32(g_esp) = sound;
+        g_esp -= 4; TUROK_MEM32(g_esp) = 0;
+        sub_000D5530();
+        g_esp += 12 + 16;
+        g_eax = eax; g_ecx = ecx; g_edx = edx;
+    }
+}
+
 static void sound_reach_sub_0003B210(void)
 {
     static int on = -1;
@@ -3281,6 +3346,7 @@ static void sound_reach_sub_0003B210(void)
             memcpy((void *)((uintptr_t)(actor + 0x1D0u) + g_xbox_mem_offset), &range, 4);
             sub_0003B210();
             TUROK_MEM32(actor + 0x1D0u) = bits;
+            if (g_eax) water_fades(actor);
             return;
         }
     }
@@ -5162,6 +5228,42 @@ static void native_position(uint32_t self)                 /* sub_001B3BCA */
         bytes = sound_bytes(self, xbox_SoundPosition(TUROK_MEM16(self + V_HANDLES)));
     sound_lower(held);
     sound_return(bytes, 0);
+}
+
+/* ── A sound played again while it fades out (sub_000DB9F0) ─────
+ *
+ * thiscall (the sound), ret 8: play it. A stop fades it out first (state 7:
+ * the volume at +0x14 steps by +0x54 to the target at +0x50, 0), with the
+ * volume to go back to kept at +0x18. Played again before that has ended, the
+ * game marks it as playing but leaves the fade: it sinks to silence while it
+ * plays, and as every later start fades in to the volume it finds, it is
+ * never heard again until the level is loaded anew. A waterfall does this
+ * when the player lingers at the edge of its range. The fade is turned round
+ * instead, up to the volume kept, in the sound's own fade-in time (+0x30).
+ * The Xbox game's own fault; RECOMP_SOUND_REPLAY_FIX=0 leaves it. */
+#define SOUND_FADING_OUT 7u
+extern void sub_000DB9F0_gen(void);
+
+static void sound_fade_back(uint32_t sound, float rate)
+{
+    float kept = guest_float(sound + 0x18u), step = kept;
+    int32_t steps = (int32_t)(guest_float(sound + 0x30u) * rate);
+    uint32_t state = TUROK_MEM32(sound + 0x48u);
+    if (state < 3u || state > 6u) return;                         /* not started after all */
+    if (guest_float(sound + 0x50u) != 0.0f || !(kept > 0.0f)) return;
+    if (steps > 1) step = kept / (float)steps;
+    memcpy((void *)((uintptr_t)(sound + 0x50u) + g_xbox_mem_offset), &kept, 4);
+    memcpy((void *)((uintptr_t)(sound + 0x54u) + g_xbox_mem_offset), &step, 4);
+}
+
+void sub_000DB9F0(void)
+{
+    static int on = -1;
+    uint32_t sound = g_ecx, fading = TUROK_MEM32(sound + 0x48u) == SOUND_FADING_OUT, engine;
+    if (on < 0) { const char *text = getenv("RECOMP_SOUND_REPLAY_FIX"); on = !text || atoi(text) != 0; }
+    sub_000DB9F0_gen();
+    engine = TUROK_MEM32(SOUND_ENGINE);
+    if (on && fading && engine) sound_fade_back(sound, guest_float(engine + 0x24u));
 }
 
 /* ── Sound fades at any frame rate ──────────────────────────────

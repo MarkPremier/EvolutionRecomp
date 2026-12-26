@@ -41,6 +41,7 @@ static void put(uint32_t at, float value) { memcpy(memory + at, &value, 4); }
 #ifdef HAVE_GENERATED_PICKUP
 /* The actor's update gate, less the game object's own say. */
 static int game_holds;   /* the game object's own say: too far from the player */
+void sub_000D5530(void) {}   /* the sound engine; sound_replay.c has the water */
 void sub_0003B210(void) { sub_0003B1B0(); if (game_holds) g_eax = 0; }
 
 /* Past 60 units the game holds everything; what is drawn of the wildlife
