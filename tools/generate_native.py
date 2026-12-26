@@ -11,6 +11,9 @@ from pathlib import Path
 import sys
 
 
+SHARED_FILES = 8
+
+
 def generate(xbe, output):
     from x86_lift import Lift, load_xbe
     from run_linux import USA_XBE_SHA1
@@ -21,21 +24,28 @@ def generate(xbe, output):
     deltas = {int(address, 16): 1 for address in manifest["float_returns"]}
     read = load_xbe(xbe)
     # Finish translating every function before replacing any existing files.
-    sources = {}
+    sources, shared = {}, []
     for entry in manifest["functions"]:
         start, end = int(entry["start"], 16), int(entry["end"], 16)
         name = f"sub_{start:08X}"
         try:
-            sources[name + ".c"] = Lift(read, start, end, name + "_native", deltas,
-                                         ordered=entry.get("ordered", False)).run()
+            calls = {int(address, 16): delta for address, delta in entry.get("x87", {}).items()}
+            text = Lift(read, start, end, name + "_native", {**deltas, **calls},
+                        ordered=entry.get("ordered", False), shared=entry.get("shared", False),
+                        entry=entry.get("entry", 0)).run()
+            if entry.get("shared"): shared.append(text)
+            else: sources[name + ".c"] = text
         except SystemExit as error:
             raise ValueError(f"{name}: {error}") from error
+    # Those found by tools/find_lifts.py, several to a file: all of them or none.
+    for part in range(SHARED_FILES):
+        sources[f"shared_{part}.c"] = "\n".join(shared[part::SHARED_FILES])
     output.mkdir(parents=True, exist_ok=True)
     for name, text in sources.items():
         path = output / name
         if not path.exists() or path.read_text() != text:
             path.write_text(text)
-    print(f"Generated {len(sources)} native functions in {output}")
+    print(f"Generated {len(manifest['functions'])} native functions in {output}")
 
 
 def main():

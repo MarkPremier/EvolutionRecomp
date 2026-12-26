@@ -454,6 +454,7 @@ void sub_0017D5C0(void)
  * at 21:9 one 12 units out was in view at the sides. Outdoors the smaller
  * disc keeps the map's detail. RECOMP_SHADOW_AROUND sets both. */
 extern void sub_0017DAF0_gen(void);
+extern void sub_0017DAF0_body(void);
 extern void sub_0001FD20_gen(void);
 extern int video_settings_indoor_level(void);
 
@@ -474,7 +475,7 @@ void sub_0017DAF0(void)
         float distance = video_settings_enhanced_shadows() ? s_shadow_distance : s_game_shadow_distance;
         memcpy((void *)((uintptr_t)(g_ecx + 0x40Cu) + g_xbox_mem_offset), &distance, 4);
     }
-    sub_0017DAF0_gen();
+    sub_0017DAF0_body();
     s_shadow_fit = 0;
 }
 
@@ -551,6 +552,7 @@ void sub_0001FD60(void)
  * Xbox shadows keep that; enhanced ones cast every model the manager offers,
  * and the light camera clips the rest (RECOMP_SHADOW_OFFSCREEN=0: not). */
 extern void sub_000F21B0_gen(void);
+extern void sub_000F21B0_body(void);
 
 /* Its caller, the shadow pass's actor loop in sub_0017E2D0, holds the actor
  * in esi (position +0x38/+0x3C/+0x40, y up). With enhanced shadows the
@@ -623,7 +625,7 @@ void sub_000F21B0(void)
         birds = getenv("RECOMP_SHADOW_BIRDS") && atoi(getenv("RECOMP_SHADOW_BIRDS")) != 0;
         if (getenv("RECOMP_SHADOW_BIRD_HEIGHT")) bird_height = (float)atof(getenv("RECOMP_SHADOW_BIRD_HEIGHT"));
     }
-    sub_000F21B0_gen();
+    sub_000F21B0_body();
     if (!video_settings_enhanced_shadows()) return;   /* Xbox shadows: the game's verdict */
     if (offscreen) g_eax = 1;
     if (!birds && actor && TUROK_MEM32(actor) == FLYING_INDIGENOUS_AI_VTABLE &&
@@ -858,6 +860,7 @@ extern void sub_0011E9E0_gen(void);
 extern void sub_00122CD0_gen(void);
 extern void sub_001421B0_gen(void);
 extern void sub_00038E10_gen(void);
+extern void sub_00038E10_body(void);
 
 void sub_0011B220(void)   /* scoped gun (this-call, ret) */
 {
@@ -898,7 +901,7 @@ void sub_001421B0(void)   /* turn the view (this-call, ret 12) */
 void sub_00038E10(void)   /* set the aim point (this-call, ret 4) */
 {
     if (s_wobble_held && TUROK_MEM32(g_esp) == 0x00122F58u) { g_esp += 8; return; }
-    sub_00038E10_gen();
+    sub_00038E10_body();
 }
 
 /* ── Enemy fire chance at high frame rates (issue #20) ───────────
@@ -1444,8 +1447,10 @@ extern void sub_000671B0(void);
 extern void sub_000A09B0_gen(void);
 extern void sub_000D58A0_gen(void);
 extern void sub_000E90F0_gen(void);
+extern void sub_000E90F0_body(void);
 extern void sub_000BBDF0_gen(void);
 extern void sub_000E6CD0_gen(void);
+extern void sub_000E6CD0_body(void);
 extern void sub_000BBB30_gen(void);
 extern RECOMP_TLS uint32_t g_ebx, g_ebp;
 
@@ -1694,7 +1699,7 @@ void sub_000E6CD0(void)
     }
     if (at_group && group == 1u && s_groups == GROUPS_DECALS_ONLY) split_group1(batch);
     before = order_put();
-    sub_000E6CD0_gen();
+    sub_000E6CD0_body();
     order_note("000E6CD0", before);
 }
 
@@ -1787,7 +1792,7 @@ void sub_000E90F0(void)
     if (ret == 0x5224Eu && g_frame_this && TUROK_MEM32(g_frame_this + 0x17Cu) && particles_last_on()) {
         uint32_t see_through = TUROK_MEM32(list + 0x30DCu), solid;
         TUROK_MEM32(list + 0x30DCu) = 0;
-        call_list_method(list, sub_000E90F0_gen);
+        call_list_method(list, sub_000E90F0_body);
         order_note("world, solid", before);
         before = order_put();
         solid = TUROK_MEM32(list + 0x30D8u);
@@ -1810,7 +1815,7 @@ void sub_000E90F0(void)
             if (count && !node && nv2a_gpu_available()) {
                 uint32_t index = 0;
                 push_marker(0x5EE00006u);
-                call_list_method(list, sub_000E90F0_gen);
+                call_list_method(list, sub_000E90F0_body);
                 for (node = see_through; index < count; node = TUROK_MEM32(node + 0x38u))
                     TUROK_MEM32(node + 0x3Cu) = items[index++];
                 TUROK_MEM32(list + 0x30D8u) = 0;
@@ -1820,13 +1825,13 @@ void sub_000E90F0(void)
             }
         }
         g_ecx = list;
-        sub_000E90F0_gen();
+        sub_000E90F0_body();
         if (see_through_fade_on()) push_marker(0x5EE00002u);
         TUROK_MEM32(list + 0x30D8u) = solid;
         order_note("world, see-through", before);
         return;
     }
-    sub_000E90F0_gen();
+    sub_000E90F0_body();
     order_note("000E90F0", before);
 }
 
@@ -2314,6 +2319,7 @@ extern void sub_00021A90_gen(void);
  * as it is. */
 extern void sub_00020030_gen(void);
 extern void sub_00020EE0_gen(void);
+extern void sub_00020EE0_body(void);
 extern float video_settings_wide_factor(void);
 static int s_cull_widen;
 
@@ -2333,7 +2339,7 @@ void sub_00020030(void)
 void sub_00020EE0(void)
 {
     s_cull_widen++;
-    sub_00020EE0_gen();
+    sub_00020EE0_body();
     s_cull_widen--;
 }
 
@@ -2357,6 +2363,7 @@ void sub_00020EE0(void)
  * (default 40), so a particle is dropped only well off the screen. The
  * widened horizontal angle and its margin stay under 170 degrees. */
 extern void sub_0001FE00_gen(void);
+extern void sub_0001FE00_body(void);
 extern void sub_000BA200_gen(void);
 extern void sub_000BA3B0_gen(void);
 static int s_fov_widen;
@@ -2412,7 +2419,7 @@ void sub_0001FE00(void)
 {
     uint32_t out = TUROK_MEM32(g_esp + 4), site = TUROK_MEM32(g_esp);
     float wide = video_settings_wide_factor();
-    sub_0001FE00_gen();
+    sub_0001FE00_body();
     if (out && (site == 0x000EECA0u || site == 0x000F04DEu)) lod_adjust(out, site);
     if (s_fov_widen && out) {
         float fov = guest_float(out), limit = 2.967f - s_fov_margin;   /* 170 degrees */
@@ -2444,10 +2451,12 @@ void sub_000BA3B0(void)
  * (sub_00021860, sub_00022590: the models' bounding spheres, sub_00180720). */
 extern void sub_00021740_gen(void);
 extern void sub_00021860_gen(void);
+extern void sub_00021860_body(void);
 extern void sub_00022590_gen(void);
+extern void sub_00022590_body(void);
 void sub_00021740(void) { s_cull_widen++; sub_00021740_gen(); s_cull_widen--; }
-void sub_00021860(void) { s_cull_widen++; sub_00021860_gen(); s_cull_widen--; }
-void sub_00022590(void) { s_cull_widen++; sub_00022590_gen(); s_cull_widen--; }
+void sub_00021860(void) { s_cull_widen++; sub_00021860_body(); s_cull_widen--; }
+void sub_00022590(void) { s_cull_widen++; sub_00022590_body(); s_cull_widen--; }
 extern RECOMP_TLS uint16_t g_fp_control_word;
 
 /* One x87 operation's result as the generated code rounds it: to float
@@ -2965,13 +2974,14 @@ void sub_001642A0(void)
  * frame's mouse counts are taken (video_settings_mouse_look) for the turn
  * functions below, and the menu pointer runs. */
 extern void sub_0002F580_gen(void);
+extern void sub_0002F580_body(void);
 static void subtitles(void);   /* below */
 static void mark_voices(void);
 static void sound_fades(void);
 
 void sub_0002F580(void)
 {
-    sub_0002F580_gen();
+    sub_0002F580_body();
     video_settings_mouse_look();
     subtitles();
     mark_voices();
@@ -3543,6 +3553,7 @@ void recomp_unimpl(const char *text, uint32_t va)
  * own orientation is not something collision should bend: for that caller
  * the turn is taken as given. RECOMP_PATH_TURN_DIRECT=0 turns this off. */
 extern void sub_00042450_gen(void);
+extern void sub_00042450_body(void);
 void sub_00042450(void)
 {
     static int direct = -1;
@@ -3555,7 +3566,7 @@ void sub_00042450(void)
     flags = TUROK_MEM32(actor + 0x34u);
     lift = direct && TUROK_MEM32(g_esp) == 0x00080EB1u && TUROK_MEM32(g_esp + 4) && !(flags & 4u);
     if (lift) TUROK_MEM32(actor + 0x34u) = flags | 4u;
-    sub_00042450_gen();
+    sub_00042450_body();
     if (lift) TUROK_MEM32(actor + 0x34u) &= ~4u;
 }
 
@@ -3627,6 +3638,7 @@ void sub_00163180(void)
  * tests only (the call from 0x832F0), a box holds points within a
  * hundredth of a unit of its faces. RECOMP_ZONE_TOLERANCE=0 turns it off. */
 extern void sub_000B6490_gen(void);
+extern void sub_000B6490_body(void);
 void sub_000B6490(void)
 {
     static int enabled = -1;
@@ -3646,7 +3658,7 @@ void sub_000B6490(void)
         g_esp += 8;   /* ret 4 */
         return;
     }
-    sub_000B6490_gen();
+    sub_000B6490_body();
 }
 
 void sub_0007F820(void)
@@ -6480,6 +6492,7 @@ static void bounce_call(void (*gen)(void), int which)
  * more than 0.02 lower, the height before and after and the code addresses
  * on the guest stack (callers, innermost first) -- the first 400. */
 extern void sub_0003F380_gen(void);
+extern void sub_0003F380_body(void);
 
 void sub_0003F380(void)
 {
@@ -6501,7 +6514,7 @@ void sub_0003F380(void)
             fprintf(stderr, "\n");
         }
     }
-    sub_0003F380_gen();
+    sub_0003F380_body();
 }
 
 void sub_00088BC0(void) { bounce_call(sub_00088BC0_gen, 0); }
@@ -6568,6 +6581,7 @@ extern void xbox_WatchArmVa(uint32_t va);
 extern void sub_0014CC30_gen(void);
 extern void sub_0014CDE0_gen(void);
 extern void sub_00150590_gen(void);
+extern void sub_00150590_body(void);
 
 static float player_health(uint32_t self)
 {
@@ -6714,12 +6728,12 @@ void sub_00150590(void)
     uint32_t self = g_ecx;
     float before, after, seconds;
     if (!fall_trace()) {
-        sub_00150590_gen();
+        sub_00150590_body();
         return;
     }
     seconds = guest_float(g_esp + 4u);
     before = player_health(self);
-    sub_00150590_gen();
+    sub_00150590_body();
     after = player_health(self);
     if (after != before) {
         fprintf(stderr, "[FLY] health %.1f -> %.1f in the flight update (%.5f s);", before, after, seconds);
@@ -7321,13 +7335,14 @@ void sub_001425C0(void)
  * fps step. At 60 fps and below nothing changes.
  * RECOMP_STEP_LIFT_FIX=0: as the game has it. */
 extern void sub_00041C90_gen(void);
+extern void sub_00041C90_body(void);
 void sub_00041C90(void)
 {
     static int enabled = -1;
     uint32_t caller = TUROK_MEM32(g_esp), hit = TUROK_MEM32(g_esp + 8u);
     float seconds, fraction;
     if (enabled < 0) enabled = !(getenv("RECOMP_STEP_LIFT_FIX") && *getenv("RECOMP_STEP_LIFT_FIX") == '0');
-    sub_00041C90_gen();
+    sub_00041C90_body();
     if (!enabled || caller != 0x0004468Du || !hit) return;
     seconds = frame_seconds();
     fraction = guest_float(hit + 0x14u);
@@ -7428,6 +7443,7 @@ void sub_00039FF0(void)
     sub_00039FF0_gen();
 }
 extern void sub_001686C0_gen(void);
+extern void sub_001686C0_body(void);
 extern void sub_00139210_gen(void);
 
 void sub_001686C0(void)
@@ -7446,7 +7462,7 @@ void sub_001686C0(void)
             return;
         }
     }
-    sub_001686C0_gen();
+    sub_001686C0_body();
 }
 
 void sub_00139210(void)
@@ -8026,19 +8042,36 @@ static void lifted_load(const LiftedRegs *s)
 /* 1 once lifted bodies run with nothing checked: each LIFTED_LEAF then
  * calls its body straight away (this function was 2% of the game thread). */
 static int s_lifted_direct = -1;
+static int s_lift_checking;
+extern unsigned xbox_KernelCallsMade(void);
 
-static void lifted_run(const char *name, void (*native)(void), void (*original)(void), unsigned *calls)
+static void lifted_run(const char *name, void (*native)(void), void (*original)(void),
+                       unsigned *calls /* made, compared, wanted */)
 {
     static int on = -1, every = -1;
     static uint8_t *before, *after;
     uint8_t *ram = (uint8_t *)(uintptr_t)g_xbox_mem_offset;
     LiftedRegs entry, native_regs, original_regs;
     uint32_t page, differ = 0;
+    unsigned kernel;
     if (on < 0) on = native_enabled("RECOMP_NATIVE_LIFTED");
     if (every < 0) { const char *v = getenv("RECOMP_LIFT_VERIFY"); every = v ? atoi(v) : 0; }
     if (s_lifted_direct < 0) s_lifted_direct = on && every <= 0;
     if (!on || !native) { original(); return; }
-    if (every <= 0 || ++*calls % (unsigned)every) { native(); return; }
+    if (every > 0) {   /* RECOMP_LIFT_VERIFY_AFTER=<s>: from that many seconds after the first call */
+        static time_t from;
+        if (!from) { const char *after = getenv("RECOMP_LIFT_VERIFY_AFTER"); from = time(NULL) + (after ? atoi(after) : 0); }
+        if (time(NULL) < from) { native(); return; }
+        if (!calls[2]) {   /* RECOMP_LIFT_VERIFY_ONLY=<names>: these alone */
+            const char *only = getenv("RECOMP_LIFT_VERIFY_ONLY");
+            calls[2] = !only || strstr(only, name) ? 1u : 2u;
+        }
+        if (calls[2] == 2u) { native(); return; }
+    }
+    /* A checked call's own calls are not checked again: there is one pair of
+     * snapshots. The 1st, 2nd, 4th, 8th... call are checked besides every nth,
+     * for the functions that seldom run. */
+    if (every <= 0 || s_lift_checking || (++*calls % (unsigned)every && (*calls & (*calls - 1u)))) { native(); return; }
     {   /* RECOMP_LIFT_VERIFY_SELF=1: the generated code against itself, the background's differences */
         static int self = -1;
         if (self < 0) self = getenv("RECOMP_LIFT_VERIFY_SELF") && *getenv("RECOMP_LIFT_VERIFY_SELF") == '1';
@@ -8049,9 +8082,16 @@ static void lifted_run(const char *name, void (*native)(void), void (*original)(
         after = (uint8_t *)malloc(LIFTED_RAM);
         if (!before || !after) { every = 0; native(); return; }
     }
+    s_lift_checking = 1;
+    kernel = xbox_KernelCallsMade();
     lifted_save(&entry);
     memcpy(before, ram, LIFTED_RAM);
     native();
+    s_lift_checking = 0;
+    /* It called the kernel: a file read or memory given out cannot be undone. */
+    if (xbox_KernelCallsMade() != kernel) return;
+    s_lift_checking = 1;
+    if (!(calls[1]++)) fprintf(stderr, "[LIFTED] %s: compared\n", name);
     lifted_save(&native_regs);
     memcpy(after, ram, LIFTED_RAM);
     for (page = 0; page < LIFTED_RAM; page += 4096u)   /* back as it was */
@@ -8074,6 +8114,7 @@ static void lifted_run(const char *name, void (*native)(void), void (*original)(
                 fprintf(stderr, "[LIFTED] %s: %08X lifted %08X, generated %08X\n", name, page + i, a, b);
         }
     }
+    s_lift_checking = 0;
     native_regs.top &= 7; original_regs.top &= 7;
     if (memcmp(native_regs.r, original_regs.r, sizeof native_regs.r) || native_regs.top != original_regs.top ||
             native_regs.cc != original_regs.cc || memcmp(&native_regs.xmm0, &original_regs.xmm0, sizeof native_regs.xmm0) ||
@@ -8099,19 +8140,19 @@ static void lifted_run(const char *name, void (*native)(void), void (*original)(
     extern void sub_##addr##_gen(void);                                                      \
     void sub_##addr##_library(void)                                                          \
     {                                                                                        \
-        static unsigned calls;                                                               \
+        static unsigned calls[3];                                                            \
         void (*native)(void) = LIFTED_NATIVE_##addr;                                         \
         if (native && s_lifted_direct > 0) { native(); return; }                             \
-        lifted_run("sub_" #addr, native, sub_##addr##_gen, &calls);                          \
+        lifted_run("sub_" #addr, native, sub_##addr##_gen, calls);                           \
     }
 #define LIFTED_LEAF(addr)                                                                    \
     extern void sub_##addr##_gen(void);                                                      \
     void sub_##addr(void)                                                                    \
     {                                                                                        \
-        static unsigned calls;                                                               \
+        static unsigned calls[3];                                                            \
         void (*native)(void) = LIFTED_NATIVE_##addr;                                         \
         if (native && s_lifted_direct > 0) { native(); return; }                             \
-        lifted_run("sub_" #addr, native, sub_##addr##_gen, &calls);                          \
+        lifted_run("sub_" #addr, native, sub_##addr##_gen, calls);                           \
     }
 
 #ifdef RECOMP_HAVE_LIFTED_00070930
@@ -8818,12 +8859,12 @@ extern uint32_t g_frame_this;
 extern void sub_00052140_gen(void);
 void sub_00052140(void)
 {
-    static unsigned calls;
+    static unsigned calls[3];
     void (*native)(void) = LIFTED_NATIVE_00052140;
     uint32_t outer = g_frame_this;
     g_frame_this = g_ecx;
     if (native && s_lifted_direct > 0) native();
-    else lifted_run("sub_00052140", native, sub_00052140_gen, &calls);
+    else lifted_run("sub_00052140", native, sub_00052140_gen, calls);
     g_frame_this = outer;
 }
 LIFTED_LEAF(0002FA30)
@@ -8882,10 +8923,10 @@ static int lifted_enabled(void)
 #define LIFTED_WRAPPED(addr)                                                                 \
     int sub_##addr##_lifted(void)                                                            \
     {                                                                                        \
-        static unsigned calls;                                                               \
+        static unsigned calls[3];                                                            \
         void (*native)(void) = LIFTED_NATIVE_##addr;                                         \
         if (!native || !lifted_enabled()) return 0;                                          \
-        lifted_run("sub_" #addr, native, sub_##addr##_gen, &calls);                          \
+        lifted_run("sub_" #addr, native, sub_##addr##_gen, calls);                           \
         return 1;                                                                            \
     }
 LIFTED_WRAPPED(00021A90)
@@ -8898,9 +8939,323 @@ LIFTED_WRAPPED(00015DE0)
 extern void sub_0003C9E0_gen(void);
 void sub_0003C9E0_lifted(void)
 {
-    static unsigned calls;
-    lifted_run("sub_0003C9E0", LIFTED_NATIVE_0003C9E0, sub_0003C9E0_gen, &calls);
+    static unsigned calls[3];
+    lifted_run("sub_0003C9E0", LIFTED_NATIVE_0003C9E0, sub_0003C9E0_gen, calls);
 }
+
+/* ── Functions lifted in bulk ───────────────────────────────
+ *
+ * The rest of what a profile of sixteen levels finds the game thread in, each
+ * too small to be worth reading: found, listed here and in native_lifts.json
+ * by tools/find_lifts.py, made into src/native/shared_*.c by
+ * tools/generate_native.py, checked by RECOMP_LIFT_VERIFY like the others.
+ * They keep the game's memory accesses in its order, as some of them may share
+ * data with another thread. LIFTED_BODY: one that is wrapped above, whose own
+ * code is called as sub_X_body. */
+#ifdef RECOMP_HAVE_LIFTED_SHARED
+#define SHARED_NATIVE(addr) sub_##addr##_native
+#else
+#define SHARED_NATIVE(addr) NULL
+#endif
+#define LIFTED_AS(addr, name)                                                                \
+    extern void sub_##addr##_gen(void);                                                      \
+    extern void sub_##addr##_native(void);                                                   \
+    void name(void)                                                                          \
+    {                                                                                        \
+        static unsigned calls[3];                                                            \
+        void (*native)(void) = SHARED_NATIVE(addr);                                          \
+        if (native && s_lifted_direct > 0) { native(); return; }                             \
+        lifted_run("sub_" #addr, native, sub_##addr##_gen, calls);                           \
+    }
+#define LIFTED_SHARED(addr) LIFTED_AS(addr, sub_##addr)
+#define LIFTED_BODY(addr) LIFTED_AS(addr, sub_##addr##_body)
+/* find_lifts.py: */
+LIFTED_BODY(0001FE00)
+LIFTED_BODY(00020EE0)
+LIFTED_BODY(00021860)
+LIFTED_BODY(00022590)
+LIFTED_BODY(0002F580)
+LIFTED_BODY(00038E10)
+LIFTED_BODY(0003F380)
+LIFTED_BODY(00041C90)
+LIFTED_BODY(00042450)
+LIFTED_BODY(000B6490)
+LIFTED_BODY(000E6CD0)
+LIFTED_BODY(000E90F0)
+LIFTED_BODY(000F21B0)
+LIFTED_BODY(00150590)
+LIFTED_BODY(001686C0)
+LIFTED_BODY(0017DAF0)
+LIFTED_SHARED(000154E0)
+LIFTED_SHARED(000178F0)
+LIFTED_SHARED(000183C0)
+LIFTED_SHARED(00018480)
+LIFTED_SHARED(00019B00)
+LIFTED_SHARED(0001A610)
+LIFTED_SHARED(0001A880)
+LIFTED_SHARED(0001BFB0)
+LIFTED_SHARED(0001C5C0)
+LIFTED_SHARED(0001D590)
+LIFTED_SHARED(0001D810)
+LIFTED_SHARED(0001DF50)
+LIFTED_SHARED(0001FDA0)
+LIFTED_SHARED(0001FE10)
+LIFTED_SHARED(000201B0)
+LIFTED_SHARED(000209D0)
+LIFTED_SHARED(00022D90)
+LIFTED_SHARED(00022E50)
+LIFTED_SHARED(00023BA0)
+LIFTED_SHARED(00023BC0)
+LIFTED_SHARED(00023C10)
+LIFTED_SHARED(00023C40)
+LIFTED_SHARED(00023C80)
+LIFTED_SHARED(00023CC0)
+LIFTED_SHARED(00023EB0)
+LIFTED_SHARED(00023FD0)
+LIFTED_SHARED(000245A0)
+LIFTED_SHARED(00024AA0)
+LIFTED_SHARED(00025710)
+LIFTED_SHARED(000267B0)
+LIFTED_SHARED(00027240)
+LIFTED_SHARED(00028B40)
+LIFTED_SHARED(00029900)
+LIFTED_SHARED(0002CA60)
+LIFTED_SHARED(0002FA60)
+LIFTED_SHARED(0002FC30)
+LIFTED_SHARED(0002FE00)
+LIFTED_SHARED(000305B0)
+LIFTED_SHARED(00030630)
+LIFTED_SHARED(000319D0)
+LIFTED_SHARED(00031BA0)
+LIFTED_SHARED(00031CF0)
+LIFTED_SHARED(00033630)
+LIFTED_SHARED(00033660)
+LIFTED_SHARED(000338D0)
+LIFTED_SHARED(00033C50)
+LIFTED_SHARED(00035380)
+LIFTED_SHARED(00035560)
+LIFTED_SHARED(000355F0)
+LIFTED_SHARED(00035640)
+LIFTED_SHARED(00035690)
+LIFTED_SHARED(000356C0)
+LIFTED_SHARED(00035A80)
+LIFTED_SHARED(00038690)
+LIFTED_SHARED(000386F0)
+LIFTED_SHARED(000387F0)
+LIFTED_SHARED(00038820)
+LIFTED_SHARED(00038FA0)
+LIFTED_SHARED(000390D0)
+LIFTED_SHARED(000392E0)
+LIFTED_SHARED(0003A250)
+LIFTED_SHARED(0003A3C0)
+LIFTED_SHARED(0003A660)
+LIFTED_SHARED(0003A6A0)
+LIFTED_SHARED(0003A720)
+LIFTED_SHARED(0003A7A0)
+LIFTED_SHARED(0003AAE0)
+LIFTED_SHARED(0003ACE0)
+LIFTED_SHARED(0003AE90)
+LIFTED_SHARED(0003B1B0)
+LIFTED_SHARED(0003B210)
+LIFTED_SHARED(0003B460)
+LIFTED_SHARED(0003B580)
+LIFTED_SHARED(0003B660)
+LIFTED_SHARED(0003B770)
+LIFTED_SHARED(0003D450)
+LIFTED_SHARED(0003EF40)
+LIFTED_SHARED(0003FFD0)
+LIFTED_SHARED(00040460)
+LIFTED_SHARED(00046480)
+LIFTED_SHARED(000485E0)
+LIFTED_SHARED(0004AA70)
+LIFTED_SHARED(0004BFB0)
+LIFTED_SHARED(0004EE00)
+LIFTED_SHARED(00052010)
+LIFTED_SHARED(000525F0)
+LIFTED_SHARED(000556B0)
+LIFTED_SHARED(00057120)
+LIFTED_SHARED(0005B1D0)
+LIFTED_SHARED(0005B830)
+LIFTED_SHARED(0005CFD0)
+LIFTED_SHARED(0005DDA0)
+LIFTED_SHARED(0005F230)
+LIFTED_SHARED(00065330)
+LIFTED_SHARED(000657E0)
+LIFTED_SHARED(00066860)
+LIFTED_SHARED(00066A90)
+LIFTED_SHARED(000673D0)
+LIFTED_SHARED(00067490)
+LIFTED_SHARED(000674C0)
+LIFTED_SHARED(00069A50)
+LIFTED_SHARED(0006A540)
+LIFTED_SHARED(0006D790)
+LIFTED_SHARED(0006D7D0)
+LIFTED_SHARED(0006DA10)
+LIFTED_SHARED(0006DD70)
+LIFTED_SHARED(0006DDA0)
+LIFTED_SHARED(0006E860)
+LIFTED_SHARED(0006E890)
+LIFTED_SHARED(0006E930)
+LIFTED_SHARED(0006E970)
+LIFTED_SHARED(00070B20)
+LIFTED_SHARED(00070C30)
+LIFTED_SHARED(00071880)
+LIFTED_SHARED(00071E00)
+LIFTED_SHARED(00072BC0)
+LIFTED_SHARED(00072EE0)
+LIFTED_SHARED(00073520)
+LIFTED_SHARED(00076EB0)
+LIFTED_SHARED(0007E810)
+LIFTED_SHARED(0007EB60)
+LIFTED_SHARED(0007ECE0)
+LIFTED_SHARED(0007F090)
+LIFTED_SHARED(00081720)
+LIFTED_SHARED(00081740)
+LIFTED_SHARED(000832A0)
+LIFTED_SHARED(000833B0)
+LIFTED_SHARED(000865C0)
+LIFTED_SHARED(00087690)
+LIFTED_SHARED(000893A0)
+LIFTED_SHARED(00089410)
+LIFTED_SHARED(00089580)
+LIFTED_SHARED(00089730)
+LIFTED_SHARED(00089850)
+LIFTED_SHARED(000898A0)
+LIFTED_SHARED(000899E0)
+LIFTED_SHARED(0008A0E0)
+LIFTED_SHARED(0008A3A0)
+LIFTED_SHARED(0008A430)
+LIFTED_SHARED(0008D800)
+LIFTED_SHARED(0008D8C0)
+LIFTED_SHARED(0008DA70)
+LIFTED_SHARED(0008E860)
+LIFTED_SHARED(0008EE70)
+LIFTED_SHARED(0008F600)
+LIFTED_SHARED(0008FA80)
+LIFTED_SHARED(0008FC30)
+LIFTED_SHARED(00090300)
+LIFTED_SHARED(00091300)
+LIFTED_SHARED(00091430)
+LIFTED_SHARED(000916A0)
+LIFTED_SHARED(00091910)
+LIFTED_SHARED(00091B20)
+LIFTED_SHARED(00093490)
+LIFTED_SHARED(00093DF0)
+LIFTED_SHARED(000949A0)
+LIFTED_SHARED(00094D00)
+LIFTED_SHARED(000952F0)
+LIFTED_SHARED(000957D0)
+LIFTED_SHARED(00095960)
+LIFTED_SHARED(00097EF0)
+LIFTED_SHARED(0009C1C0)
+LIFTED_SHARED(000A04C0)
+LIFTED_SHARED(000A0760)
+LIFTED_SHARED(000A08A0)
+LIFTED_SHARED(000ACA40)
+LIFTED_SHARED(000ACCC0)
+LIFTED_SHARED(000ACE30)
+LIFTED_SHARED(000B99E0)
+LIFTED_SHARED(000BA120)
+LIFTED_SHARED(000BAB00)
+LIFTED_SHARED(000BB1D0)
+LIFTED_SHARED(000BF430)
+LIFTED_SHARED(000BF570)
+LIFTED_SHARED(000BFB20)
+LIFTED_SHARED(000BFD20)
+LIFTED_SHARED(000C00C0)
+LIFTED_SHARED(000C9F20)
+LIFTED_SHARED(000CA7E0)
+LIFTED_SHARED(000CAD10)
+LIFTED_SHARED(000CADF0)
+LIFTED_SHARED(000CAEC0)
+LIFTED_SHARED(000CF0C0)
+LIFTED_SHARED(000CF410)
+LIFTED_SHARED(000CF4E0)
+LIFTED_SHARED(000CF570)
+LIFTED_SHARED(000CF6B0)
+LIFTED_SHARED(000CF7F0)
+LIFTED_SHARED(000CF980)
+LIFTED_SHARED(000D0000)
+LIFTED_SHARED(000D0240)
+LIFTED_SHARED(000D0540)
+LIFTED_SHARED(000D0640)
+LIFTED_SHARED(000D0710)
+LIFTED_SHARED(000D0870)
+LIFTED_SHARED(000D0970)
+LIFTED_SHARED(000D1520)
+LIFTED_SHARED(000D7B30)
+LIFTED_SHARED(000DF810)
+LIFTED_SHARED(000E6790)
+LIFTED_SHARED(000E6AB0)
+LIFTED_SHARED(000E6C50)
+LIFTED_SHARED(000E7300)
+LIFTED_SHARED(000E7960)
+LIFTED_SHARED(000E7B70)
+LIFTED_SHARED(000E7C10)
+LIFTED_SHARED(000E7DA0)
+LIFTED_SHARED(000E8A20)
+LIFTED_SHARED(000E8E00)
+LIFTED_SHARED(000EA940)
+LIFTED_SHARED(000EE630)
+LIFTED_SHARED(000F1690)
+LIFTED_SHARED(000F29F0)
+LIFTED_SHARED(000F4F34)
+LIFTED_SHARED(000F50D0)
+LIFTED_SHARED(000F523A)
+LIFTED_SHARED(000FDEA0)
+LIFTED_SHARED(00104C8C)
+LIFTED_SHARED(001060D0)
+LIFTED_SHARED(00115C30)
+LIFTED_SHARED(001250D0)
+LIFTED_SHARED(00125C50)
+LIFTED_SHARED(00126E50)
+LIFTED_SHARED(00137200)
+LIFTED_SHARED(0013EB70)
+LIFTED_SHARED(0014E620)
+LIFTED_SHARED(0014E9E0)
+LIFTED_SHARED(00167720)
+LIFTED_SHARED(00169470)
+LIFTED_SHARED(0016AAE0)
+LIFTED_SHARED(0017FE20)
+LIFTED_SHARED(00180520)
+LIFTED_SHARED(00180720)
+LIFTED_SHARED(00181090)
+LIFTED_SHARED(001817D0)
+LIFTED_SHARED(001A6C99)
+LIFTED_SHARED(001A6D15)
+LIFTED_SHARED(001A72D9)
+LIFTED_SHARED(001A7A6F)
+LIFTED_SHARED(001A7A9E)
+LIFTED_SHARED(001A7ACA)
+LIFTED_SHARED(001A7BAC)
+LIFTED_SHARED(001A8388)
+LIFTED_SHARED(001A84DE)
+LIFTED_SHARED(001A88B8)
+LIFTED_SHARED(001A8955)
+LIFTED_SHARED(001A89A5)
+LIFTED_SHARED(001A8A94)
+LIFTED_SHARED(001A8B02)
+LIFTED_SHARED(001A8B81)
+LIFTED_SHARED(001A8D35)
+LIFTED_SHARED(001A91D1)
+LIFTED_SHARED(001A9368)
+LIFTED_SHARED(001A967E)
+LIFTED_SHARED(001A98A7)
+LIFTED_SHARED(001A99E9)
+LIFTED_SHARED(001A9F29)
+LIFTED_SHARED(001A9F7A)
+LIFTED_SHARED(001A9FCD)
+LIFTED_SHARED(001AA01D)
+LIFTED_SHARED(001AA174)
+LIFTED_SHARED(001AA48D)
+LIFTED_SHARED(001AA80C)
+LIFTED_SHARED(001AAEEC)
+LIFTED_SHARED(001AB082)
+LIFTED_SHARED(001AB17A)
+LIFTED_SHARED(001AB548)
+LIFTED_SHARED(001AB5B0)
+LIFTED_SHARED(001AB965)
+/* find_lifts.py ends */
 
 /* Direct3D, native_d3d.c: defined there, listed here for the recompiler
  * (tools/recomp/manual_scan.py), which then names its own code sub_X_gen. */
