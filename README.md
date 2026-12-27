@@ -953,9 +953,10 @@ past the game's square.
   (`RECOMP_BODIES`); beyond that the oldest fades. Enemies blown apart and
   those that come back leave none, and the flying levels keep none. What is
   left counts for nothing in the game, but shots hit it as they hit the
-  dead: it bleeds, a soldier's twitches and loses the arm, leg or head that
-  was hit, and one shot of more than 220 damage blows it apart (as on the
-  Xbox, the rocket launcher's blast leaves the dead alone). Nobody walks
+  dead: it bleeds and a soldier's twitches, but no part comes off and it is
+  not blown apart, which looked odd on one that had lain a while (in the
+  first five seconds the dead are still the game's own, and both happen as
+  on the Xbox). Nobody walks
   into a body and nobody's sight stops at one. A plain actor's model is
   never posed again, so a twitching body's is, each frame, with what it wears
   and holds. The game moves a twitch on by one of its 49 steps a frame, the

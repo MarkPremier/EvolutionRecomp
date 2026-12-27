@@ -37,12 +37,14 @@
  * Shots hit it as they hit the dead. What the level's sweep (sub_00053F50)
  * asks of an actor is +0x30 bit 0x80, its shapes at +0x8C and a category at
  * +0x24 that the mover looks for; the shapes lie along the joints of its
- * skeleton, +0x1E4, and its material picks the blood. The game puts its dead
+ * skeleton, +0x1E4, and its surface picks what a hit looks like. The game puts its dead
  * in category 0x8000 (sub_0013CF20), which only shots look for: nobody walks
  * into them, and nobody's sight stops at them. So the body gets the shapes,
- * the skeleton, the material and that category; it has no health and counts
- * for nothing still. The material is one thing of many at +0x1F4,
- * at its +0x50, shared and never freed. What moves an actor is there too, at
+ * the skeleton, the surface and that category; it has no health and counts
+ * for nothing still. The surface is one number of many things at +0x1F4,
+ * at its +0x10 (sub_0007ECE0 asks there when neither the hit nor the shape
+ * has one): 4 is flesh, and each weapon has a spurt of blood for it; with none
+ * a shot raises the dust it does from stone. What moves an actor is there too, at
  * its +0x20, and stays with the enemy: it calls the actor by the enemy's
  * table, where a plain actor's has long ended (at +0x190), every frame. Which
  * parts of a model are hidden, a leg shot off, is the actor's as well, at
@@ -56,18 +58,12 @@
 #define LEFT_MAX       256
 #define FADE_SECONDS   1.5f
 #define THE_DEAD       0x8000u          /* a category (above) */
+#define SURFACE        0x10u            /* at an actor's +0x1F4 (above) */
 #define HUMAN_VTABLE   0x0021DF50u      /* HumanAI */
 #define HUMAN_DAMAGE   0x001356D0u      /* its TakeDamage */
 #define ENGINE_MODEL   0x002084A0u      /* the engine's jointed model */
 #define NAME_FIREBONE  0x0020D1A0u      /* "FireBone" */
-#define NAME_GIB1      0x0021E510u
-#define NAME_GIB2      0x0021E508u
-#define NAME_BIGGIB    0x0021E518u      /* the blood of a human blown apart */
-#define OVERKILL       0x0021E548u      /* -220 */
 #define TWITCH_ANGLE   0x0021E550u
-#define NAME_HEADPOOF  0x0021DE98u      /* the effects where a part was */
-#define NAME_BLOOD     0x0021DE6Cu
-#define ENOUGH         0x0021DF20u      /* 25: a shot that takes a part off */
 #define TWITCHES       16
 #define TWITCH_SIZE    0x8C0u
 
@@ -93,16 +89,11 @@ extern void sub_00040C90(void);         /* actor: have what +0x1F4 is, below */
 extern void sub_000810A0(void);         /* skeleton: Joint(name), -1 for none */
 extern void sub_000810C0(void);         /* skeleton: one more uses it */
 extern void sub_00040460(void);         /* actor: JointMatrix(joint, matrix) */
-extern void sub_00096B80(void);         /* effects: Start(material, name, place) */
-extern void sub_000FF9D0(void);         /* the player's options: is Gore on */
 extern void sub_00133D20(void);         /* a human: start the twitch */
 extern void sub_0012FEE0(void);         /* a human: end it */
 extern void sub_000385E0(void);         /* quaternion: from (axis, angle) */
 extern void sub_000CBA40(void);         /* malloc */
-extern void sub_0003A340(void);         /* actor: the number of its model's part(name), -1 for none */
 extern void sub_000382B0(void);         /* matrix: turn into its inverse */
-extern void sub_00043FC0(void);         /* actor: ShowPart(number, shown) */
-extern void sub_000437E0(void);         /* actor: an effect at a joint of it */
 
 #define MEM(va) (*(volatile uint32_t *)((uintptr_t)(uint32_t)(va) + g_xbox_mem_offset))
 #define BYTE(va) (*(volatile uint8_t *)((uintptr_t)(uint32_t)(va) + g_xbox_mem_offset))
@@ -113,13 +104,9 @@ extern void sub_000437E0(void);         /* actor: an effect at a joint of it */
 typedef struct Left {
     uint32_t stand, model, level, owner, group;
     clock_t fading;
-    int body, human, tough;             /* not gear; a HumanAI; not to be blown apart */
-    float spare;                        /* +0x300, what a human's overkill is taken from */
+    int body, human;                    /* not gear; a HumanAI */
     uint16_t twitch[2];                 /* +0x88A and +0x88C, the joints a shot moves */
-    int hat;                            /* worn, and goes with the head */
     int joint;                          /* the body's that it is worn or held at, or -1 */
-    uint8_t limbs;                      /* +0x7BC, what is still on: by k_limbs */
-    char parts[48];                     /* +0x80C, what the names of its parts begin with */
 } Left;
 static Left s_left[LEFT_MAX];
 static unsigned s_count;
@@ -180,13 +167,6 @@ static unsigned bodies_kept(void)
         if (kept < 1) kept = 1;
     }
     return (unsigned)kept;
-}
-
-static void guest_text(char *to, size_t size, uint32_t from)
-{
-    size_t i;
-    for (i = 0; from && i + 1 < size && BYTE(from + i); i++) to[i] = (char)BYTE(from + i);
-    to[i] = 0;
 }
 
 static void swap(uint32_t a, uint32_t b)
@@ -330,7 +310,7 @@ static void leave_model(uint32_t self, int body)
         swap(stand + 0x8Cu, self + 0x8Cu);      /* each deletes the one it has */
         call(sub_00040C90, stand);              /* one of its own, with nothing in it but */
         if (MEM(stand + 0x1F4u) && MEM(self + 0x1F4u))
-            MEM(MEM(stand + 0x1F4u) + 0x50u) = MEM(MEM(self + 0x1F4u) + 0x50u);
+            MEM(MEM(stand + 0x1F4u) + SURFACE) = MEM(MEM(self + 0x1F4u) + SURFACE);
         MEM(stand + 0x1E4u) = MEM(self + 0x1E4u);
         call(sub_000810C0, MEM(stand + 0x1E4u));
         MEM(stand + 0x24u) = THE_DEAD;
@@ -344,24 +324,17 @@ static void leave_model(uint32_t self, int body)
     s_left[s_count].owner = self;
     s_left[s_count].group = s_group;
     s_left[s_count].fading = 0;
-    memset(s_left[s_count].parts, 0, sizeof s_left[s_count].parts);
-    s_left[s_count].limbs = 0;
-    s_left[s_count].tough = s_left[s_count].hat = 0;
     s_left[s_count].joint = -1;
     s_left[s_count].body = body;
     s_left[s_count].human = body && MEM(MEM(self) + 0xE0u) == HUMAN_DAMAGE;
     if (s_left[s_count].human) {
-        s_left[s_count].tough = BYTE(self + 0x5A8u) != 0;
-        s_left[s_count].spare = real(self + 0x300u);
         s_left[s_count].twitch[0] = HALF(self + 0x88Au);
         s_left[s_count].twitch[1] = HALF(self + 0x88Cu);
-        s_left[s_count].limbs = BYTE(self + 0x8A4u) ? BYTE(self + 0x7BCu) : 0;
-        guest_text(s_left[s_count].parts, sizeof s_left[s_count].parts, MEM(self + 0x80Cu));
     }
     s_count++;
     if (trace())
-        fprintf(stderr, "[BODY] %u: %08X (vtable %08X) leaves model %08X to %08X at %.1f %.1f %.1f, limbs %X of \"%s\"\n", s_group, self,
-                MEM(self), model, stand, real(self + 0x38u), real(self + 0x3Cu), real(self + 0x40u), s_left[s_count - 1].limbs, s_left[s_count - 1].parts);
+        fprintf(stderr, "[BODY] %u: %08X (vtable %08X) leaves model %08X to %08X at %.1f %.1f %.1f\n", s_group, self,
+                MEM(self), model, stand, real(self + 0x38u), real(self + 0x3Cu), real(self + 0x40u));
     if (s_left[s_count - 1].human) go_on_twitching(self, &s_left[s_count - 1]);
 }
 
@@ -383,10 +356,7 @@ static void leave_body(uint32_t self)
             if (BYTE(item + 0x1Eu)) {
                 unsigned before = s_count;
                 leave_model(item, 0);
-                if (s_count > before) {
-                    s_left[before].hat = BYTE(item + 0x25Eu) != 0;
-                    s_left[before].joint = (int16_t)HALF(item + 0x25Cu);
-                }
+                if (s_count > before) s_left[before].joint = (int16_t)HALF(item + 0x25Cu);
             }
         }
     if (BYTE(self + 0x5B4u))
@@ -533,8 +503,10 @@ void bodies_reset(void)
     memset(s_twitch_stand, 0, sizeof s_twitch_stand);
 }
 
-/* The rest is what a shot does to a body: what the game's own TakeDamage does
- * to a human already dead (sub_001356D0). */
+/* The rest is what a shot does to a body: the twitch that the game's own
+ * TakeDamage gives a human already dead (sub_001356D0), and no more of it.
+ * There a part comes off or it is blown apart as well; on one that has lain a
+ * while that looked odd, so whatever hits it, it stays whole. */
 
 static uint32_t joint_of(uint32_t stand, uint32_t name)
 {
@@ -591,108 +563,6 @@ void bodies_twitch_joint(void)
     if (who && !s_twitch_step && step < 0x30u && HALF(who + 0x88Eu) == step + 1u) HALF(who + 0x88Eu) = step;
 }
 
-/* The parts that come off (sub_00130FA0): the shapes of each by name, the
- * model's parts, the joint left bare. */
-static const struct { uint8_t bit; const char *shapes[2], *parts[2]; uint32_t joint; } k_limbs[] = {
-    { 0x01, { "Head", "Head" }, { "_head", NULL }, 0x0020CEA0u },
-    { 0x02, { "LUpperArm", "LLowerArm" }, { "_larm", NULL }, 0x0020CE84u },
-    { 0x04, { "RUpperArm", "RLowerArm" }, { "_rarm", NULL }, 0x0020CE78u },
-    { 0x08, { "LUpperLeg", "LLowerLeg" }, { "_lleg", "_lfoot_lleg" }, 0x0020CE98u },
-    { 0x10, { "RUpperLeg", "RLowerLeg" }, { "_rleg", "_rfoot_rleg" }, 0x0020CE90u },
-};
-
-static void effect_at(uint32_t stand, uint32_t name, uint32_t joint, int limb)
-{
-    uint32_t vectors = g_esp -= 24u, i;     /* a place and a turn, from the joint's */
-    for (i = 0; i < 24u; i += 4u) MEM(vectors + i) = 0;
-    if (limb) put_real(vectors + 12u, 1.5707964f);
-    push(0); push(joint); push(vectors + 12u); push(vectors); push(1); push(limb ? 1u : 0u); push(0); push(1); push(0);
-    push(name);
-    call(sub_000437E0, stand);
-    g_esp += 24u;
-}
-
-static void hide_part(const Left *left, const char *part)
-{
-    uint32_t name = g_esp -= 0x50u, number, i;
-    char text[0x50];
-    snprintf(text, sizeof text, "%s%s", left->parts, part);
-    for (i = 0; i < sizeof text; i++) BYTE(name + i) = (uint8_t)text[i];
-    push(name);
-    number = call(sub_0003A340, left->stand);
-    g_esp += 0x50u;
-    if (trace()) fprintf(stderr, "[BODY] %u: %s (part %d) comes off\n", left->group, text, (int)number);
-    if ((int32_t)number < 0) return;
-    push(0); push(number); call(sub_00043FC0, left->stand);
-}
-
-/* Which part the shot hit, or -1. */
-static int limb_hit(uint32_t stand, uint32_t record)
-{
-    uint32_t hit = MEM(record + 0x10u), shapes = MEM(stand + 0x8Cu), number, first, shape;
-    char name[24];
-    int i;
-    if (!hit || !shapes || !(first = MEM(shapes + 4u))) return -1;
-    number = MEM(hit + 0x64u);
-    if (number >= (MEM(shapes + 8u) - first) / 4u) return -1;
-    shape = MEM(first + number * 4u);
-    guest_text(name, sizeof name, shape ? MEM(shape + 0x28u) : 0);
-    for (i = 0; i < 5; i++)
-        if (!strcmp(name, k_limbs[i].shapes[0]) || !strcmp(name, k_limbs[i].shapes[1])) return i;
-    if (trace()) fprintf(stderr, "[BODY] hit at %s\n", name);
-    return -1;
-}
-
-static void take_off(Left *left, int limb)
-{
-    uint32_t stand = left->stand, group = left->group, joint;
-    unsigned i;
-    if (!(left->limbs & k_limbs[limb].bit)) return;
-    left->limbs &= (uint8_t)~k_limbs[limb].bit;
-    hide_part(left, k_limbs[limb].parts[0]);
-    if (k_limbs[limb].parts[1]) hide_part(left, k_limbs[limb].parts[1]);
-    joint = joint_of(stand, k_limbs[limb].joint);
-    if (joint != 0xFFFFFFFFu) {
-        if (!limb) effect_at(stand, NAME_HEADPOOF, joint, 0);
-        effect_at(stand, NAME_BLOOD, joint, limb != 0);
-    }
-    if (limb) return;
-    for (i = 0; i < s_count; i++) {     /* `left` may move */
-        uint32_t gone = s_left[i].stand;
-        unsigned before = s_count;
-        if (s_left[i].group != group || !s_left[i].hat) continue;
-        call_virtual(gone, 0xD0u);
-        if (s_count == before) bodies_deleted(gone);
-        i--;
-    }
-}
-
-static void blow_apart(const Left *left)
-{
-    uint32_t stand = left->stand, group = left->group, material = MEM(stand + 0x1F4u), place;
-    uint32_t effects = MEM(left->level + 0x17Cu);
-    unsigned i, times = 1;
-    float at[3];
-    joint_place(stand, joint_of(stand, NAME_FIREBONE), at);
-    if (joint_of(stand, NAME_GIB1) != 0xFFFFFFFFu) times++;
-    if (joint_of(stand, NAME_GIB2) != 0xFFFFFFFFu) times++;
-    place = g_esp -= 12u;
-    for (i = 0; i < 3; i++) put_real(place + i * 4u, at[i]);
-    while (times--) {
-        push(place); push(NAME_BIGGIB); push(material ? MEM(material + 0x50u) : 0);
-        call(sub_00096B80, effects);
-    }
-    g_esp += 12u;
-    for (i = 0; i < s_count; i++) {     /* and all it wore with it */
-        unsigned before = s_count;
-        uint32_t gone = s_left[i].stand;
-        if (s_left[i].group != group) continue;
-        call_virtual(gone, 0xD0u);
-        if (s_count == before) bodies_deleted(gone);
-        i--;
-    }
-}
-
 /* In place of sub_0015F0A0, the plain actors' TakeDamage (this-call, the
  * record and 1): amount, kind, by whom, the shot, what it hit. */
 void bodies_damage(void)
@@ -701,24 +571,11 @@ void bodies_damage(void)
     unsigned i;
     for (i = 0; i < s_count; i++) {
         Left *left = &s_left[i];
-        float amount;
-        int limb;
         if (left->stand != self) continue;
         if (!left->body || !BYTE(self + 0x1Eu) || MEM(self + 0x24u) != THE_DEAD) break;
-        amount = real(record);
         if (trace())
-            fprintf(stderr, "[BODY] %u: %08X hit for %.1f, kind %u, spare %.1f\n", left->group, self, amount,
-                    MEM(record + 4u), left->spare);
-        if (!left->human) break;
-        limb = left->tough ? -1 : limb_hit(self, record);
-        if (!limb) amount *= 2.0f;
-        if (!left->tough && left->spare - amount < real(OVERKILL) && call(sub_000FF9D0, MEM(0x00257E14u))) {
-            if (trace()) fprintf(stderr, "[BODY] %u: blown apart\n", left->group);
-            blow_apart(left);
-        } else {
-            twitch(left, record);
-            if (limb >= 0 && amount >= real(ENOUGH) && call(sub_000FF9D0, MEM(0x00257E14u))) take_off(left, limb);
-        }
+            fprintf(stderr, "[BODY] %u: %08X hit for %.1f, kind %u\n", left->group, self, real(record), MEM(record + 4u));
+        if (left->human) twitch(left, record);
         break;
     }
     g_ecx = self;

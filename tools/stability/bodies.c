@@ -24,7 +24,8 @@ _Thread_local uint32_t g_eax, g_ecx, g_edx, g_esp;
 #define ENEMY_EXTRA  0x311000u          /* +0x1F4 */
 #define ENEMY_SHAPES 0x312000u
 #define MOVER        0x313000u
-#define MATERIAL     0x314000u
+#define FLESH        4u
+#define PLAYER       0x31u
 #define SKELETON     0x315000u
 #define MODEL        0x316000u
 #define STATE        0x317000u
@@ -65,9 +66,9 @@ void sub_000810C0(void) { assert(g_ecx == SKELETON); skeleton_users++; leave(0);
 #define STUB(name, bytes) void name(void) { leave(bytes); }
 STUB(sub_0003F380, 4u) STUB(sub_00055520, 8u) STUB(sub_0003F510, 4u) STUB(sub_00035330, 0) STUB(sub_00040DB0, 4u)
 STUB(sub_001250D0, 0) STUB(sub_00125C50, 0) STUB(sub_000899E0, 8u) STUB(sub_0015F0A0, 8u) STUB(sub_000810A0, 4u)
-STUB(sub_00040460, 8u) STUB(sub_00096B80, 12u) STUB(sub_000FF9D0, 0) STUB(sub_00133D20, 0) STUB(sub_0012FEE0, 0)
-STUB(sub_000385E0, 8u) STUB(sub_000CBA40, 0) STUB(sub_0003A340, 4u) STUB(sub_000382B0, 0) STUB(sub_00043FC0, 8u)
-STUB(sub_000437E0, 40u) STUB(sub_00133B00, 0)
+STUB(sub_00040460, 8u) STUB(sub_00133D20, 0) STUB(sub_0012FEE0, 0)
+STUB(sub_000385E0, 8u) STUB(sub_000CBA40, 0) STUB(sub_000382B0, 0)
+STUB(sub_00133B00, 0)
 
 static void enemy(void)
 {
@@ -85,7 +86,8 @@ static void enemy(void)
     MEM(ENEMY + 0x1E4u) = SKELETON;
     MEM(ENEMY + 0x1F4u) = ENEMY_EXTRA;
     MEM(ENEMY_EXTRA + 0x20u) = MOVER;
-    MEM(ENEMY_EXTRA + 0x50u) = MATERIAL;
+    MEM(ENEMY_EXTRA + 0x10u) = FLESH;
+    MEM(ENEMY_EXTRA + 0x50u) = PLAYER;
 }
 
 int main(void)
@@ -100,11 +102,11 @@ int main(void)
     stand = s_left[0].stand;
     assert(MEM(stand + 0x78u) == MODEL && MEM(MODEL + 0x18u) == stand && !MEM(ENEMY + 0x78u));
     assert(MEM(stand + 0x8Cu) == ENEMY_SHAPES && MEM(stand + 0x24u) == THE_DEAD && skeleton_users == 1);
-    /* Of what is at +0x1F4 only the material, in one of the body's own. */
+    /* Of what is at +0x1F4 only the surface, by which it bleeds, in one of the body's own. */
     extra = MEM(stand + 0x1F4u);
     assert(extra && extra != ENEMY_EXTRA && MEM(ENEMY + 0x1F4u) == ENEMY_EXTRA);
-    for (i = 0; i < 0x54u; i += 4u) assert(MEM(extra + i) == (i == 0x50u ? MATERIAL : 0u));
-    assert(MEM(ENEMY_EXTRA + 0x20u) == MOVER && MEM(ENEMY_EXTRA + 0x50u) == MATERIAL);
+    for (i = 0; i < 0x54u; i += 4u) assert(MEM(extra + i) == (i == 0x10u ? FLESH : 0u));
+    assert(MEM(ENEMY_EXTRA + 0x20u) == MOVER && MEM(ENEMY_EXTRA + 0x10u) == FLESH);
 
     bodies_returned(ENEMY);             /* the game brings it back: all of it */
     assert(s_count == 0 && g_esp == stack);
@@ -114,12 +116,12 @@ int main(void)
     enemy();                            /* one with nothing at +0x1F4 */
     MEM(ENEMY + 0x1F4u) = 0;
     g_ecx = ENEMY; bodies_update();
-    assert(s_count == 1 && !MEM(ENEMY + 0x1F4u) && !MEM(MEM(s_left[0].stand + 0x1F4u) + 0x50u));
+    assert(s_count == 1 && !MEM(ENEMY + 0x1F4u) && !MEM(MEM(s_left[0].stand + 0x1F4u) + 0x10u));
     bodies_reset();
 
     keep = 0; enemy();                  /* off: as the title has it */
     g_ecx = ENEMY; bodies_update();
     assert(s_count == 0 && MEM(ENEMY + 0x78u) == MODEL);
-    puts("a body left behind gets its material alone; what moves the enemy stays the enemy's");
+    puts("a body left behind gets its surface alone; what moves the enemy stays the enemy's");
     return 0;
 }
