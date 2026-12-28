@@ -52,7 +52,7 @@ int main(void)
            value_index(SET_SUBTITLES, "all") == 2);
     assert(SET_SUBTITLES >= SETTINGS_ROWS_END && strlen(k_settings[SET_SUBTITLES].label) <= 15);
     assert(in_game_text(SET_SUBTITLES) &&
-           text_label(SET_SUBTITLES) == text_label(SET_WEAPON_WHEEL) + 1 + k_settings[SET_WEAPON_WHEEL].count);
+           text_label(SET_SUBTITLES) == text_label(SET_WEAPON_WHEEL) + 1);
     /* Menus (issue #38): as wide as the screen by default. */
     assert(k_settings[SET_MENUS].count == 2 && k_settings[SET_MENUS].fallback == 1);
     assert(value_index(SET_MENUS, "original") == 0 && value_index(SET_MENUS, "Wide") == 1);
@@ -68,14 +68,17 @@ int main(void)
     assert(strlen(k_settings[SET_KEEP_BODIES].label) <= 15 && in_game_text(SET_KEEP_BODIES) &&
            strlen(k_settings[SET_KEEP_DECALS].label) <= 15 && in_game_text(SET_KEEP_DECALS));
     assert(text_label(SET_KEEP_BODIES) == text_label(SET_DIALOGUE) + 1 + k_settings[SET_DIALOGUE].count &&
-           text_label(SET_KEEP_DECALS) == text_label(SET_KEEP_BODIES) + 1 + k_settings[SET_KEEP_BODIES].count);
+           text_label(SET_KEEP_DECALS) == text_label(SET_KEEP_BODIES) + 1);
     /* Ambient occlusion (issue #60): not the console's, so off. */
     assert(k_settings[SET_OCCLUSION].count == 4 && k_settings[SET_OCCLUSION].fallback == 0 && in_game_text(SET_OCCLUSION));
     assert(value_index(SET_OCCLUSION, "off") == 0 && value_index(SET_OCCLUSION, "Subtle") == 1 &&
            value_index(SET_OCCLUSION, "strong") == 3);
     assert(text_label(SET_OCCLUSION) == text_label(SET_KEEP_DECALS) + 1 + k_settings[SET_KEEP_DECALS].count);
-    assert(GAME_TEXT_RESTART == text_label(SET_OCCLUSION) + 1 + k_settings[SET_OCCLUSION].count &&
-           GAME_TEXT_WHEEL_KEY == GAME_TEXT_BLANK + 1 && GAME_TEXT_WHEEL_KEY < 256);
+    /* Custom textures (issue #61): on, and nothing changes until there are some. */
+    assert(k_settings[SET_TEXTURES].count == 2 && k_settings[SET_TEXTURES].fallback == 1 && in_game_text(SET_TEXTURES));
+    assert(text_label(SET_TEXTURES) == text_label(SET_OCCLUSION) + 1 + k_settings[SET_OCCLUSION].count);
+    assert(GAME_TEXT_RESTART == text_label(SET_TEXTURES) + 1 &&
+           GAME_TEXT_WHEEL_KEY == GAME_TEXT_BLANK + 1 && GAME_TEXT_WHEEL_KEY < 128);   /* a signed byte to the game */
     /* Video Options' rows: Renderer first, then every setting before Mouse look once, Effect order after Heat haze,
      * in four groups. */
     {
@@ -83,7 +86,8 @@ int main(void)
         for (row = 0; row < VIDEO_ROWS; row++) seen[video_row_setting(row)]++;
         for (row = 0; row < SETTING_COUNT; row++)
             assert(seen[row] == (row < SET_MOUSE_LOOK || row == SET_RENDERER || row == SET_EFFECT_ORDER ||
-                                 row == SET_KEEP_BODIES || row == SET_KEEP_DECALS || row == SET_OCCLUSION));
+                                 row == SET_KEEP_BODIES || row == SET_KEEP_DECALS || row == SET_OCCLUSION ||
+                                 row == SET_TEXTURES));
         for (row = 0; video_row_setting(row) != SET_HEAT_HAZE; row++) {}
         assert(video_row_setting(0) == SET_RENDERER && video_row_setting(row + 1) == SET_EFFECT_ORDER);
         for (row = 0, seen[0] = 0; row < VIDEO_ROWS; row++) seen[0] += starts_group(video_row_setting(row));
@@ -126,17 +130,23 @@ int main(void)
     assert(value_index(SET_KEEP_DECALS, "off") == 0 && value_index(SET_KEEP_DECALS, "on") == 2);
     for (int setting = 0; setting < SETTING_COUNT; setting++) {
         if (!in_game_text(setting)) continue;
-        /* Clear of the weapon rows' labels, and every key below 188. */
+        /* Off/on rows show another's values, which must be the same words in the same file. */
+        if (values_of(setting) != setting) {
+            assert(in_game_text(values_of(setting)) && values_of(values_of(setting)) == values_of(setting) &&
+                   k_settings[setting].values == k_settings[values_of(setting)].values);
+            continue;
+        }
+        /* Clear of the weapon rows' labels, and every key it names below 128. */
         assert(text_values(setting) + k_settings[setting].count <= GAME_TEXT_WEAPONS ||
                text_label(setting) >= GAME_TEXT_WEAPONS + VIDEO_WEAPON_SLOTS);
-        assert(text_values(setting) + k_settings[setting].count <= 188);
+        assert(text_values(setting) < 128);
         for (int other = 0; other < SETTING_COUNT; other++) {
             if (other == setting || !in_game_text(other)) continue;
             int key = text_label(other);
             assert(key < text_label(setting) || key >= text_values(setting) + k_settings[setting].count);
         }
     }
-    assert(GAME_TEXT_WEAPONS + VIDEO_WEAPON_SLOTS <= 188);
+    assert(GAME_TEXT_WEAPONS + VIDEO_WEAPON_SLOTS <= 128);
     /* Cutscenes: 4:3 by default, as the console; "wide" opts in. */
     assert(in_game_text(SET_CUTSCENES) && text_label(SET_CUTSCENES) == GAME_TEXT_CUTSCENES);
     assert(k_settings[SET_CUTSCENES].count == 2 && k_settings[SET_CUTSCENES].fallback == 0);

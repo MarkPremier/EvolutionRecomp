@@ -38,6 +38,8 @@ src/native/shared_*
 
 # Game files (user must provide their own legally-owned copies)
 game/
+texture_export/
+/textures/
 *.xbe
 *.iso
 *.xiso

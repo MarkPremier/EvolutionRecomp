@@ -48,6 +48,7 @@
 #include <string.h>
 #include "video_settings.h"
 #include "weapon_wheel.h"
+#include "texture_pack.h"
 
 extern ptrdiff_t g_xbox_mem_offset;
 extern void nv2a_gpu_set_render_scale(float scale);
@@ -94,7 +95,7 @@ enum { SET_RESOLUTION, SET_ASPECT, SET_CUTSCENES, SET_DISPLAY, SET_VSYNC, SET_FR
        SET_CONTROLLER_AIM, SET_LADDER_FREELOOK, SET_LOOK_LIMIT, SET_CLUB_HOLD, SET_KEEP_WEAPONS,
        SET_WEAPON_WHEEL, SET_FALL_DAMAGE, SET_CROSSHAIR, SET_CROSSHAIR_SIZE, SET_AUDIO_OUTPUT, SET_RESAMPLING, SET_SKIP_INTRO,
        SET_MENUS, SET_RENDERER, SET_EFFECT_ORDER, SET_SUBTITLES, SET_DIALOGUE,
-       SET_KEEP_BODIES, SET_KEEP_DECALS, SET_OCCLUSION, SETTING_COUNT };
+       SET_KEEP_BODIES, SET_KEEP_DECALS, SET_OCCLUSION, SET_TEXTURES, SETTING_COUNT };
 /* PC Settings' rows end here; Fall damage, the crosshair, Skip intro and Menus are
  * on Game Options (add_game_rows), Audio out, Resampling, Subtitles and
  * Dialogue on Sound Options (add_audio_rows). */
@@ -284,6 +285,9 @@ static const VideoSetting k_settings[SETTING_COUNT] = {
     {"keep_decals", "keep decals", k_decal_lives, COUNT(k_decal_lives), 1},
     /* On Video Options, under PPL. */
     {"ambient_occlusion", "ambient occlusion", k_occlusions, COUNT(k_occlusions), 0},
+    /* On Video Options, under Keep decals: the player's own textures, in
+     * the textures folder (texture_pack.c, issue #61). None there, none drawn. */
+    {"custom_textures", "custom textures", k_switches, COUNT(k_switches), 1},
 };
 
 static int s_values[SETTING_COUNT];
@@ -1009,12 +1013,18 @@ static int values_of(int setting)
     case SET_FLIGHT_MOUSE:
     case SET_FLIGHT_INVERT: return SET_VSYNC;
     case SET_FLIGHT_SPEED: return SET_MOUSE_SPEED;
+    case SET_SKIP_INTRO:                           /* off, on, in GameOptions.txm as these are */
+    case SET_WEAPON_WHEEL:
+    case SET_KEEP_BODIES:
+    case SET_TEXTURES: return SET_LADDER_FREELOOK;
     default: return setting;
     }
 }
 
 /* These rows use GameOptions.txm from key 14 on, after the PC Settings
- * title. The values for each row immediately follow its label. */
+ * title. The values for each row immediately follow its label, but for the
+ * off/on rows that show Ladder freelook's (values_of). A label's key is a
+ * signed byte to the game: past 127 it shows nothing. */
 #define GAME_TEXT_SHADOWS 14
 #define GAME_TEXT_CONTROLLER_AIM (GAME_TEXT_SHADOWS + 1 + COUNT(k_shadow_modes))
 #define GAME_TEXT_LADDER_FREELOOK 21
@@ -1035,16 +1045,17 @@ static int values_of(int setting)
 #define GAME_TEXT_CROSSHAIR 82   /* after Fall damage's three (style) */
 #define GAME_TEXT_CROSSHAIR_SIZE (GAME_TEXT_CROSSHAIR + 1 + COUNT(k_crosshairs))
 #define GAME_TEXT_SKIP_INTRO (GAME_TEXT_CROSSHAIR_SIZE + 1 + COUNT(k_crosshair_sizes))
-#define GAME_TEXT_MENUS (GAME_TEXT_SKIP_INTRO + 1 + COUNT(k_switches))
+#define GAME_TEXT_MENUS (GAME_TEXT_SKIP_INTRO + 1)
 #define GAME_TEXT_RENDERER (GAME_TEXT_MENUS + 1 + COUNT(k_cutscenes))
 #define GAME_TEXT_EFFECT_ORDER (GAME_TEXT_RENDERER + 1 + COUNT(k_renderers))
 #define GAME_TEXT_WEAPON_WHEEL (GAME_TEXT_EFFECT_ORDER + 1 + COUNT(k_effect_orders))
-#define GAME_TEXT_SUBTITLES (GAME_TEXT_WEAPON_WHEEL + 1 + COUNT(k_switches))
+#define GAME_TEXT_SUBTITLES (GAME_TEXT_WEAPON_WHEEL + 1)
 #define GAME_TEXT_DIALOGUE (GAME_TEXT_SUBTITLES + 1 + COUNT(k_subtitle_names))
 #define GAME_TEXT_KEEP_BODIES (GAME_TEXT_DIALOGUE + 1 + COUNT(k_dialogues))
-#define GAME_TEXT_KEEP_DECALS (GAME_TEXT_KEEP_BODIES + 1 + COUNT(k_switches))
+#define GAME_TEXT_KEEP_DECALS (GAME_TEXT_KEEP_BODIES + 1)
 #define GAME_TEXT_OCCLUSION (GAME_TEXT_KEEP_DECALS + 1 + COUNT(k_decal_lives))
-#define GAME_TEXT_RESTART (GAME_TEXT_OCCLUSION + 1 + COUNT(k_occlusions))   /* Video Options' note */
+#define GAME_TEXT_TEXTURES (GAME_TEXT_OCCLUSION + 1 + COUNT(k_occlusions))
+#define GAME_TEXT_RESTART (GAME_TEXT_TEXTURES + 1)   /* Video Options' note */
 #define GAME_TEXT_BLANK (GAME_TEXT_RESTART + 1)                             /* (and the note when not shown) */
 #define GAME_TEXT_WHEEL_KEY (GAME_TEXT_BLANK + 1)                           /* PC Controls' last row's label */
 
@@ -1059,7 +1070,7 @@ static int in_game_text(int setting)
            setting == SET_SKIP_INTRO || setting == SET_MENUS || setting == SET_RENDERER ||
            setting == SET_EFFECT_ORDER || setting == SET_WEAPON_WHEEL || setting == SET_SUBTITLES ||
            setting == SET_DIALOGUE || setting == SET_KEEP_BODIES || setting == SET_KEEP_DECALS ||
-           setting == SET_OCCLUSION;
+           setting == SET_OCCLUSION || setting == SET_TEXTURES;
 }
 
 static int text_label(int setting)
@@ -1093,6 +1104,7 @@ static int text_label(int setting)
     if (setting == SET_KEEP_BODIES) return GAME_TEXT_KEEP_BODIES;
     if (setting == SET_KEEP_DECALS) return GAME_TEXT_KEEP_DECALS;
     if (setting == SET_OCCLUSION) return GAME_TEXT_OCCLUSION;
+    if (setting == SET_TEXTURES) return GAME_TEXT_TEXTURES;
     for (s = 0; s < setting; s++)
         if (!in_game_text(s)) key += 1 + (values_of(s) == s ? k_settings[s].count : 0);
     return key;
@@ -1341,9 +1353,9 @@ typedef struct PageRow {
 #define VIDEO_STEP  2.1f
 #define VIDEO_SHOWN 12
 #ifdef _WIN32
-#define VIDEO_ROWS  (SET_MOUSE_LOOK + 5)
+#define VIDEO_ROWS  (SET_MOUSE_LOOK + 6)
 #else
-#define VIDEO_ROWS  (SET_MOUSE_LOOK + 4)   /* no Renderer: Vulkan alone */
+#define VIDEO_ROWS  (SET_MOUSE_LOOK + 5)   /* no Renderer: Vulkan alone */
 #endif
 /* Video Options' rows top to bottom, in groups: the screen, the picture, the
  * world and the interface (Video.hst's items are in the order they were
@@ -1352,7 +1364,7 @@ static const uint8_t k_video_order[] = {
     SET_RENDERER, SET_RESOLUTION, SET_ASPECT, SET_DISPLAY, SET_VSYNC, SET_FRAMES,
     SET_ANISOTROPY, SET_MSAA, SET_FOLIAGE_AA, SET_TAA, SET_SCENE_WIDTH,
     SET_DRAW_DISTANCE, SET_LOD_RANGE, SET_SHADOWS, SET_LIGHTING, SET_OCCLUSION, SET_HEAT_HAZE,
-    SET_EFFECT_ORDER, SET_KEEP_BODIES, SET_KEEP_DECALS,
+    SET_EFFECT_ORDER, SET_KEEP_BODIES, SET_KEEP_DECALS, SET_TEXTURES,
     SET_CUTSCENES, SET_ICONS,
 };
 static int video_row_setting(int row)
@@ -3107,7 +3119,7 @@ static int write_patch(const char *game_dir)
             }
             if (found < 0) break;
             add_text(&files[GAME_TEXT].data, text_label(found), k_settings[found].label);
-            for (i = 0; i < k_settings[found].count; i++)
+            for (i = 0; values_of(found) == found && i < k_settings[found].count; i++)
                 add_text(&files[GAME_TEXT].data, text_label(found) + 1 + i, k_settings[found].values[i]);
         }
     }
@@ -3852,6 +3864,8 @@ static void apply_scopes(void)
     free(image);
 }
 
+static char s_game_dir[MAX_PATH];
+
 static void apply_setting(int setting)
 {
     switch (setting) {
@@ -3881,6 +3895,11 @@ static void apply_setting(int setting)
         break;
     case SET_OCCLUSION: nv2a_gpu_set_ambient_occlusion(s_values[SET_OCCLUSION]); break;
     case SET_ICONS: nv2a_gpu_set_texture_replacements(s_values[SET_ICONS]); break;
+    case SET_TEXTURES: {               /* off and on again: the folder looked through afresh */
+        char folder[MAX_PATH];
+        texture_pack_use(s_game_dir, video_settings_folder(folder, sizeof folder), s_values[SET_TEXTURES]);
+        break;
+    }
     case SET_MOUSE_LOOK: xbox_KbmSetRawMouse(s_values[SET_MOUSE_LOOK]); s_mouse_raw = s_values[SET_MOUSE_LOOK]; break;
     case SET_DRAW_DISTANCE:           /* read each frame */
     case SET_LOD_RANGE:
@@ -4287,7 +4306,6 @@ extern int xbox_KbmMenuWheel(void);
 #define WIDGET_TYPE 0x242778u
 #define PRESS_MS    70        /* a pad button held this long, then as long up */
 
-static char s_game_dir[MAX_PATH];
 static volatile uint32_t s_menu_screen;     /* the screen's object; 0 in a level */
 static volatile uint32_t s_menu_screens;    /* screens entered: the object is reused */
 static enum { SCROLL_NONE, SCROLL_VIDEO, SCROLL_CONTROLS } s_scroll_page;
@@ -5413,6 +5431,16 @@ static DWORD WINAPI video_watch(LPVOID unused)
     return 0;
 }
 
+/* turok_settings.ini's folder, where the player's own files are looked for. */
+char *video_settings_folder(char *folder, size_t size)
+{
+    char *slash;
+    snprintf(folder, size, "%s", s_ini_path);
+    if ((slash = strrchr(folder, *HOST_SEP)) != NULL) *slash = 0;
+    else snprintf(folder, size, ".");
+    return folder;
+}
+
 void video_settings_start(const char *game_dir)
 {
     /* Turok's rigid programs project through c[96], its skinned ones through
@@ -5444,6 +5472,7 @@ void video_settings_start(const char *game_dir)
     apply_setting(SET_LIGHTING);
     apply_setting(SET_RESAMPLING);
     apply_setting(SET_ICONS);
+    if (s_values[SET_TEXTURES]) apply_setting(SET_TEXTURES);
     apply_setting(SET_MOUSE_LOOK);
     apply_bindings();
     if (s_values[SET_DISPLAY]) xbox_FramebufferSetFullscreen(1);

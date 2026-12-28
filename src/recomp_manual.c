@@ -3005,6 +3005,7 @@ void sub_001ABF4D(void)
  * the first in use at [+0xC], each one's next at +0x1C (-1: none). An entry's
  * texture is at +0x14 and a second one at +0x24, and +0x28 is set when it is a
  * render target, which has nothing to make. */
+extern uint32_t nv2a_gpu_texture_files_loading(void);
 static void preload_level_textures(void)
 {
     static uint32_t words[2 * 0x720][3];
@@ -3042,9 +3043,12 @@ void sub_000FFF20(void)
         int awake = 0;
         s_loading_holding = 1;
         preload_level_textures();
-        /* A second more at most for the textures. */
+        /* A second more at most for the textures; ten for the player's own,
+         * which have to be read from files (texture_pack.c). */
         while (loading_shown_ms() < loading_hold_ms() ||
-               (xbox_GpuPreloading() && loading_hold_ms() && loading_shown_ms() < loading_hold_ms() + 1000)) {
+               (loading_hold_ms() &&
+                ((xbox_GpuPreloading() && loading_shown_ms() < loading_hold_ms() + 1000) ||
+                 (nv2a_gpu_texture_files_loading() && loading_shown_ms() < loading_hold_ms() + 10000)))) {
             uint32_t eax = g_eax, edx = g_edx, esp = g_esp;
             /* The last of it: the graphics card back at speed for the level. */
             if (!awake && loading_shown_ms() >= loading_hold_ms() - 700) {

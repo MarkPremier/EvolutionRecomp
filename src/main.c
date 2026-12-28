@@ -55,6 +55,7 @@
 #include <xbox/xboxrecomp.h>
 #include "video_settings.h"
 #include "game_files.h"
+#include "texture_pack.h"
 #include "nv2a_mmio_hook.h"
 #include "ohci.h"
 
@@ -672,6 +673,29 @@ static void on_graphics_lost(const char *why)
 #endif
 }
 
+/* --export-textures[=all]: the game's textures as PNG files, and no game
+ * (texture_pack.c). `option`: from there on the command line. */
+static int export_textures(const char *option)
+{
+    char folder[MAX_PATH], result[3 * MAX_PATH] = "";
+    int good;
+#ifdef _WIN32
+    /* A window program has no console of its own: the one it was started from. */
+    int console = _get_osfhandle(_fileno(stdout)) >= 0;
+    if (!console && AttachConsole(ATTACH_PARENT_PROCESS)) console = freopen("CONOUT$", "w", stdout) != NULL;
+#endif
+    setvbuf(stdout, NULL, _IONBF, 0);
+    video_settings_load();
+    if (!game_files_locate(YOUR_GAME_DIR, s_game_dir, sizeof s_game_dir)) return 1;
+    good = texture_pack_export(s_game_dir, video_settings_folder(folder, sizeof folder),
+                               !strncmp(option, "--export-textures=all", 21), result, sizeof result);
+    printf("%s\n", result);
+#ifdef _WIN32
+    if (!console) MessageBoxA(NULL, result, "Turok: Evolution", good ? MB_ICONINFORMATION : MB_ICONERROR);
+#endif
+    return !good;
+}
+
 /* ── WinMain ───────────────────────────────────────────────── */
 
 #ifdef _WIN32
@@ -690,6 +714,8 @@ static int guest_main(void)
     (void)lpCmdLine;
     (void)nCmdShow;
 
+    if (strstr(GetCommandLineA(), "--export-textures"))
+        return export_textures(strstr(GetCommandLineA(), "--export-textures"));
     install_crash_log();
 #endif
     /* Unbuffered output for immediate visibility during debugging */
@@ -1074,12 +1100,15 @@ int main(int argc, char **argv)
     (void)argv;
     return WinMain(GetModuleHandle(NULL), NULL, GetCommandLineA(), SW_SHOW);
 #else
+    const char *export = NULL;
+    if (argc > 1 && !strncmp(argv[argc - 1], "--export-textures", 17)) export = argv[--argc];
     if (argc > 2) {
-        fprintf(stderr, "Usage: %s [extracted USA disc directory]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [extracted USA disc directory] [--export-textures[=all]]\n", argv[0]);
         return 2;
     }
     if (argc == 2)
         setenv("RECOMP_GAME_DIR", argv[1], 1);
+    if (export) return export_textures(export);
     setenv("RECOMP_FB_WINDOW", "1", 0);
     return xbox_HostWindowMain(guest_main);
 #endif

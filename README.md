@@ -643,6 +643,7 @@ effect at once and are kept in `turok_settings.ini` beside the exe:
 | Shadows | original, enhanced (default; sharper, farther, and they stop at floors and walls). Settings saved as xbox or enhanced+ carry over | `RECOMP_SHADOW_LEVEL`, `RECOMP_SHADOW_EXACT`, `RECOMP_SHADOW_SCALE`, `RECOMP_SHADOW_FAR_LIT` override parts |
 | PPL (per-pixel lighting) | off (default), on. The game lights its models per vertex, so on a low-polygon character large areas of the arms and head share a few lighting values, which jump together as it moves or a light comes into range (issue #34). On lights creatures and people per pixel: the GPU runs the game's own lighting program again for each pixel, from the vertices' position and normal, so the lights, falloff and highlights are the game's, only smooth. No measurable cost. The scenery stays per vertex: its lights were placed for that, and per pixel a light's pool ends partway across a wall | `RECOMP_PIXEL_LIGHTING=0/1` overrides |
 | Ambient occlusion | off, subtle, medium, strong (off by default, as on the Xbox, which has none; issue #60). Corners, the feet of walls, trees and rocks, and the gaps between plants get a soft shade, worked out from the picture's depth (GTAO). It goes on the solid world before the water, mist, smoke, your weapon and the HUD are drawn, so none of those is darkened, and fades with the level's fog. It costs graphics card time, more at high resolutions | `RECOMP_AO` (0 to 3); `RECOMP_AO_RADIUS=<metres>` (1 by default), `RECOMP_AO_STRENGTH=<power>` and `RECOMP_AO_SHOW=1` (only the shade), for testing |
+| Custom textures | off, on (default). Draws your own pictures, from a folder named `textures` beside the game, in place of the game's. Nothing changes without one. Turning it off and on again reads the folder afresh, so you can see a changed picture without a restart. See [Custom textures](#custom-textures) (issue #61) | `RECOMP_TEXTURE_FILES_MB=<MB>`: the most graphics memory for them (half of the card's by default, 4096 at most) |
 
 The page shows ten rows at a time and scrolls: it follows the highlight as you move up and down, and the mouse wheel scrolls it (click a row, or press left and right, to change its value).
 
@@ -1041,6 +1042,43 @@ fading out sank to silence while playing, and stayed silent for the rest of the
 level. The fade is now turned round. This is the Xbox game's own fault too;
 `RECOMP_SOUND_REPLAY_FIX=0` restores it.
 
+## Custom textures
+
+The game's textures can be written out as pictures, changed, and drawn in
+their place (issue #61). The game's own files are not touched.
+
+1. **Export.** On Windows double-click `export_textures.bat` (or run
+   `turok_evolution.exe --export-textures`); on Linux run
+   `./play.sh --export-textures`. It writes about 3,300 PNG files, under the
+   names the game's makers gave them, to a folder named `texture_export`,
+   which takes about ten seconds. The levels' light maps are left out;
+   `--export-textures=all` writes those too.
+2. **Change** the ones you want, at any size up to 8192x8192: two or four times the
+   original's width and height is usual. Keep its proportions.
+3. **Import.** Put them in a folder named `textures` in the same place, with
+   the same folders and names: `texture_export\textures\weapons\x.png` becomes
+   `textures\textures\weapons\x.png`. `textures\weapons\x.png` works as well, and
+   so does either inside a folder of a pack's name (`textures\My pack\...`).
+   Only the changed ones need to be there.
+
+On Windows both folders are beside `turok_evolution.exe`; on Linux they are
+beside `turok_settings.ini`, in `~/.config/evolutionrecomp`.
+
+- **PNG or DDS.** A PNG's smaller versions for the distance are made as it
+  loads, with leaves and grilles kept as solid as they were. A DDS (BC1, BC2,
+  BC3, BC7 or 32-bit) is used as it is, so save it with mipmaps. For a large
+  pack BC7 needs a quarter of the graphics memory.
+- **Transparency.** A PNG saved without an alpha channel keeps the
+  original's, enlarged to fit. Some textures use alpha for shine instead.
+- **Memory.** When the pictures drawn at once do not fit, the rest stay
+  the game's own, and the log says so.
+- A file that matches no texture, or cannot be read, is named in the log
+  (`turok_log.txt`, or `turok_linux.log` on Linux).
+- `rock.tgax.png` is there beside `rock.png` where the game has two different
+  textures of one name. Bump maps (the water's) are not exported.
+
+Exported pictures are the game's own artwork: share your own work, not those.
+
 ## Project files
 
 Run `py -3 tools/test_stability.py` on Windows with MSVC installed for the
@@ -1066,6 +1104,7 @@ and the pickup checks run the original visibility and update-distance gates.
 | `src/native_d3d.c` | The game's Direct3D library as native code: its functions keep the device object and render state where the game has them, and hand each draw to the renderer's thread through the toolkit's `gpu_queue`. Their originals in `src/recomp/gen` are renamed `_gen` when it is generated |
 | `src/shadow_level.c` | The level's floors, walls and ceilings read from the game's memory, for the shadow map (Shadows "enhanced") |
 | `src/bodies.c` | Keep bodies: a dead enemy's model and gear handed to plain actors as the game removes it, what shots do to them, their limit and their fade |
+| `src/texture_pack.c`, `tools/export_textures.bat` | Texture export, and the player's files matched with the game's textures; the toolkit's `texture_image.c` reads and writes the pictures and `texture_loader.cpp` loads them in the background |
 | `src/shader_seed.c`, `src/shader_seed.inc` | The pixel shaders to compile at a machine's first start |
 | `src/d3d_wait.c` | D3D BlockOnTime's lost wake-up: it patches a software method into the fence slot it waits for and sleeps until the method runs, trusting the slot while DMA GET is 8 KB short of it; the executor left GET unpublished while it took a call to be open, which was most of the time, so the patch could land in a slot already read and the game froze with the GPU idle past the fence. The cause is fixed in the toolkit's walker (a called buffer's JUMP back to its CALL now closes the call, so GET is published through the walk; `RECOMP_PB_JUMP_RETURN=0` undoes it). As a backstop a watcher sets the wait's event once it has lasted 5 ms with the GPU past the time waited for on two looks running (`RECOMP_BLOCK_WATCH=0` turns it off, `RECOMP_BLOCK_WATCH_MS` sets the 5; `RECOMP_BLOCK_WATCH_TEST=<n>` loses every n-th wake-up to exercise it) |
 | `seeds/manual_seeds.json` | Functions only reached through pointers (XPP init) |

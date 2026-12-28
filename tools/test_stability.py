@@ -226,7 +226,8 @@ def main():
     # that they build without Vulkan-Headers and DXC.
     kernel = root.parent / "xboxrecomp_fork/src/kernel"
     renderer = [str(kernel / part) for part in ("nv2a_gfx_d3d11.cpp", "nv2a_gfx_d3d12.cpp",
-                                                "d3d12/nv2a_d3d12_engine.cpp", "vulkan/nv2a_vulkan_none.cpp")]
+                                                "d3d12/nv2a_d3d12_engine.cpp", "vulkan/nv2a_vulkan_none.cpp",
+                                                "texture_loader.cpp", "texture_image.c")]
     graphics = ["d3d11.lib", "d3d12.lib", "dxgi.lib", "d3dcompiler.lib", "user32.lib"]
     for name, libraries in (
         ("game_fixes.c", []),
@@ -251,6 +252,7 @@ def main():
         ("subtitles.c", []),
         ("movie_subtitles.c", []),
         ("weapon_pictures.c", []),
+        ("texture_pack.c", []),
         ("gpu_shader_cache.cpp", graphics),
         ("gpu_dlss.cpp", graphics),
         ("gpu_shadow.cpp", graphics),

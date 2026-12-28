@@ -1,11 +1,14 @@
 #ifndef VIDEO_SETTINGS_H
 #define VIDEO_SETTINGS_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 /* Reads turok_settings.ini and hands the runtime its start-up values; before
  * anything reads RECOMP_RENDER_SCALE or RECOMP_VSYNC. */
 void video_settings_load(void);
+/* The folder turok_settings.ini is in: `folder`, filled. */
+char *video_settings_folder(char *folder, size_t size);
 
 /* Writes the Video Options page into patch0.tre in the game's folder and
  * starts applying what the player picks on it. Before the title mounts its

@@ -190,6 +190,10 @@ The Linux build always draws with the game's own Vulkan renderer, so Video
 Options has no Renderer row as on Windows. If Vulkan cannot start, the game
 stops and the `[VULKAN]` and `[GPU]` lines of `turok_linux.log` say why.
 
+`./play.sh --export-textures` writes the game's textures as PNG files to
+`~/.config/evolutionrecomp/texture_export`; changed ones go in
+`~/.config/evolutionrecomp/textures` (README, "Custom textures").
+
 Sound Options > Audio out takes effect at the next start. Linux supports
 stereo, mono and 5.1/7.1 PCM. Surround falls back to a layout that SDL can
 open on the current output. Auto uses the device's advertised layout if SDL

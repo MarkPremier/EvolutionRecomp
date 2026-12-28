@@ -260,6 +260,8 @@ def main():
                         help="Linux disc view, saves and cache (default: XDG data directory)")
     parser.add_argument("--movies-iso", type=Path,
                         help="optional Xbox disc image containing localized story movies (or RECOMP_MOVIES_ISO)")
+    parser.add_argument("--export-textures", nargs="?", const="some", choices=["some", "all"],
+                        help="write the game's textures as PNG files (all: its light maps too) and stop")
     parser.add_argument("--prepare-only", action="store_true", help="prepare the disc view without launching")
     args = parser.parse_args()
     source = args.game_dir.expanduser().resolve()
@@ -320,7 +322,10 @@ def main():
     if args.prepare_only:
         return 0
     os.chdir(state)
-    os.execve(executable, [str(executable), str(view)], environment)
+    command = [str(executable), str(view)]
+    if args.export_textures:
+        command.append("--export-textures" + ("=all" if args.export_textures == "all" else ""))
+    os.execve(executable, command, environment)
 
 
 if __name__ == "__main__":
