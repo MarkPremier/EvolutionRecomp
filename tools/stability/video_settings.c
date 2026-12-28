@@ -69,7 +69,12 @@ int main(void)
            strlen(k_settings[SET_KEEP_DECALS].label) <= 15 && in_game_text(SET_KEEP_DECALS));
     assert(text_label(SET_KEEP_BODIES) == text_label(SET_DIALOGUE) + 1 + k_settings[SET_DIALOGUE].count &&
            text_label(SET_KEEP_DECALS) == text_label(SET_KEEP_BODIES) + 1 + k_settings[SET_KEEP_BODIES].count);
-    assert(GAME_TEXT_RESTART == text_label(SET_KEEP_DECALS) + 1 + k_settings[SET_KEEP_DECALS].count &&
+    /* Ambient occlusion (issue #60): not the console's, so off. */
+    assert(k_settings[SET_OCCLUSION].count == 4 && k_settings[SET_OCCLUSION].fallback == 0 && in_game_text(SET_OCCLUSION));
+    assert(value_index(SET_OCCLUSION, "off") == 0 && value_index(SET_OCCLUSION, "Subtle") == 1 &&
+           value_index(SET_OCCLUSION, "strong") == 3);
+    assert(text_label(SET_OCCLUSION) == text_label(SET_KEEP_DECALS) + 1 + k_settings[SET_KEEP_DECALS].count);
+    assert(GAME_TEXT_RESTART == text_label(SET_OCCLUSION) + 1 + k_settings[SET_OCCLUSION].count &&
            GAME_TEXT_WHEEL_KEY == GAME_TEXT_BLANK + 1 && GAME_TEXT_WHEEL_KEY < 256);
     /* Video Options' rows: Renderer first, then every setting before Mouse look once, Effect order after Heat haze,
      * in four groups. */
@@ -78,7 +83,7 @@ int main(void)
         for (row = 0; row < VIDEO_ROWS; row++) seen[video_row_setting(row)]++;
         for (row = 0; row < SETTING_COUNT; row++)
             assert(seen[row] == (row < SET_MOUSE_LOOK || row == SET_RENDERER || row == SET_EFFECT_ORDER ||
-                                 row == SET_KEEP_BODIES || row == SET_KEEP_DECALS));
+                                 row == SET_KEEP_BODIES || row == SET_KEEP_DECALS || row == SET_OCCLUSION));
         for (row = 0; video_row_setting(row) != SET_HEAT_HAZE; row++) {}
         assert(video_row_setting(0) == SET_RENDERER && video_row_setting(row + 1) == SET_EFFECT_ORDER);
         for (row = 0, seen[0] = 0; row < VIDEO_ROWS; row++) seen[0] += starts_group(video_row_setting(row));

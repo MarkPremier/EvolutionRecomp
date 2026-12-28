@@ -1754,6 +1754,7 @@ static int see_through_fade_on(void)
     return on;
 }
 extern int nv2a_gpu_available(void);
+extern int nv2a_gpu_ambient_occlusion(void);
 static void push_marker(uint32_t value)
 {
     uint32_t eax = g_eax, ebx = g_ebx, ecx = g_ecx, edx = g_edx, esi = g_esi, edi = g_edi, ebp = g_ebp, esp = g_esp;
@@ -1806,6 +1807,7 @@ void sub_000E90F0(void)
         TUROK_MEM32(list + 0x30DCu) = see_through;
         s_decals_drawn = 1;
         order_note("decals' group", before);
+        if (nv2a_gpu_ambient_occlusion()) push_marker(0x5EE00008u);
         before = order_put();
         if (see_through_fade_on()) {
             /* Its water first, then the rest: the list goes by material, the
@@ -1834,6 +1836,17 @@ void sub_000E90F0(void)
         TUROK_MEM32(list + 0x30D8u) = solid;
         order_note("world, see-through", before);
         return;
+    }
+    if (ret == 0x5224Eu && nv2a_gpu_ambient_occlusion()) {
+        /* Its two parts apart, in the same order: ambient occlusion goes on the
+         * solid one, before the water. */
+        uint32_t see_through = TUROK_MEM32(list + 0x30DCu);
+        TUROK_MEM32(list + 0x30DCu) = 0;
+        call_list_method(list, sub_000E90F0_body);
+        TUROK_MEM32(list + 0x30D8u) = 0;
+        TUROK_MEM32(list + 0x30DCu) = see_through;
+        push_marker(0x5EE00008u);
+        g_ecx = list;
     }
     sub_000E90F0_body();
     order_note("000E90F0", before);

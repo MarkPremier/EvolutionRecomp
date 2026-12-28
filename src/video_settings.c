@@ -75,6 +75,7 @@ extern void nv2a_gpu_set_shadow_scale(int factor);
 extern void nv2a_gpu_set_shadow_mode(int mode);
 extern void nv2a_gpu_set_shadow_indoor(int indoor);
 extern void nv2a_gpu_set_pixel_lighting(int mode);
+extern void nv2a_gpu_set_ambient_occlusion(int level);
 extern void nv2a_gpu_allow_dlaa(int allowed);
 extern void nv2a_gpu_prepare_scene(float wide);
 extern void nv2a_gpu_set_scene_width(int screen);
@@ -93,7 +94,7 @@ enum { SET_RESOLUTION, SET_ASPECT, SET_CUTSCENES, SET_DISPLAY, SET_VSYNC, SET_FR
        SET_CONTROLLER_AIM, SET_LADDER_FREELOOK, SET_LOOK_LIMIT, SET_CLUB_HOLD, SET_KEEP_WEAPONS,
        SET_WEAPON_WHEEL, SET_FALL_DAMAGE, SET_CROSSHAIR, SET_CROSSHAIR_SIZE, SET_AUDIO_OUTPUT, SET_RESAMPLING, SET_SKIP_INTRO,
        SET_MENUS, SET_RENDERER, SET_EFFECT_ORDER, SET_SUBTITLES, SET_DIALOGUE,
-       SET_KEEP_BODIES, SET_KEEP_DECALS, SETTING_COUNT };
+       SET_KEEP_BODIES, SET_KEEP_DECALS, SET_OCCLUSION, SETTING_COUNT };
 /* PC Settings' rows end here; Fall damage, the crosshair, Skip intro and Menus are
  * on Game Options (add_game_rows), Audio out, Resampling, Subtitles and
  * Dialogue on Sound Options (add_audio_rows). */
@@ -210,6 +211,9 @@ static const char *const k_audio_outputs[] = {"auto", "stereo", "5.1", "7.1", "m
 static const char *const k_speeds[] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "10"};
 static const char *const k_effect_orders[] = {"original", "fixed"};
 static const char *const k_decal_lives[] = {"original", "1 min", "10 min"};
+/* Ambient occlusion (issue #60): not the console's, so off unless chosen
+ * (nv2a_gpu_set_ambient_occlusion). */
+static const char *const k_occlusions[] = {"off", "subtle", "medium", "strong"};
 static const char *const k_dialogues[] = {"original", "centre"};
 #define COUNT(array) ((int)(sizeof array / sizeof *array))
 
@@ -278,6 +282,8 @@ static const VideoSetting k_settings[SETTING_COUNT] = {
      * (bodies.c), and how long blood, bullet holes, scorch marks and gibs last. */
     {"keep_bodies", "keep bodies", k_switches, COUNT(k_switches), 0},
     {"keep_decals", "keep decals", k_decal_lives, COUNT(k_decal_lives), 1},
+    /* On Video Options, under PPL. */
+    {"ambient_occlusion", "ambient occlusion", k_occlusions, COUNT(k_occlusions), 0},
 };
 
 static int s_values[SETTING_COUNT];
@@ -1037,7 +1043,8 @@ static int values_of(int setting)
 #define GAME_TEXT_DIALOGUE (GAME_TEXT_SUBTITLES + 1 + COUNT(k_subtitle_names))
 #define GAME_TEXT_KEEP_BODIES (GAME_TEXT_DIALOGUE + 1 + COUNT(k_dialogues))
 #define GAME_TEXT_KEEP_DECALS (GAME_TEXT_KEEP_BODIES + 1 + COUNT(k_switches))
-#define GAME_TEXT_RESTART (GAME_TEXT_KEEP_DECALS + 1 + COUNT(k_decal_lives))   /* Video Options' note */
+#define GAME_TEXT_OCCLUSION (GAME_TEXT_KEEP_DECALS + 1 + COUNT(k_decal_lives))
+#define GAME_TEXT_RESTART (GAME_TEXT_OCCLUSION + 1 + COUNT(k_occlusions))   /* Video Options' note */
 #define GAME_TEXT_BLANK (GAME_TEXT_RESTART + 1)                             /* (and the note when not shown) */
 #define GAME_TEXT_WHEEL_KEY (GAME_TEXT_BLANK + 1)                           /* PC Controls' last row's label */
 
@@ -1051,7 +1058,8 @@ static int in_game_text(int setting)
            setting == SET_FALL_DAMAGE || setting == SET_CROSSHAIR || setting == SET_CROSSHAIR_SIZE ||
            setting == SET_SKIP_INTRO || setting == SET_MENUS || setting == SET_RENDERER ||
            setting == SET_EFFECT_ORDER || setting == SET_WEAPON_WHEEL || setting == SET_SUBTITLES ||
-           setting == SET_DIALOGUE || setting == SET_KEEP_BODIES || setting == SET_KEEP_DECALS;
+           setting == SET_DIALOGUE || setting == SET_KEEP_BODIES || setting == SET_KEEP_DECALS ||
+           setting == SET_OCCLUSION;
 }
 
 static int text_label(int setting)
@@ -1084,6 +1092,7 @@ static int text_label(int setting)
     if (setting == SET_DIALOGUE) return GAME_TEXT_DIALOGUE;
     if (setting == SET_KEEP_BODIES) return GAME_TEXT_KEEP_BODIES;
     if (setting == SET_KEEP_DECALS) return GAME_TEXT_KEEP_DECALS;
+    if (setting == SET_OCCLUSION) return GAME_TEXT_OCCLUSION;
     for (s = 0; s < setting; s++)
         if (!in_game_text(s)) key += 1 + (values_of(s) == s ? k_settings[s].count : 0);
     return key;
@@ -1332,9 +1341,9 @@ typedef struct PageRow {
 #define VIDEO_STEP  2.1f
 #define VIDEO_SHOWN 12
 #ifdef _WIN32
-#define VIDEO_ROWS  (SET_MOUSE_LOOK + 4)
+#define VIDEO_ROWS  (SET_MOUSE_LOOK + 5)
 #else
-#define VIDEO_ROWS  (SET_MOUSE_LOOK + 3)   /* no Renderer: Vulkan alone */
+#define VIDEO_ROWS  (SET_MOUSE_LOOK + 4)   /* no Renderer: Vulkan alone */
 #endif
 /* Video Options' rows top to bottom, in groups: the screen, the picture, the
  * world and the interface (Video.hst's items are in the order they were
@@ -1342,8 +1351,8 @@ typedef struct PageRow {
 static const uint8_t k_video_order[] = {
     SET_RENDERER, SET_RESOLUTION, SET_ASPECT, SET_DISPLAY, SET_VSYNC, SET_FRAMES,
     SET_ANISOTROPY, SET_MSAA, SET_FOLIAGE_AA, SET_TAA, SET_SCENE_WIDTH,
-    SET_DRAW_DISTANCE, SET_LOD_RANGE, SET_SHADOWS, SET_LIGHTING, SET_HEAT_HAZE, SET_EFFECT_ORDER,
-    SET_KEEP_BODIES, SET_KEEP_DECALS,
+    SET_DRAW_DISTANCE, SET_LOD_RANGE, SET_SHADOWS, SET_LIGHTING, SET_OCCLUSION, SET_HEAT_HAZE,
+    SET_EFFECT_ORDER, SET_KEEP_BODIES, SET_KEEP_DECALS,
     SET_CUTSCENES, SET_ICONS,
 };
 static int video_row_setting(int row)
@@ -3870,6 +3879,7 @@ static void apply_setting(int setting)
         break;
     case SET_LIGHTING: nv2a_gpu_set_pixel_lighting(s_values[SET_LIGHTING]);
         break;
+    case SET_OCCLUSION: nv2a_gpu_set_ambient_occlusion(s_values[SET_OCCLUSION]); break;
     case SET_ICONS: nv2a_gpu_set_texture_replacements(s_values[SET_ICONS]); break;
     case SET_MOUSE_LOOK: xbox_KbmSetRawMouse(s_values[SET_MOUSE_LOOK]); s_mouse_raw = s_values[SET_MOUSE_LOOK]; break;
     case SET_DRAW_DISTANCE:           /* read each frame */
