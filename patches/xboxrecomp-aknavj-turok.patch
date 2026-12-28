@@ -28702,7 +28702,7 @@ index 0000000..7c2ce54
 +}  /* namespace gfx */
 diff --git a/src/kernel/nv2a_gfx_d3d12.cpp b/src/kernel/nv2a_gfx_d3d12.cpp
 new file mode 100644
-index 0000000..2509a9f
+index 0000000..c46d6eb
 --- /dev/null
 +++ b/src/kernel/nv2a_gfx_d3d12.cpp
 @@ -0,0 +1,2102 @@
@@ -29725,7 +29725,7 @@ index 0000000..2509a9f
 +        c->views_dirty_ = c->samplers_dirty_ = c->targets_dirty_ = c->viewports_dirty_ = true;
 +        c->graphics_root_ = false;
 +        c->bound_pipeline_ = nullptr;
-+        c->sent_.valid = false;
++        c->sent_ = {};   /* all of it: a draw without buffers sends none, and is valid after */
 +        c->view_tables_.clear();
 +    }
 +
@@ -31176,10 +31176,10 @@ index 0000000..95c3d4c
 +#endif
 diff --git a/src/kernel/nv2a_gfx_vulkan.cpp b/src/kernel/nv2a_gfx_vulkan.cpp
 new file mode 100644
-index 0000000..eb44ccf
+index 0000000..38a84d0
 --- /dev/null
 +++ b/src/kernel/nv2a_gfx_vulkan.cpp
-@@ -0,0 +1,2548 @@
+@@ -0,0 +1,2549 @@
 +/* nv2a_gfx_vulkan.cpp -- nv2a_gfx.h on Vulkan.
 + *
 + * The renderer's calls recorded straight onto a Vulkan command buffer, on the
@@ -31513,7 +31513,8 @@ index 0000000..eb44ccf
 +                      VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT;
 +        VkDynamicState all[std::size(dynamics) + std::size(kDynamicDepth)];
 +        uint32_t count = 0;
-+        for (VkDynamicState state : dynamics) if (state != VK_DYNAMIC_STATE_STENCIL_REFERENCE) all[count++] = state;
++        for (uint32_t i = 0; i < dynamic.dynamicStateCount; i++)
++            if (dynamics[i] != VK_DYNAMIC_STATE_STENCIL_REFERENCE) all[count++] = dynamics[i];
 +        for (VkDynamicState state : kDynamicDepth) all[count++] = state;
 +        VkPipelineDynamicStateCreateInfo states = dynamic;
 +        states.dynamicStateCount = count;
@@ -32338,7 +32339,7 @@ index 0000000..eb44ccf
 +        c->targets_dirty_ = c->viewports_dirty_ = c->dynamic_dirty_ = true;
 +        c->bound_pipeline_ = VK_NULL_HANDLE;
 +        c->pushed_valid_ = false;
-+        c->sent_.valid = false;
++        c->sent_ = {};   /* all of it: a draw without buffers sends none, and is valid after */
 +    }
 +
 +    void begin_copy(ResourceData *t, ResourceData *f)
@@ -32577,7 +32578,7 @@ index 0000000..eb44ccf
 +        }
 +        b->blend.attachmentCount = key.targets;
 +        b->blend.pAttachments = b->blends;
-+        b->dynamic.dynamicStateCount = 5;
++        b->dynamic.dynamicStateCount = b->attributes.empty() ? 4 : 5;   /* no vertex buffer: no stride to set */
 +        b->dynamic.pDynamicStates = b->dynamics;
 +        b->rendering.colorAttachmentCount = key.targets;
 +        b->rendering.pColorAttachmentFormats = b->colors;
@@ -33603,7 +33604,7 @@ index 0000000..eb44ccf
 +    VkImageMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
 +    barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 +    barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
-+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_NONE;
++    barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;   /* before the semaphore that present waits for */
 +    barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
 +    barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 +    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -33787,10 +33788,10 @@ index 0000000..bfb7176
 +}  /* namespace gfx */
 diff --git a/src/kernel/nv2a_gpu.cpp b/src/kernel/nv2a_gpu.cpp
 new file mode 100644
-index 0000000..b700c39
+index 0000000..1bc1176
 --- /dev/null
 +++ b/src/kernel/nv2a_gpu.cpp
-@@ -0,0 +1,9899 @@
+@@ -0,0 +1,9964 @@
 +#include "nv2a_gpu.h"
 +#include <d3d11.h>
 +#include <d3d11_1.h>
@@ -43690,6 +43691,71 @@ index 0000000..b700c39
 +    }
 +    return gpu != nullptr;
 +}
++
++#ifdef NV2A_GPU_TEST
++/* For the renderer test: a pass that needs no vertex or index buffer as the
++ * first draw after a flush, then a draw with the buffers of the last one
++ * before it. Returns the middle pixel (the draw's is 0xFF00FF00). */
++extern "C" uint32_t nv2a_gpu_test_rebind(void)
++{
++    static const char source[] =
++        "float4 vs(float4 p:POSITION):SV_Position{return p;}"
++        "float4 all_vs(uint id:SV_VertexID):SV_Position{float2 t=float2((id<<1)&2,id&2);return float4(t*float2(2,-2)+float2(-1,1),0,1);}"
++        "float4 green():SV_Target{return float4(0,1,0,1);}"
++        "float4 blue():SV_Target{return float4(0,0,1,1);}";
++    static const gfx::VertexAttribute attribute = {"POSITION", 0, 0, 4};
++    static const float corners[12] = {-1, 1, 0, 1, 3, 1, 0, 1, -1, -3, 0, 1};
++    static const uint32_t order[3] = {0, 1, 2};
++    auto input = make_vertex_input(source, sizeof source - 1, "test", "vs", D3DCOMPILE_OPTIMIZATION_LEVEL3, &attribute, 1, 16);
++    auto whole = make_vertex_input(source, sizeof source - 1, "test", "all_vs");
++    auto green = make_shader(gfx::Stage::Pixel, source, sizeof source - 1, "test", "green");
++    auto blue = make_shader(gfx::Stage::Pixel, source, sizeof source - 1, "test", "blue");
++    gfx::BufferDesc bytes;
++    bytes.bytes = sizeof corners; bytes.usage = gfx::VertexBuffer;
++    auto vertices = gpu->create_buffer(bytes, corners);
++    bytes.bytes = sizeof order; bytes.usage = gfx::IndexBuffer;
++    auto indices = gpu->create_buffer(bytes, order);
++    gfx::TextureDesc description;
++    description.width = description.height = 8;
++    description.format = gfx::Format::RGBA8;
++    description.usage = gfx::RenderTarget | gfx::Sampled;
++    auto target = gpu->create_texture(description);
++    description.usage = gfx::Staging;
++    auto staging = gpu->create_texture(description);
++    if (!input || !whole || !green || !blue || !vertices || !indices || !target || !staging) return 0;
++    const float black[4] = {0, 0, 0, 1};
++    auto pass = [&](bool buffers) {
++        gctx->set_input(buffers ? input.get() : whole.get());
++        gctx->set_shader(gfx::Stage::Pixel, buffers ? green.get() : blue.get());
++        gctx->set_vertices(buffers ? vertices.get() : nullptr, buffers ? 16 : 0, 0);
++        gctx->set_indices(buffers ? indices.get() : nullptr, 0);
++        if (buffers) gctx->draw_indexed(3, 0, 0);
++        else gctx->draw(3, 0);
++    };
++    gctx->flush();
++    gctx->set_targets(target.get(), nullptr);
++    gctx->set_viewport({0, 0, 8, 8, 0, 1});
++    gctx->set_shader(gfx::Stage::Geometry, nullptr);
++    gctx->set_topology(gfx::Topology::Triangles);
++    gctx->set_blend(gfx::BlendDesc());
++    gctx->set_raster(gfx::RasterDesc());
++    gctx->set_depth(gfx::DepthDesc(), 0);
++    gctx->set_stand_in(nullptr);
++    pass(true);
++    gctx->flush();
++    gctx->clear_color(target.get(), black);
++    pass(false);
++    pass(true);
++    gctx->set_targets(nullptr, nullptr);
++    gctx->copy(staging.get(), target.get());
++    gfx::Mapped mapped;
++    if (!gctx->map(staging.get(), gfx::MapMode::Read, mapped)) return 0;
++    uint32_t color;
++    std::memcpy(&color, (const uint8_t *)mapped.data + 4 * mapped.row_pitch + 16, sizeof color);
++    gctx->unmap(staging.get());
++    return color;
++}
++#endif
 diff --git a/src/kernel/nv2a_gpu.h b/src/kernel/nv2a_gpu.h
 index b8d804a..a203045 100644
 --- a/src/kernel/nv2a_gpu.h
@@ -58466,7 +58532,7 @@ index 16424c4..4a3d794 100644
  /** Read/write N bytes at a flat Xbox memory address. */
  #define MEM8(addr)   (*(volatile uint8_t  *)XBOX_PTR(addr))
 diff --git a/tests/d3d8_smoke/CMakeLists.txt b/tests/d3d8_smoke/CMakeLists.txt
-index 734dbc8..6329b1e 100644
+index 734dbc8..90b40b2 100644
 --- a/tests/d3d8_smoke/CMakeLists.txt
 +++ b/tests/d3d8_smoke/CMakeLists.txt
 @@ -19,12 +19,28 @@ if(WIN32)
@@ -58491,7 +58557,8 @@ index 734dbc8..6329b1e 100644
 +        ${XBOXRECOMP_DEPS_DIR}/dxc/inc)
 +    target_link_libraries(nv2a_shader_smoke PRIVATE platform d3d11 d3d12 dxgi d3dcompiler)
      target_compile_features(nv2a_shader_smoke PRIVATE cxx_std_17)
-     target_compile_definitions(nv2a_shader_smoke PRIVATE _CRT_SECURE_NO_WARNINGS)
+-    target_compile_definitions(nv2a_shader_smoke PRIVATE _CRT_SECURE_NO_WARNINGS)
++    target_compile_definitions(nv2a_shader_smoke PRIVATE _CRT_SECURE_NO_WARNINGS NV2A_GPU_TEST)
 +    # Needs a GPU; one run for each renderer.
 +    foreach(renderer d3d11 d3d12 vulkan)
 +        add_test(NAME nv2a_shader_smoke_${renderer} COMMAND nv2a_shader_smoke)
@@ -58502,10 +58569,10 @@ index 734dbc8..6329b1e 100644
          target_compile_options(d3d8_smoke PRIVATE /W3)
      endif()
 diff --git a/tests/d3d8_smoke/test_nv2a_shader.c b/tests/d3d8_smoke/test_nv2a_shader.c
-index 0650472..0800ec5 100644
+index 0650472..f40b00d 100644
 --- a/tests/d3d8_smoke/test_nv2a_shader.c
 +++ b/tests/d3d8_smoke/test_nv2a_shader.c
-@@ -4,19 +4,24 @@
+@@ -4,19 +4,26 @@
  #include <stdlib.h>
  #include <string.h>
  #include <time.h>
@@ -58515,6 +58582,8 @@ index 0650472..0800ec5 100644
  #include "kernel/xbox_memory_layout.h"
  #include "d3d/d3d8_swizzle.h"
  
++uint32_t nv2a_gpu_test_rebind(void);
++
  void nv2a_pb_exec_method(uint32_t subchannel, uint32_t method, uint32_t parameter);
 -void nv2a_pb_scan(uint32_t start_address, uint32_t end_address);
 +void nv2a_pb_run(uint32_t put_address);
@@ -58534,7 +58603,7 @@ index 0650472..0800ec5 100644
  size_t g_xbox_map_size;
  void (*g_xbox_path_hook)(const char *xbox_path);
  unsigned long long g_cba_calls, g_cba_iters;
-@@ -39,7 +44,7 @@ uint32_t xbox_ContiguousBlockSize(uint32_t guest_va)
+@@ -39,7 +46,7 @@ uint32_t xbox_ContiguousBlockSize(uint32_t guest_va)
  
  uint8_t *xbox_DmaPhysicalPointer(uint64_t physical, uint32_t bytes)
  {
@@ -58543,7 +58612,7 @@ index 0650472..0800ec5 100644
          return NULL;
      return (uint8_t *)memory + (size_t)physical;
  }
-@@ -73,20 +78,74 @@ int xbox_Nv2aSoftwareMethodDeferred(uint32_t parameter, uint32_t depth_clear,
+@@ -73,20 +80,74 @@ int xbox_Nv2aSoftwareMethodDeferred(uint32_t parameter, uint32_t depth_clear,
  int xbox_Nv2aSoftwareMethodPending(void) { return 0; }
  void xbox_Nv2aAcknowledgeHandshakes(void) {}
  void xbox_Nv2aFlipPacingReport(void) {}
@@ -58618,7 +58687,7 @@ index 0650472..0800ec5 100644
  static void method(uint32_t address, uint32_t parameter)
  {
      nv2a_pb_exec_method(0, address, parameter);
-@@ -144,88 +203,116 @@ static void draw(uint32_t primitive, uint32_t count)
+@@ -144,88 +205,116 @@ static void draw(uint32_t primitive, uint32_t count)
      }
  }
  
@@ -58805,7 +58874,7 @@ index 0650472..0800ec5 100644
  }
  
  static uint32_t pixel(uint32_t horizontal, uint32_t vertical)
-@@ -243,6 +330,13 @@ static int gpu_decode(void *context, uint32_t horizontal, uint32_t vertical, uin
+@@ -243,6 +332,13 @@ static int gpu_decode(void *context, uint32_t horizontal, uint32_t vertical, uin
      return 1;
  }
  
@@ -58819,7 +58888,7 @@ index 0650472..0800ec5 100644
  static void test_gpu_depth_minimal(void)
  {
      uint32_t color[64], depth[64], iteration, vertex;
-@@ -289,7 +383,7 @@ static void test_gpu_depth_minimal(void)
+@@ -289,7 +385,7 @@ static void test_gpu_depth_minimal(void)
              for (vertex = 0; vertex < 3; vertex++) vertices[vertex].position[2] = 100;
          }
          check("minimal hardware depth draw accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
@@ -58828,7 +58897,7 @@ index 0650472..0800ec5 100644
          if (state.depth_format == 2) {
              printf("depth path %u Z24/W%u: %08X\n", path, scenario & 1, depth[9]);
              check("minimal hardware Z24/W-depth", depth[9] == 0x0000645A);
-@@ -325,7 +419,7 @@ static void test_gpu_depth_minimal(void)
+@@ -325,7 +421,7 @@ static void test_gpu_depth_minimal(void)
          if (state.depth_format == 2) depth[9] = 0x000032A6;
          else { uint16_t near_depth = 50; memcpy((uint8_t *)depth + 34, &near_depth, 2); }
          check("read-only depth observes CPU mutation", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
@@ -58837,7 +58906,7 @@ index 0650472..0800ec5 100644
          nv2a_gpu_flush();
          if (state.depth_format == 2) depth[9] = 0x00004BA6;
          else { uint16_t restored_depth = 75; memcpy((uint8_t *)depth + 34, &restored_depth, 2); }
-@@ -345,8 +439,8 @@ static void test_gpu_depth_minimal(void)
+@@ -345,8 +441,8 @@ static void test_gpu_depth_minimal(void)
          memcpy(saved_color, color, sizeof color);
          nv2a_gpu_flush();
          check("color-masked draw does not publish stale color", memcmp(saved_color, color, sizeof color) == 0);
@@ -58848,7 +58917,7 @@ index 0650472..0800ec5 100644
            state.depth_mask = 0;
            check("draw with both output write masks disabled accepted", nv2a_gpu_draw(&state, vertices, 3));
            color[9] = 0xFF271828;
-@@ -364,7 +458,7 @@ static void test_gpu_depth_minimal(void)
+@@ -364,7 +460,7 @@ static void test_gpu_depth_minimal(void)
          state.color_mask = 0;
          check("masked draw after pending color write accepted", nv2a_gpu_draw(&state, vertices, 3));
          nv2a_gpu_flush();
@@ -58857,7 +58926,7 @@ index 0650472..0800ec5 100644
          state.color_mask = 0x01010101;
          if (iteration & 1) nv2a_gpu_invalidate();
          state.clip_x = state.clip_y = state.clip_width = state.clip_height = 1;
-@@ -379,9 +473,14 @@ static void test_gpu_depth_minimal(void)
+@@ -379,9 +475,14 @@ static void test_gpu_depth_minimal(void)
          if (state.depth_format == 2) depth[0] = 0x000005B7;
          else { uint16_t outside_depth = 5; memcpy(depth, &outside_depth, 2); }
          memcpy(saved_depth, depth, sizeof depth);
@@ -58874,7 +58943,7 @@ index 0650472..0800ec5 100644
          check("scissored color publication preserves all outside pixels", memcmp(saved_color, color, sizeof color) == 0);
          check("scissored depth publication preserves all outside pixels", memcmp(saved_depth, depth, sizeof depth) == 0);
          state.clip_x = state.clip_y = 0; state.clip_height = 8;
-@@ -406,7 +505,7 @@ static void test_gpu_depth_minimal(void)
+@@ -406,7 +507,7 @@ static void test_gpu_depth_minimal(void)
          else { uint16_t gap_depth = 17; memcpy((uint8_t *)depth + 2, &gap_depth, 2); }
          nv2a_gpu_flush();
          check("accumulated scissors publish both color writes", color[0] == 0xFFFF0000 && color[9] == 0xFFFF0000 && color[63] == 0xFF271828);
@@ -58883,7 +58952,7 @@ index 0650472..0800ec5 100644
          if (state.depth_format == 2) check("disjoint scissors preserve CPU Z24 and stencil in their gap", depth[1] == 0x000011CD);
          else { uint16_t stored; memcpy(&stored, (uint8_t *)depth + 2, 2); check("disjoint scissors preserve CPU Z16 in their gap", stored == 17); }
          if (state.depth_format == 2) check("accumulated scissors publish both depth writes", depth[0] == 0x000002B7 && depth[9] == 0x000002A6);
-@@ -539,8 +638,15 @@ static int gpu_decode_grid(void *context, uint32_t horizontal, uint32_t vertical
+@@ -539,8 +640,15 @@ static int gpu_decode_grid(void *context, uint32_t horizontal, uint32_t vertical
      return 1;
  }
  
@@ -58899,7 +58968,7 @@ index 0650472..0800ec5 100644
      static const float directions[6][3] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
      static const uint32_t colors[6] = {0xFFFF0000,0xFF00FF00,0xFF0000FF,0xFFFFFF00,0xFF00FFFF,0xFFFF00FF};
      uint32_t color[64] = {0}, cube[192] = {0}, face, vertex;
-@@ -562,11 +668,11 @@ static void test_gpu_cube(void)
+@@ -562,11 +670,11 @@ static void test_gpu_cube(void)
      for (face = 0; face < 6; face++) {
          for (vertex = 0; vertex < 3; vertex++) memcpy(vertices[vertex].texture[0], directions[face], sizeof directions[face]);
          check("native cube face accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
@@ -58913,7 +58982,7 @@ index 0650472..0800ec5 100644
      nv2a_gpu_invalidate();
      {
          const float projective_coordinates[5][4] = {{1.5f,0,0,2},{0,4,0,2},{0,-4,0,2},{-4,0,0,2},{4,0,0,2}};
-@@ -575,7 +681,7 @@ static void test_gpu_cube(void)
+@@ -575,7 +683,7 @@ static void test_gpu_cube(void)
          for (face = 0; face < 5; face++) {
              for (vertex = 0; vertex < 3; vertex++) memcpy(vertices[vertex].texture[0], projective_coordinates[face], sizeof projective_coordinates[face]);
              check("projective coordinates on cube accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
@@ -58922,7 +58991,7 @@ index 0650472..0800ec5 100644
          }
          state.stage_program = 3;
          nv2a_gpu_invalidate();
-@@ -585,17 +691,18 @@ static void test_gpu_cube(void)
+@@ -585,17 +693,18 @@ static void test_gpu_cube(void)
                                                    {1,-2,1},{0.5f,0.5f,2},{-1,0.5f,-2}};
          const uint32_t expected_texels[6] = {5,6,9,10,5,6};
          for (face = 0; face < 16; face++) cube[face] = 0xFF000000u | ((face + 1) * 0x00090703u);
@@ -58944,7 +59013,7 @@ index 0650472..0800ec5 100644
          nv2a_gpu_invalidate();
          state.stage_program = 1; state.textures[0].format = 6;
          for (vertex = 0; vertex < 3; vertex++) {
-@@ -608,7 +715,7 @@ static void test_gpu_cube(void)
+@@ -608,7 +717,7 @@ static void test_gpu_cube(void)
                      const uint32_t columns[3] = {1,2,3}, rows[3] = {2,1,0};
                      state.textures[0].address_u = address_u; state.textures[0].address_v = address_v;
                      check("cached sampler transition accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
@@ -58953,7 +59022,7 @@ index 0650472..0800ec5 100644
                  }
              }
          }
-@@ -644,10 +751,10 @@ static void test_gpu_dxt(void)
+@@ -644,10 +753,10 @@ static void test_gpu_dxt(void)
          blocks[offset + 1] = 0xF8;
          state.textures[0].format = formats[format]; state.textures[0].source_bytes = format ? 16 : 8;
          check("native DXT texture accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
@@ -58966,7 +59035,7 @@ index 0650472..0800ec5 100644
      }
      memset(blocks, 0, sizeof blocks);
      for (format = 0; format < 6; format++) blocks[format * 128 + 1] = 0xF8;
-@@ -660,10 +767,10 @@ static void test_gpu_dxt(void)
+@@ -660,10 +769,10 @@ static void test_gpu_dxt(void)
          vertices[vertex].texture[0][2] = -1;
      }
      check("native DXT cube accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
@@ -58979,7 +59048,7 @@ index 0650472..0800ec5 100644
      nv2a_gpu_invalidate();
  }
  
-@@ -683,6 +790,7 @@ static void test_gpu_vertex(void)
+@@ -683,6 +792,7 @@ static void test_gpu_vertex(void)
      state.color = (uint8_t *)color; state.width = state.height = state.clip_width = state.clip_height = 8;
      state.pitch = 32; state.bytes_per_pixel = 4; state.color_mask = 0x01010101;
      state.vertex_program = program; state.vertex_valid = valid; state.vertex_constants = constants;
@@ -58987,7 +59056,7 @@ index 0650472..0800ec5 100644
      for (vertex = 0; vertex < 3; vertex++) {
          vertices[vertex].attributes[0][3] = 1;
          vertices[vertex].attributes[3][0] = 0.5f; vertices[vertex].attributes[3][1] = 0.25f;
-@@ -690,27 +798,27 @@ static void test_gpu_vertex(void)
+@@ -690,27 +800,27 @@ static void test_gpu_vertex(void)
      }
      vertices[1].attributes[0][0] = 4; vertices[2].attributes[0][1] = 4;
      check("native vertex MOV/ADD accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
@@ -59020,7 +59089,7 @@ index 0650472..0800ec5 100644
      nv2a_gpu_invalidate(); memset(color, 0, sizeof color);
      program[1][1] = (1u << 21) | (3u << 9) | 0x1Bu; program[1][2] = 2u << 26;
      for (vertex = 0; vertex < 3; vertex++) {
-@@ -719,7 +827,7 @@ static void test_gpu_vertex(void)
+@@ -719,7 +829,7 @@ static void test_gpu_vertex(void)
      }
      state.flat_shading = 1;
      check("native flat-shaded vertex program accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
@@ -59029,7 +59098,7 @@ index 0650472..0800ec5 100644
      nv2a_gpu_invalidate();
      {
          uint32_t indices[6] = {0,1,2,2,1,3};
-@@ -750,7 +858,7 @@ static void test_gpu_dot_textures(void)
+@@ -750,7 +860,7 @@ static void test_gpu_dot_textures(void)
      const uint32_t expected_texels[4] = {13,9,10,6};
      const uint32_t boundary_bytes[4] = {0,127,128,255};
      const uint32_t boundary_texels[4][4] = {{0,5,10,0},{15,15,0,0},{0,0,0,15},{0,0,15,15}};
@@ -59038,7 +59107,7 @@ index 0650472..0800ec5 100644
      Nv2aGpuDraw state = {0};
      Nv2aGpuVertex vertices[3] = {0};
      state.color = (uint8_t *)color; state.width = state.height = state.clip_width = state.clip_height = 8;
-@@ -759,8 +867,9 @@ static void test_gpu_dot_textures(void)
+@@ -759,8 +869,9 @@ static void test_gpu_dot_textures(void)
      state.combiners.rgb_output[0] = state.combiners.alpha_output[0] = 0xC00;
      state.combiners.final_input[0] = 0xC; state.combiners.final_input[1] = 0x1C80;
      for (uint32_t texel = 0; texel < 16; texel++) texels[texel] = 0xFF000000u | ((texel + 1) * 0x000B0703u);
@@ -59049,7 +59118,7 @@ index 0650472..0800ec5 100644
          state.textures[stage].width = state.textures[stage].height = 4; state.textures[stage].pitch = 16;
          state.textures[stage].format = 6; state.textures[stage].decode = gpu_decode_grid; state.textures[stage].decode_context = texels;
          state.textures[stage].address_u = state.textures[stage].address_v = 1;
-@@ -777,14 +886,14 @@ static void test_gpu_dot_textures(void)
+@@ -777,14 +888,14 @@ static void test_gpu_dot_textures(void)
      for (uint32_t mapping = 0; mapping < 4; mapping++) {
          state.shader_dot_mapping = mapping | (mapping << 4);
          check("native dot texture mapping accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
@@ -59066,7 +59135,7 @@ index 0650472..0800ec5 100644
          }
          for (uint32_t vertex = 0; vertex < 3; vertex++) {
              vertices[vertex].texture[0][0] = 64.0f / 255; vertices[vertex].texture[0][1] = 192.0f / 255;
-@@ -796,7 +905,7 @@ static void test_gpu_dot_textures(void)
+@@ -796,7 +907,7 @@ static void test_gpu_dot_textures(void)
          vertices[vertex].texture[2][0] = -0.25f; vertices[vertex].texture[2][2] = 0.25f;
      }
      check("multicomponent dot coordinates accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
@@ -59075,7 +59144,7 @@ index 0650472..0800ec5 100644
      for (uint32_t vertex = 0; vertex < 3; vertex++) {
          vertices[vertex].texture[1][1] = vertices[vertex].texture[1][2] = 0;
          vertices[vertex].texture[2][0] = vertices[vertex].texture[2][2] = 0;
-@@ -805,20 +914,20 @@ static void test_gpu_dot_textures(void)
+@@ -805,20 +916,20 @@ static void test_gpu_dot_textures(void)
      for (uint32_t vertex = 0; vertex < 3; vertex++) vertices[vertex].texture[3][2] = 1;
      state.stage_program = 4u | (17u << 5) | (17u << 10) | (9u << 15);
      check("dot ST at stage three accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
@@ -59100,7 +59169,7 @@ index 0650472..0800ec5 100644
      state.shader_other_stage_input = 0; state.stage_program = 4u | (17u << 5) | (17u << 10);
      state.combiners.rgb_input[0] = 0x0A200000; state.combiners.alpha_input[0] = 0x0000201A;
      check("dot product zero output accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
-@@ -848,7 +957,7 @@ static void test_gpu_dependent_textures(void)
+@@ -848,7 +959,7 @@ static void test_gpu_dependent_textures(void)
                                                {0.375f,0.625f,0.875f,0.125f},
                                                {0.625f,0.875f,0.125f,0.375f}};
      const uint32_t expected_texels[2][3] = {{3,4,9},{9,14,3}};
@@ -59109,7 +59178,7 @@ index 0650472..0800ec5 100644
      Nv2aGpuDraw state = {0};
      Nv2aGpuVertex vertices[3] = {0};
      state.color = (uint8_t *)color; state.width = state.height = state.clip_width = state.clip_height = 8;
-@@ -856,8 +965,9 @@ static void test_gpu_dependent_textures(void)
+@@ -856,8 +967,9 @@ static void test_gpu_dependent_textures(void)
      state.combiners.control = 1; state.combiners.rgb_output[0] = state.combiners.alpha_output[0] = 0xC00;
      state.combiners.final_input[0] = 0xC; state.combiners.final_input[1] = 0x1C80;
      for (uint32_t texel = 0; texel < 16; texel++) texels[texel] = 0xFF000000u | ((texel + 1) * 0x00090703u);
@@ -59120,7 +59189,7 @@ index 0650472..0800ec5 100644
          state.textures[stage].width = state.textures[stage].height = 4; state.textures[stage].pitch = 16;
          state.textures[stage].format = 6; state.textures[stage].decode = gpu_decode_grid; state.textures[stage].decode_context = texels;
      }
-@@ -877,7 +987,7 @@ static void test_gpu_dependent_textures(void)
+@@ -877,7 +989,7 @@ static void test_gpu_dependent_textures(void)
              for (uint32_t source_stage = 0; source_stage < stage; source_stage++) {
                  state.shader_other_stage_input = stage == 1 ? 0xF000u : source_stage << (stage * 4 + 8);
                  check("native dependent texture read accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
@@ -59129,7 +59198,7 @@ index 0650472..0800ec5 100644
              }
              for (uint32_t vertex = 0; vertex < 3; vertex++) {
                  if (stage < 3) memcpy(vertices[vertex].texture[stage], producer_coordinates[stage], sizeof producer_coordinates[stage]);
-@@ -891,10 +1001,10 @@ static void test_gpu_dependent_textures(void)
+@@ -891,10 +1003,10 @@ static void test_gpu_dependent_textures(void)
      state.stage_program = 1u | (16u << 5) | (15u << 10); state.shader_other_stage_input = 1u << 16;
      state.combiners.rgb_input[0] = 0x0A200000; state.combiners.alpha_input[0] = 0x0000201A;
      check("chained dependent texture reads accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
@@ -59142,7 +59211,7 @@ index 0650472..0800ec5 100644
      state.shader_other_stage_input = 2u << 16;
      check("same-stage dependent input rejected", !nv2a_gpu_draw(&state, vertices, 3));
      state.shader_other_stage_input = 15u << 16;
-@@ -1029,10 +1139,13 @@ static void test_gpu(void)
+@@ -1029,10 +1141,13 @@ static void test_gpu(void)
      state.blend_enable = 1; state.blend_source = 0x302; state.blend_destination = 0x303; state.blend_equation = 0x8006;
      for (index = 0; index < 3; index++) { vertices[index].diffuse[0] = 1; vertices[index].diffuse[3] = 0.5f; }
      check("hardware blended triangle accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
@@ -59158,7 +59227,7 @@ index 0650472..0800ec5 100644
      nv2a_gpu_invalidate();
      for (index = 0; index < 64; index++) { framebuffer[index] = 0xFF000000; depthbuffer[index] = 0xFFFFFF5A; }
      state.color_mask = 0x01010101; texels[0] = 0xFF804020;
-@@ -1096,7 +1209,9 @@ static void test_gpu(void)
+@@ -1096,7 +1211,9 @@ static void test_gpu(void)
      check("multirow upload snapshot observes restoration", resolved[9] == 0xFF204080);
      for (index = 0; index < 3; index++) vertices[index].texture[0][0] = vertices[index].texture[0][1] = 0;
      state.color = (uint8_t *)framebuffer;
@@ -59169,7 +59238,7 @@ index 0650472..0800ec5 100644
      nv2a_gpu_invalidate();
      state.textures[0].source = (const uint8_t *)texels; state.textures[0].source_bytes = 4;
      state.textures[0].width = state.textures[0].height = 1; state.textures[0].pitch = 4; state.textures[0].decode_context = texels;
-@@ -1128,15 +1243,762 @@ static void test_gpu(void)
+@@ -1128,15 +1245,762 @@ static void test_gpu(void)
      nv2a_gpu_invalidate();
  }
  
@@ -59326,7 +59395,8 @@ index 0650472..0800ec5 100644
 + * two corners are turned from the light where asked: the title's programs
 + * give those a place in the map of 0, 0, 0, 0. */
 +static uint32_t shadow_face(uint8_t *map, const float from[3], const float at[3], float share, int turned, int placed)
-+{
+ {
+-    TestVertex *vertices = (TestVertex *)((uint8_t *)memory + 0x4000);
 +    static uint32_t color[64], depth[64];
 +    const float view[3][3] = {{4, 0.5f, 0.3f}, {0.2f, 1.0f, 4}, {0.1f, -1.0f, 0.05f}}, middle[3] = {-2.5f, 2.5f, 20};
 +    /* A placed thing's place in the world: turned a quarter, half as large
@@ -59622,8 +59692,7 @@ index 0650472..0800ec5 100644
 +}
 +
 +static void test_gpu_see_through(void)
- {
--    TestVertex *vertices = (TestVertex *)((uint8_t *)memory + 0x4000);
++{
 +    static const char *const kinds[] = {"smoke", "sparks", "smoke times its alpha", "a solid piece"};
 +    uint32_t kind;
 +    for (kind = 0; kind < 4; kind++) {
@@ -59935,7 +60004,7 @@ index 0650472..0800ec5 100644
      check("DMA rejects overflowing address",
            xbox_DmaPhysicalPointer(UINT64_MAX, 4) == NULL);
      check("register aperture resolves DMA registers",
-@@ -1145,7 +2007,6 @@ int main(int argument_count, char **arguments)
+@@ -1145,7 +2009,6 @@ int main(int argument_count, char **arguments)
            xbox_Nv2aRegisterPointer(1, 4) == NULL);
      check("register aperture rejects out-of-bounds span",
            xbox_Nv2aRegisterPointer(sizeof nv2a_registers - 4, 8) == NULL);
@@ -59943,7 +60012,7 @@ index 0650472..0800ec5 100644
      if (getenv("NV2A_GPU_DEPTH_ONLY")) {
          _putenv_s("RECOMP_GPU_EXPERIMENTAL_DEPTH", "1");
          check("minimal D3D11 device", nv2a_gpu_available());
-@@ -1153,31 +2014,32 @@ int main(int argument_count, char **arguments)
+@@ -1153,31 +2016,32 @@ int main(int argument_count, char **arguments)
          printf("nv2a_shader_depth: %s\n", failures ? "FAILED" : "ALL PASS");
          return failures ? 1 : 0;
      }
@@ -59997,7 +60066,7 @@ index 0650472..0800ec5 100644
      method(0x1D90, 0xFF000000);
      method(0x1D8C, 0xFFFFFF00);
      method(0x1D94, 0xF3);
-@@ -1206,13 +2068,13 @@ int main(int argument_count, char **arguments)
+@@ -1206,13 +2070,13 @@ int main(int argument_count, char **arguments)
      method(0x0288, 0x0000000C);
      method(0x028C, 0x00001C80);
      draw(5, 3);
@@ -60014,7 +60083,7 @@ index 0650472..0800ec5 100644
      method(0x1E70, 1);
      method(0x0AC0, 0x08040000);
      method(0x030C, 1);
-@@ -1226,7 +2088,7 @@ int main(int argument_count, char **arguments)
+@@ -1226,7 +2090,7 @@ int main(int argument_count, char **arguments)
          vertices[index].diffuse[0] = 1;
      }
      draw(5, 3);
@@ -60023,7 +60092,7 @@ index 0650472..0800ec5 100644
      method(0x0300, 1);
      method(0x033C, 0x0204);
      method(0x0340, 128);
-@@ -1236,7 +2098,7 @@ int main(int argument_count, char **arguments)
+@@ -1236,7 +2100,7 @@ int main(int argument_count, char **arguments)
      }
      draw(5, 3);
      check("alpha discard preserves depth", (memory[0x2000 / 4 + 3 * 8 + 3] >> 8) == 100);
@@ -60032,7 +60101,7 @@ index 0650472..0800ec5 100644
      method(0x0300, 0);
      method(0x030C, 0);
      method(0x1D94, 0xF0);
-@@ -1252,12 +2114,15 @@ int main(int argument_count, char **arguments)
+@@ -1252,12 +2116,15 @@ int main(int argument_count, char **arguments)
      vertices[2].position[0] = 8;
      vertices[3].position[1] = 8;
      draw(8, 4);
@@ -60051,7 +60120,7 @@ index 0650472..0800ec5 100644
      vertices[1].position[3] = 1;
      method(0x0304, 0);
      method(0x1D94, 0xF0);
-@@ -1271,7 +2136,8 @@ int main(int argument_count, char **arguments)
+@@ -1271,7 +2138,8 @@ int main(int argument_count, char **arguments)
      float_method(0x0A20, 2); float_method(0x0A24, 2);
      float_method(0x0A28, 0); float_method(0x0A2C, 0);
      draw(5, 3);
@@ -60061,7 +60130,7 @@ index 0650472..0800ec5 100644
      method(0x1D94, 0xF0);
      method(0x1E9C, 0);
      method(0x0B00, 0);
-@@ -1306,7 +2172,7 @@ int main(int argument_count, char **arguments)
+@@ -1306,7 +2174,7 @@ int main(int argument_count, char **arguments)
      method(0x0AC0, 0x08040000);
      memory[0x3000 / 4] = 0xFFFFFFFF;
      draw(5, 3);
@@ -60070,7 +60139,7 @@ index 0650472..0800ec5 100644
      memory[0x1000 / 4 + 48] = 0x12345678;
      method(0x020C, 24u | (32u << 16));
      method(0x1D94, 0xF0);
-@@ -1314,7 +2180,7 @@ int main(int argument_count, char **arguments)
+@@ -1314,7 +2182,7 @@ int main(int argument_count, char **arguments)
      check("surface format is independent of clip-to-pitch ratio", memory[0x1000 / 4 + 3 * 6 + 3] == 0xFF204080);
      check("narrow render target preserves following memory", memory[0x1000 / 4 + 48] == 0x12345678);
      method(0x020C, 32u | (32u << 16));
@@ -60079,7 +60148,7 @@ index 0650472..0800ec5 100644
          for (index = 0; index < 6; index++) memory[0x6000 / 4 + index * 32] = 0xFF804020;
          for (index = 0; index < 3; index++) {
              vertices[index].texture0[0] = 1; vertices[index].texture0[1] = vertices[index].texture0[2] = 0;
-@@ -1322,22 +2188,22 @@ int main(int argument_count, char **arguments)
+@@ -1322,22 +2190,22 @@ int main(int argument_count, char **arguments)
          method(0x1B00, 0x6000); method(0x1B04, (6u << 8) | (1u << 16) | 4u);
          method(0x1E70, 3); method(0x0AC0, 0x08200000); method(0x1D94, 0xF0);
          draw(5, 3);
@@ -60107,7 +60176,7 @@ index 0650472..0800ec5 100644
          method(0x1E60, 1); method(0x0288, 0xC); method(0x028C, 0x1C80); method(0x1E70, 1);
          {
              uint32_t texels[16];
-@@ -1355,13 +2221,13 @@ int main(int argument_count, char **arguments)
+@@ -1355,13 +2223,13 @@ int main(int argument_count, char **arguments)
              method(0x0AC0, 0x0A200000); method(0x0260, 0x0000201A);
              method(0x1E70, 1u | (4u << 5) | (15u << 10)); method(0x1E78, 0); method(0x1D94, 0xF0);
              draw(5, 3);
@@ -60124,7 +60193,7 @@ index 0650472..0800ec5 100644
              {
                  const uint32_t expected_dot_texels[4] = {13,9,10,6};
                  uint32_t mapping;
-@@ -1374,14 +2240,17 @@ int main(int argument_count, char **arguments)
+@@ -1374,14 +2242,17 @@ int main(int argument_count, char **arguments)
                  for (mapping = 0; mapping < 4; mapping++) {
                      method(0x1E74, mapping | (mapping << 4)); method(0x1D94, 0xF0);
                      draw(5, 3);
@@ -60145,6 +60214,15 @@ index 0650472..0800ec5 100644
                  method(0x1E74, 0); float_method(0x1AB4, 0); float_method(0x1ABC, 1);
              }
              for (index = 0; index < 3; index++) memcpy(vertices[index].texture1, saved_texture1[index], sizeof saved_texture1[index]);
+@@ -1434,6 +2305,7 @@ int main(int argument_count, char **arguments)
+         draw(5, 3);
+         check("affine modulation preserves diffuse-only alpha", memory[0x8000 / 4 + 3 * 128 + 3] == 0xFF401020);
+     }
++    check_color("a draw after a pass without buffers has its own again", nv2a_gpu_test_rebind(), 0xFF00FF00);
+     printf("nv2a_shader_smoke: %s\n", failures ? "FAILED" : "ALL PASS");
+     return failures ? 1 : 0;
+ }
+\ No newline at end of file
 diff --git a/tests/input_sdl/CMakeLists.txt b/tests/input_sdl/CMakeLists.txt
 new file mode 100644
 index 0000000..6e9a86c
