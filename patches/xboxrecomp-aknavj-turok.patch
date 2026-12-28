@@ -23983,7 +23983,7 @@ index a1d3ccb..4bb6b61 100644
      target_compile_options(xbox_kernel PRIVATE -Wall -Wextra -Wno-unused-parameter -O2)
 diff --git a/src/kernel/d3d12/nv2a_d3d12_engine.cpp b/src/kernel/d3d12/nv2a_d3d12_engine.cpp
 new file mode 100644
-index 0000000..92a1cd6
+index 0000000..e32f4aa
 --- /dev/null
 +++ b/src/kernel/d3d12/nv2a_d3d12_engine.cpp
 @@ -0,0 +1,407 @@
@@ -24093,7 +24093,7 @@ index 0000000..92a1cd6
 +            !cpu_depths.Init(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1024) ||
 +            !cpu_samplers.Init(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2048))
 +        return false;
-+    for (int slot = 0; slot < 14; slot++) {
++    for (int slot = 0; slot < 16; slot++) {
 +        D3D12_SHADER_RESOURCE_VIEW_DESC null_desc = {};
 +        null_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
 +        null_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
@@ -24396,7 +24396,7 @@ index 0000000..92a1cd6
 +}  // namespace d12
 diff --git a/src/kernel/d3d12/nv2a_d3d12_engine.h b/src/kernel/d3d12/nv2a_d3d12_engine.h
 new file mode 100644
-index 0000000..e86fd75
+index 0000000..a0ae589
 --- /dev/null
 +++ b/src/kernel/d3d12/nv2a_d3d12_engine.h
 @@ -0,0 +1,150 @@
@@ -24506,7 +24506,7 @@ index 0000000..e86fd75
 +    /* Null shader resource views for unbound slots, of the slot's kind in
 +     * the renderer's shader (t0-3 2D, t4-7 cube, t8-11 3D): Direct3D 12
 +     * leaves a null view of the wrong kind undefined. */
-+    D3D12_CPU_DESCRIPTOR_HANDLE null_views[14] = {};
++    D3D12_CPU_DESCRIPTOR_HANDLE null_views[16] = {};
 +
 +private:
 +    void Begin();
@@ -27121,10 +27121,10 @@ index 6f8b112..3add01b 100644
          }
 diff --git a/src/kernel/nv2a_gfx.h b/src/kernel/nv2a_gfx.h
 new file mode 100644
-index 0000000..d94da6c
+index 0000000..bb92af7
 --- /dev/null
 +++ b/src/kernel/nv2a_gfx.h
-@@ -0,0 +1,439 @@
+@@ -0,0 +1,440 @@
 +/* nv2a_gfx.h -- the renderer's GPU interface.
 + *
 + * The NV2A renderer (nv2a_gpu.cpp) draws through this, not through a
@@ -27402,9 +27402,10 @@ index 0000000..d94da6c
 +};
 +
 +/* Pixel-shader texture slots: the title's four stages as 2D, cube and volume
-+ * textures, and two of the renderer's own (the shadow limit and, for a level
-+ * surface with no stage left for it, the shadow map). */
-+constexpr uint32_t kTextureSlots = 14;
++ * textures, and four of the renderer's own (the shadow limit, the shadow map
++ * itself, the finer one near the player and the casters' blocks). 16 is the
++ * least a Vulkan device must allow a stage. */
++constexpr uint32_t kTextureSlots = 16;
 +
 +class Context {
 +public:
@@ -27432,7 +27433,7 @@ index 0000000..d94da6c
 +    virtual void set_raster(const RasterDesc &raster) = 0;
 +    virtual void set_depth(const DepthDesc &depth, uint32_t stencil_reference) = 0;
 +
-+    /* Pixel-shader textures and samplers, t0..t13 and s0..s3; null unbinds.
++    /* Pixel-shader textures and samplers, t0..t15 and s0..s3; null unbinds.
 +     * A depth texture is read as its colour twin, a multisampled one as a
 +     * Texture2DMS. */
 +    virtual void set_textures(uint32_t first, uint32_t count, Texture *const *textures) = 0;
@@ -28701,10 +28702,10 @@ index 0000000..7c2ce54
 +}  /* namespace gfx */
 diff --git a/src/kernel/nv2a_gfx_d3d12.cpp b/src/kernel/nv2a_gfx_d3d12.cpp
 new file mode 100644
-index 0000000..f992763
+index 0000000..2509a9f
 --- /dev/null
 +++ b/src/kernel/nv2a_gfx_d3d12.cpp
-@@ -0,0 +1,2100 @@
+@@ -0,0 +1,2102 @@
 +/* nv2a_gfx_d3d12.cpp -- nv2a_gfx.h on Direct3D 12.
 + *
 + * The renderer's calls recorded straight onto a Direct3D 12 command list,
@@ -28719,7 +28720,7 @@ index 0000000..f992763
 + * used are made ahead (nv2a_gfx_pipelines.h). Resource states are
 + * tracked per resource and changed by barriers before the work that needs
 + * them. One root signature serves every draw: vertex b0-b2, pixel b0-b2 and
-+ * geometry b0 as root constant buffers, the pixel shader's t0-t13 and s0-s3
++ * geometry b0 as root constant buffers, the pixel shader's t0-t15 and s0-s3
 + * as tables; compute has b0-b1 and u0 at the root. */
 +#include "nv2a_gfx_d3d12.h"
 +#include "nv2a_gfx_pipelines.h"
@@ -28734,6 +28735,7 @@ index 0000000..f992763
 +#include <memory>
 +#include <mutex>
 +#include <string>
++#include <type_traits>
 +#include <thread>
 +#include <unordered_map>
 +#include <vector>
@@ -30579,7 +30581,8 @@ index 0000000..f992763
 +    bool make_root_signatures()
 +    {
 +        /* Graphics: vertex b0-b2, pixel b0-b2, geometry b0 as root constant
-+         * buffers; the pixel shader's t0-t13 and s0-s3 as tables. */
++         * buffers; the pixel shader's t0-t15 and s0-s3 as tables. */
++        static_assert(std::extent_v<decltype(engine_.null_views)> == kTextureSlots, "an empty view for each");
 +        D3D12_DESCRIPTOR_RANGE views = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kTextureSlots, 0, 0, 0};
 +        D3D12_DESCRIPTOR_RANGE samplers = {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 4, 0, 0, 0};
 +        D3D12_ROOT_PARAMETER parameters[9] = {};
@@ -31173,10 +31176,10 @@ index 0000000..95c3d4c
 +#endif
 diff --git a/src/kernel/nv2a_gfx_vulkan.cpp b/src/kernel/nv2a_gfx_vulkan.cpp
 new file mode 100644
-index 0000000..9ed85ea
+index 0000000..eb44ccf
 --- /dev/null
 +++ b/src/kernel/nv2a_gfx_vulkan.cpp
-@@ -0,0 +1,2543 @@
+@@ -0,0 +1,2548 @@
 +/* nv2a_gfx_vulkan.cpp -- nv2a_gfx.h on Vulkan.
 + *
 + * The renderer's calls recorded straight onto a Vulkan command buffer, on the
@@ -31190,8 +31193,8 @@ index 0000000..9ed85ea
 + * last use and issued before the next command that needs it. Draws go in
 + * dynamic rendering instances, begun when the targets change and ended before
 + * any copy, clear of something else, dispatch or barrier. Descriptors are
-+ * pushed (one set: vertex b0-b2, pixel b0-b2, geometry b0 at 0-6, t0-t13 at
-+ * 7-20, s0-s3 at 21-24; compute b0-b1 at 0-1, u0 at 2). Pipelines are cached
++ * pushed (one set: vertex b0-b2, pixel b0-b2, geometry b0 at 0-6, t0-t15 at
++ * 7-22, s0-s3 at 23-26; compute b0-b1 at 0-1, u0 at 2). Pipelines are cached
 + * by key and made on worker threads while the renderer asks for that. */
 +#include "nv2a_gfx_vulkan.h"
 +#include "nv2a_gfx_pipelines.h"
@@ -31208,6 +31211,7 @@ index 0000000..9ed85ea
 +#include <cstring>
 +#include <memory>
 +#include <string>
++#include <type_traits>
 +#include <thread>
 +#include <unordered_map>
 +#include <vector>
@@ -33461,8 +33465,12 @@ index 0000000..9ed85ea
 +private:
 +    bool make_layouts()
 +    {
-+        VkDescriptorSetLayoutBinding bindings[25] = {};
-+        for (uint32_t i = 0; i < 25; i++) {
++        constexpr uint32_t kBindings = 7 + gfx::kTextureSlots + 4;   /* pushed: a device may stop at 32 */
++        static_assert(kBindings <= 32, "push descriptors");
++        static_assert(gfx::kTextureSlots == 16 && std::extent_v<decltype(engine_.null_views)> == 16,
++                      "the shaders' shifts (nv2a_vulkan_shader.cpp) and the empty views");
++        VkDescriptorSetLayoutBinding bindings[kBindings] = {};
++        for (uint32_t i = 0; i < kBindings; i++) {
 +            bindings[i].binding = i;
 +            bindings[i].descriptorCount = 1;
 +            bindings[i].stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS;
@@ -33471,7 +33479,7 @@ index 0000000..9ed85ea
 +        }
 +        VkDescriptorSetLayoutCreateInfo set = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
 +        set.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
-+        set.bindingCount = 25;
++        set.bindingCount = kBindings;
 +        set.pBindings = bindings;
 +        if (vkCreateDescriptorSetLayout(engine_.device, &set, nullptr, &graphics_set_) != VK_SUCCESS) return false;
 +        VkDescriptorSetLayoutBinding compute[3] = {};
@@ -33779,10 +33787,10 @@ index 0000000..bfb7176
 +}  /* namespace gfx */
 diff --git a/src/kernel/nv2a_gpu.cpp b/src/kernel/nv2a_gpu.cpp
 new file mode 100644
-index 0000000..d810c85
+index 0000000..b700c39
 --- /dev/null
 +++ b/src/kernel/nv2a_gpu.cpp
-@@ -0,0 +1,9771 @@
+@@ -0,0 +1,9899 @@
 +#include "nv2a_gpu.h"
 +#include <d3d11.h>
 +#include <d3d11_1.h>
@@ -34457,6 +34465,7 @@ index 0000000..d810c85
 +    bool ms_newer, ms_stale;
 +    bool exact;   /* a shadow map kept as float depth (see exact_shadow_depth) */
 +    uint64_t drawn;   /* when it was last a target (depth_drawn_serial) */
++    uint64_t drawn_before;   /* and when before that */
 +};
 +static uint64_t depth_drawn_serial;
 +
@@ -34774,6 +34783,7 @@ index 0000000..d810c85
 +    float taa[4];   /* temporal AA: jitter in clip units, previous constants valid */
 +    float shadow_light[4];   /* shadow_light_of, for the shadow map a stage reads */
 +    float level_shadow[3][4];   /* level_shadow_rows */
++    float shadow_near[4];       /* near_shadow.part */
 +};
 +
 +static_assert(sizeof(Constants) % 16 == 0 && sizeof(Constants) <= 65536, "D3D11 constant-buffer extent");
@@ -35462,7 +35472,7 @@ index 0000000..d810c85
 +            shader_key_mix(key, written_out, sizeof written_out);
 +        }
 +        if (vulkan_shaders) {   /* where a slot's binding is (nv2a_vulkan_shader.h) */
-+            static const char bindings[] = "t7-s21";
++            static const char bindings[] = "t7-s23";
 +            shader_key_mix(key, bindings, sizeof bindings);
 +        }
 +        shader_key_mix(key, entry, std::strlen(entry));
@@ -36973,6 +36983,7 @@ index 0000000..d810c85
 +            surface.texture_width == texture_width && surface.texture_height == texture_height) {
 +            surface.last_used = ++surface_use_serial;
 +            surface.used_frame = surface_frame_serial;
++            surface.drawn_before = surface.drawn;
 +            surface.drawn = ++depth_drawn_serial;
 +            if (surface.exact != exact) {
 +                /* Now known as a shadow map (or no longer): its texture
@@ -38709,6 +38720,88 @@ index 0000000..d810c85
 +static bool clear_target_rectangle(const Nv2aGpuDraw &state, Surface *surface, DepthSurface *depth,
 +                                   bool clear_depth, bool clear_stencil, uint32_t color, uint32_t depth_value);
 +
++/* The shadow map near the player (enhanced shadows). The title's one map
++ * covers all its shadows reach, so even four times its size a texel is about a
++ * centimetre: ten pixels across where the player looks down at the ground at
++ * 4K. What is drawn into it is drawn again here, only the part kNearAcross
++ * units wide round the player and so some four times finer, and the compare
++ * reads this where it reaches (soft_shadow, nv2a_gpu_shader.h).
++ * Where the player is in the map comes from the level's draws, which have
++ * both the camera and the light: from the frame before, as the map is drawn
++ * first. That is a little behind while the view turns (the light turns with
++ * it), which the width allows for; both maps put a shadow in the same place.
++ * In split screen each view has its own turn (pass).
++ * RECOMP_SHADOW_FINE=0: neither this nor the soft edges, 1: only those. */
++static constexpr uint32_t kNearShadowSize = 4096;
++static constexpr float kNearAcross = 12.0f, kNearAhead = 3.0f;   /* world units; ahead: of the camera */
++
++static struct {
++    gfx::Ref<gfx::Texture> texture;
++    gfx::Ref<gfx::Texture> of;   /* the shadow map it goes with, */
++    uint64_t drawn;              /* and that one's DepthSurface::drawn it has everything of */
++    float part[4];               /* its middle in the map, how many times finer it is spread */
++    bool valid, failed;
++    uint32_t pass;               /* the map's how-manieth this frame */
++    uint64_t frame;
++    struct { float part[4]; uint64_t frame; } places[4];
++} near_shadow;
++
++static int fine_shadows()
++{
++    static const int level = [] {
++        const char *value = std::getenv("RECOMP_SHADOW_FINE");
++        return value && *value ? std::atoi(value) : 2;
++    }();
++    return level;
++}
++
++/* A shadow map was cleared: the near one starts with it. */
++static void near_shadow_begin(const DepthSurface &depth, float cleared)
++{
++    if (!depth.exact || depth.texture_width != depth.texture_height || fine_shadows() < 2) return;
++    near_shadow.pass = near_shadow.frame == surface_frame_serial ? near_shadow.pass + 1 : 0;
++    near_shadow.frame = surface_frame_serial;
++    near_shadow.valid = false;
++    const auto &place = near_shadow.places[near_shadow.pass & 3];
++    if (near_shadow.failed || !place.frame || place.frame + 8 < surface_frame_serial ||
++            place.part[2] * kNearShadowSize < 1.3f * depth.texture_width) return;
++    if (!near_shadow.texture) {
++        gfx::TextureDesc description;
++        description.width = description.height = kNearShadowSize;
++        description.format = gfx::Format::D32F;   /* as an exact map's, so the same pipelines draw it */
++        description.usage = gfx::DepthStencil | gfx::Sampled;
++        near_shadow.texture = gpu->create_texture(description);
++        if (!near_shadow.texture) {
++            std::fprintf(stderr, "[GPU] near shadow map unavailable\n");
++            near_shadow.failed = true;
++            return;
++        }
++        std::fprintf(stderr, "[GPU] near shadow map: %ux%u, %.1f times finer than the %ux%u one\n", kNearShadowSize, kNearShadowSize,
++                     place.part[2] * kNearShadowSize / depth.texture_width, depth.texture_width, depth.texture_height);
++    }
++    std::memcpy(near_shadow.part, place.part, sizeof near_shadow.part);
++    near_shadow.of = depth.texture;
++    near_shadow.drawn = depth.drawn;
++    near_shadow.valid = true;
++    gctx->clear_depth(near_shadow.texture.get(), gfx::ClearDepth, cleared, 0);
++}
++
++/* A level draw's rows (level_screen_rows) and its light: where the player is
++ * in this pass's map, for the next frame's. */
++static void near_shadow_place(const float (*rows)[4], const float light[4])
++{
++    auto &place = near_shadow.places[near_shadow.pass & 3];
++    if (place.frame == surface_frame_serial) return;
++    float at[3];
++    for (int row = 0; row < 3; row++) at[row] = rows[row][2] * kNearAhead + rows[row][3];
++    float spread = std::max(light[2], light[3]);
++    if (!(at[2] > 1) || !(spread > 0)) return;
++    float x = at[0] / at[2], y = at[1] / at[2], finer = std::min(at[2] / (kNearAcross * spread), 16.0f);
++    if (!(x > -0.5f && x < 1.5f && y > -0.5f && y < 1.5f && finer > 0)) return;
++    place.part[0] = x; place.part[1] = y; place.part[2] = finer;
++    place.frame = surface_frame_serial;
++}
++
 +extern "C" int nv2a_gpu_clear(const Nv2aGpuDraw *state, uint32_t flags, uint32_t color, uint32_t depth_value)
 +{
 +    if (!state) {
@@ -38775,6 +38868,7 @@ index 0000000..d810c85
 +        float normalized = state->depth_format == 1 ? (float)(depth_value & 65535u) / 65535.0f :
 +            (float)(depth_value >> 8) / 16777215.0f;
 +        gctx->clear_depth(depth->texture.get(), clear_flags, normalized, (uint8_t)depth_value);
++        if (clear_depth && !surface) near_shadow_begin(*depth, normalized);
 +        if (depth->ms_texture) {
 +            /* Both, if both parts were cleared; else the twin is behind. */
 +            bool whole = (clear_depth && clear_stencil) || depth->format == 1;
@@ -42347,6 +42441,8 @@ index 0000000..d810c85
 +    uint32_t haze_stages = heat_haze_stages(*state);
 +    gfx::Texture *shadow_stage_limit = nullptr;   /* shadow_limit_map, for the stage in shadow_limited */
 +    uint32_t shadow_limited = 0;
++    gfx::Ref<gfx::Texture> soft_map;           /* the shadow map, for soft_shadow */
++    uint64_t soft_drawn = 0;
 +    static const bool heat_trace = std::getenv("RECOMP_HEAT_TRACE") != nullptr;
 +    if (heat_trace && haze_stages) {
 +        static unsigned shown;
@@ -42834,6 +42930,12 @@ index 0000000..d810c85
 +                : shadow_limit_wanted() && shadow_limit.valid && shadow_limit.drawn == shadow_view_drawn ? shadow_limit.texture.get()
 +                                                                                                         : nullptr;
 +            if (shadow_stage_limit) shadow_limited = 1u << stage;
++            static const char *const level_setting = std::getenv("RECOMP_SHADOW_LEVEL");
++            if (shadow_stage_limit && fine_shadows() && (shadow_func == 4 || shadow_func == 6) &&
++                    views[stage]->desc().width >= 4 * kShadowLimitSize && !(level_setting && !std::strcmp(level_setting, "show"))) {
++                soft_map = views[stage];
++                soft_drawn = shadow_view_drawn;
++            }
 +            if (shadow_stage_limit && stage == 3 && !std::memcmp(shadow_limit.rows, state->vertex_constants + 144, sizeof shadow_limit.rows)) {
 +                level_receiver.map = views[stage];
 +                std::memcpy(level_receiver.rows, shadow_limit.rows, sizeof level_receiver.rows);
@@ -42882,7 +42984,7 @@ index 0000000..d810c85
 +            (mapped_haze ? 8192u : 0u) |
 +            (sharp_haze && heat_haze_mode() == 4 ? 65536u : 0u) |
 +            (binding.shadow && shadow_far_lit() ? 16384u : 0u) |
-+            (shadow_limited & (1u << stage) ? 131072u :
++            (shadow_limited & (1u << stage) ? 131072u | (soft_map ? 524288u : 0u) :
 +             binding.shadow && balcony_shadow_fade(shadow_view_exact, stage, binding.format) ? 32768u : 0u));
 +        if (sign_mask) signed_texture_stages++;
 +        switch (binding.format) {
@@ -42893,15 +42995,26 @@ index 0000000..d810c85
 +    }
 +    if (shadow_limited & 12u) {
 +        const int stage = shadow_limited & 8u ? 3 : 2;
-+        if (level_shadow_placed(*state, constants, views[stage].get(), stage == 2, constants.level_shadow))
++        if (level_shadow_placed(*state, constants, views[stage].get(), stage == 2, constants.level_shadow)) {
 +            constants.texture_info[stage][3] += 262144.0f;
++            if (stage == 3) near_shadow_place(constants.level_shadow, shadow_light);
++        }
 +    }
 +    gfx::Ref<gfx::Texture> level_shadow_map;
 +    if (level_shadow_rows(*state, constants, constants.level_shadow)) {
 +        level_shadow_map = level_receiver.map;
 +        shadow_stage_limit = shadow_limit.texture.get();
 +        std::memcpy(constants.shadow_light, shadow_light, sizeof shadow_light);
++        soft_map = level_shadow_map;
++        soft_drawn = level_receiver.drawn;
++        if (fine_shadows() && soft_map->desc().width >= 4 * kShadowLimitSize) constants.shadow_near[3] = 1;
 +    }
++    const bool near_read = soft_map && near_shadow.valid && near_shadow.of == soft_map && near_shadow.drawn == soft_drawn;
++    if (near_read) std::memcpy(constants.shadow_near, near_shadow.part, 3 * sizeof(float));
++    /* A caster: into the near map too, if that has all this map had so far. */
++    const bool near_drawn = depth_only && depth && near_shadow.valid && near_shadow.of == depth->texture &&
++                            near_shadow.drawn == depth->drawn_before && !depth->ms_texture && !state->stencil_enable &&
++                            !constants.window_clip_control[0];
 +    phase_timer.next_phase(gpu_timing.draw_streams);
 +    /* A vertex program reads only the sixteen attributes, so only that block
 +     * of each vertex is uploaded (256 of its ~400 bytes); the fixed-function
@@ -42919,7 +43032,7 @@ index 0000000..d810c85
 +    /* Room for all of this draw's uploads at once, so none of them waits
 +     * (and, on Direct3D 12 and Vulkan, starts another command list) between
 +     * the others. */
-+    gctx->reserve((cached_geometry ? 0u : vertex_bytes + index_bytes) + kConstantSlot +
++    gctx->reserve((cached_geometry ? 0u : vertex_bytes + index_bytes) + kConstantSlot + (near_drawn ? kConstantSlot : 0u) +
 +                  (taa_draw && taa_before ? 3072u : 0u));
 +    if (cached_geometry) {
 +        if (cached_geometry->stride != vertex_stride ||
@@ -43172,9 +43285,9 @@ index 0000000..d810c85
 +    gctx->set_constants(gfx::VertexStage | gfx::PixelStage | gfx::GeometryStage, 0, uploaded_memory);
 +    gctx->set_textures(0, 12, resources);
 +    if (shadow_stage_limit) gctx->set_textures(12, 1, &shadow_stage_limit);
-+    if (level_shadow_map) {
-+        gfx::Texture *map = level_shadow_map.get();
-+        gctx->set_textures(13, 1, &map);
++    if (soft_map) {
++        gfx::Texture *maps[3] = {soft_map.get(), near_read ? near_shadow.texture.get() : nullptr, shadow_limit.casters.get()};
++        gctx->set_textures(13, 3, maps);
 +    }
 +    gctx->set_samplers(0, 4, sampler_states);
 +    gfx::Viewport viewport = {0, 0, (float)scale_edge((LONG)state->width, guest_width, target_width),
@@ -43228,6 +43341,29 @@ index 0000000..d810c85
 +    if (state->indices) gctx->draw_indexed(state->index_count, 0, 0);
 +    else gctx->draw(count, 0);
 +    track_late_draw(*state, gctx->left_out());
++    if (near_drawn) {
++        gfx::Upload memory = gctx->upload(gfx::UploadKind::Constants, sizeof constants, 256);
++        if (memory) {
++            const float *part = near_shadow.part;
++            Constants nearer = constants;
++            nearer.taa[0] = part[2] * (1 - 2 * part[0]);
++            nearer.taa[1] = part[2] * (2 * part[1] - 1);
++            nearer.taa[3] = part[2];
++            std::memcpy(memory.cpu, &nearer, sizeof nearer);
++            auto edge = [](LONG value, uint32_t size, float middle, float finer) {
++                float at = (((float)value / (float)size - middle) * finer + 0.5f) * kNearShadowSize;
++                return (int32_t)std::lround(std::clamp(at, 0.0f, (float)kNearShadowSize));
++            };
++            gctx->set_targets(nullptr, near_shadow.texture.get());
++            gctx->set_constants(gfx::VertexStage | gfx::PixelStage | gfx::GeometryStage, 0, memory);
++            gctx->set_viewport({0, 0, (float)kNearShadowSize, (float)kNearShadowSize, 0, 1});
++            gctx->set_scissor({edge(clip.left, target_width, part[0], part[2]), edge(clip.top, target_height, part[1], part[2]),
++                               edge(clip.right, target_width, part[0], part[2]), edge(clip.bottom, target_height, part[1], part[2])});
++            if (state->indices) gctx->draw_indexed(state->index_count, 0, 0);
++            else gctx->draw(count, 0);
++            near_shadow.drawn = depth->drawn;
++        }
++    }
 +    if (see_record) {
 +        /* The same draw again, its pixels' distance into the see-through
 +         * target, the nearest kept. */
@@ -47275,28 +47411,33 @@ index 0000000..5aa75f1
 +HRESULT nv2a_native_blob(size_t size, ID3DBlob **blob);
 +#define D3DCreateBlob nv2a_native_blob
 diff --git a/src/kernel/nv2a_gpu_shader.h b/src/kernel/nv2a_gpu_shader.h
-index e27083f..b04bb91 100644
+index e27083f..342df0c 100644
 --- a/src/kernel/nv2a_gpu_shader.h
 +++ b/src/kernel/nv2a_gpu_shader.h
-@@ -30,7 +30,17 @@ cbuffer State : register(b0) {
+@@ -30,7 +30,22 @@ cbuffer State : register(b0) {
   float4 lightSpotDirection[8];    /* xyz=direction, w=spot parameter */
   uint4 texgen[4]; uint4 textureMatrixEnable;
   uint4 windowClipControl; uint4 windowClipRects[8];
 + float4 heatTransform[4];
 + /* Temporal AA (nv2a_gpu_set_taa): xy the frame's jitter in clip units, z 1
-+    when previousConstants hold this draw's constants of the frame before. */
++    when previousConstants hold this draw's constants of the frame before.
++    w: not 0, a caster drawn into the near shadow map (near_shadow), this
++    many times larger and moved by xy. */
 + float4 taa;
 + /* The shadow map's light: r/q = x-y/q, q the distance from it (y 0: not known). */
 + float4 shadowLight;
 + /* level_shadow: the place in the shadow map (s/q, t/q) and the distance from
 +    the light (q), for a clip position's x, y and w. */
 + float4 levelShadow[3];
++ /* The near shadow map: its middle in the shadow map (0 to 1), and how many
++    times finer it is spread (0: there is none). w: shadows by soft_shadow. */
++ float4 shadowNearPart;
  };
 +cbuffer Previous : register(b2) { float4 previousConstants[192]; };
  #ifndef NV_WINDOW_CLIP_MODE
  #define NV_WINDOW_CLIP_MODE windowClipControl.x
  #endif
-@@ -55,9 +65,72 @@ static const uint4 compiledTextureSigns=NV_TEXTURE_SIGNS;
+@@ -55,9 +70,76 @@ static const uint4 compiledTextureSigns=NV_TEXTURE_SIGNS;
  Texture2D image0 : register(t0); Texture2D image1 : register(t1);
  Texture2D image2 : register(t2); Texture2D image3 : register(t3);
  TextureCube cube0 : register(t4); TextureCube cube1 : register(t5);
@@ -47349,7 +47490,9 @@ index e27083f..b04bb91 100644
 +   light, the shadow of what is at a place in the shadow map goes -- to the
 +   first of the level's surfaces beyond it, and its thickness more. */
 +Texture2D<float> shadowLimit : register(t12);
-+Texture2D<float> shadowMap : register(t13);   /* the shadow map itself, for level_shadow */
++Texture2D<float> shadowMap : register(t13);   /* the shadow map itself, for soft_shadow */
++Texture2D<float> shadowNear : register(t14);  /* the part of it round the player, drawn finer */
++Texture2D<float> shadowCasters : register(t15);   /* the farthest caster in each of shadowLimit's blocks, 1 none */
 +#else
 +/* The title's water, better than its own (water_surface): it has two
 +   dimensional textures in stages 0 to 2 alone, so the rest are free. */
@@ -47367,11 +47510,13 @@ index e27083f..b04bb91 100644
 +Texture2D<float4> waterSky : register(t10);     /* the far world all round, as last seen */
 +#define shadowLimit waterNearest
 +#define shadowMap waterNearest
++#define shadowNear waterNearest
++#define shadowCasters waterNearest
 +#endif
  SamplerState sampler0 : register(s0); SamplerState sampler1 : register(s1);
  SamplerState sampler2 : register(s2); SamplerState sampler3 : register(s3);
  struct Vertex {
-@@ -74,6 +147,14 @@ struct Pixel {
+@@ -74,6 +156,14 @@ struct Pixel {
   noperspective float depthZ:TEXCOORD5;
   float fog:TEXCOORD6;
   nointerpolation float depthSlope:TEXCOORD7;
@@ -47386,7 +47531,7 @@ index e27083f..b04bb91 100644
  };
  float fog_factor(float distance) {
   if(textureControl.z==0)return 1;
-@@ -93,6 +174,74 @@ float4 guest_multiply(float4 left,float4 right) {
+@@ -93,6 +183,74 @@ float4 guest_multiply(float4 left,float4 right) {
   return float4(left.x==0||right.x==0?0:left.x*right.x,left.y==0||right.y==0?0:left.y*right.y,
                 left.z==0||right.z==0?0:left.z*right.z,left.w==0||right.w==0?0:left.w*right.w);
  }
@@ -47461,7 +47606,7 @@ index e27083f..b04bb91 100644
  float guest_clip_w(float value) {
   if(!isfinite(value))return value;
   float magnitude=clamp(abs(value),5.421010862427522e-20,1.8446744073709552e19);
-@@ -106,6 +255,37 @@ float4 fixed_matrix(float4 value,uint firstRow) {
+@@ -106,6 +264,37 @@ float4 fixed_matrix(float4 value,uint firstRow) {
   }
   return result;
  }
@@ -47499,7 +47644,7 @@ index e27083f..b04bb91 100644
  void fixed_eye_transform(Vertex input,out float4 position,out float3 normal) {
   uint mode=lightControl.z;
   uint count=mode==0?1:(mode+3)/2;
-@@ -136,10 +316,16 @@ float4 fixed_texcoord(float4 coordinate,uint stage,float4 objectPosition,float4
+@@ -136,10 +325,16 @@ float4 fixed_texcoord(float4 coordinate,uint stage,float4 objectPosition,float4
  #ifndef NV_FIXED_TRANSFORM
  #define NV_FIXED_TRANSFORM misc.z
  #endif
@@ -47517,7 +47662,7 @@ index e27083f..b04bb91 100644
    float4 eyeSpacePosition;
    float3 eyeSpaceNormal;
    fixed_eye_transform(input,eyeSpacePosition,eyeSpaceNormal);
-@@ -221,6 +407,7 @@ Pixel vs_main(Vertex input) {
+@@ -221,6 +416,7 @@ Pixel vs_main(Vertex input) {
    transformed.xyz/=transformed.w;
    transformed.xy+=vertexConstants[59].xy;
    input.position=transformed;
@@ -47525,7 +47670,7 @@ index e27083f..b04bb91 100644
   }
   input.position.w=guest_clip_w(input.position.w);
   output.position=float4((2*input.position.x/viewport.x-1)*input.position.w,
-@@ -230,10 +417,17 @@ Pixel vs_main(Vertex input) {
+@@ -230,10 +426,18 @@ Pixel vs_main(Vertex input) {
   output.tex0=input.tex0; output.tex1=input.tex1; output.tex2=input.tex2; output.tex3=input.tex3;
   output.depthW=input.position.w;
   output.depthZ=input.position.z;
@@ -47534,6 +47679,7 @@ index e27083f..b04bb91 100644
   output.depthSlope=0;
 + output.motionNow=float4(output.position.xy,0,output.position.w);
 + output.motionBefore=screen_clip(previous);
++ if(taa.w!=0)output.position.xy*=taa.w;
 + output.position.xy+=taa.xy*output.position.w;
   return output;
  }
@@ -47543,7 +47689,7 @@ index e27083f..b04bb91 100644
  )HLSL" R"HLSL(
  [maxvertexcount(3)]
  void gs_main(triangle Pixel vertices[3],inout TriangleStream<Pixel> stream) {
-@@ -254,8 +448,41 @@ void gs_main(triangle Pixel vertices[3],inout TriangleStream<Pixel> stream) {
+@@ -254,8 +458,41 @@ void gs_main(triangle Pixel vertices[3],inout TriangleStream<Pixel> stream) {
    if(plane.z!=0)slope=max(abs(plane.x),abs(plane.y))/abs(plane.z);
    if(!isfinite(slope))slope=0;
   }
@@ -47585,7 +47731,7 @@ index e27083f..b04bb91 100644
    result.depthSlope=slope;
    if(misc.w!=0) {result.diffuse=vertices[2].diffuse;result.specular=vertices[2].specular;}
    stream.Append(result);
-@@ -322,7 +549,47 @@ bool compare_alpha(uint function,uint incoming,uint reference) {
+@@ -322,7 +559,47 @@ bool compare_alpha(uint function,uint incoming,uint reference) {
   case 0x206:return incoming>=reference; default:return true;
   }
  }
@@ -47634,7 +47780,7 @@ index e27083f..b04bb91 100644
  void window_clip_pixel(float2 position) {
   if(NV_WINDOW_CLIP_MODE!=0) {
    float2 coordinate=position-0.5;
-@@ -336,30 +603,115 @@ void window_clip_pixel(float2 position) {
+@@ -336,30 +613,115 @@ void window_clip_pixel(float2 position) {
   }
  }
  PixelOutput finish_pixel(float4 color,Pixel input,bool frontFacing) {
@@ -47760,7 +47906,7 @@ index e27083f..b04bb91 100644
  #endif
   return output;
  }
-@@ -400,13 +752,298 @@ float4 texture_color_sign(float4 color,uint mask) {
+@@ -400,13 +762,346 @@ float4 texture_color_sign(float4 color,uint mask) {
   if(mask&1)color.a=2*color.a-1;
   return color;
  }
@@ -47850,6 +47996,53 @@ index e27083f..b04bb91 100644
 + float3 normal=cross(ddx(place),ddy(place)),camera=float3(levelShadow[0].w,levelShadow[1].w,levelShadow[2].w);
 + return dot(normal,camera-place)*dot(normal,-place)<=0;
 +}
++/* An enhanced shadow's soft edge: the sixteen texels round a place each
++   compared, then weighed by a cubic spline. For a map at least four texels
++   to a block of shadowLimit's. The four-tap blend the title's
++   sampler asks for (level_shadow and the compare in ps_main had it) turns a
++   slanting edge into steps, a texel each. 1 lit, 0 shadowed.
++   part: the map's share of the shadow map (its middle, and how many times
++   finer). A texel is lit past the limit of its own block of the shadow map;
++   sixteen texels lie in at most four blocks. */
++float soft_compare(Texture2D<float> map,float2 uv,float3 part,float reference,float beyond,float4 limits,float2 firstBlock,float2 blocks) {
++ float2 size;
++ map.GetDimensions(size.x,size.y);
++ float2 at=((uv-part.xy)*part.z+0.5)*size-0.5,first=floor(at),f=at-first,g=1-f;
++ float2 weights[4]={g*g*g/6,(4-6*f*f+3*f*f*f)/6,(4-6*g*g+3*g*g*g)/6,f*f*f/6};
++ float lit=0;
++ [unroll]for(uint row=0;row<4;row++)
++  [unroll]for(uint column=0;column<4;column++) {
++   float2 texel=clamp(first+float2(column,row)-1,0,size-1);
++   float2 block=floor((((texel+0.5)/size-0.5)/part.z+part.xy)*blocks)-firstBlock;
++   float limit=block.y>0.5?(block.x>0.5?limits.w:limits.z):(block.x>0.5?limits.y:limits.x);
++   if(map.Load(int3(texel,0))>reference || beyond>limit)lit+=weights[column].x*weights[row].y;
++  }
++ return lit;
++}
++/* reference, beyond: of the map's whole depth. */
++float soft_shadow(float2 uv,float reference,float beyond) {
++ if(!all(isfinite(uv)))return 1;
++ float2 size,blocks;
++ shadowMap.GetDimensions(size.x,size.y); shadowLimit.GetDimensions(blocks.x,blocks.y);
++ float2 firstBlock=floor((floor(uv*size-0.5)-0.5)*blocks/size);
++ float4 limits;
++ bool any_caster=false;
++ [unroll]for(uint corner=0;corner<4;corner++) {
++  int3 block=int3(clamp(firstBlock+float2(corner&1,corner>>1),0,blocks-1),0);
++  limits[corner]=shadowLimit.Load(block);
++  if(shadowCasters.Load(block)<1)any_caster=true;
++ }
++ [branch]if(!any_caster)return 1;
++ /* The near map, and across the last tenth of it over to the other. */
++ float near=0,lit=0;
++ if(shadowNearPart.z>0) {
++  float2 off=abs((uv-shadowNearPart.xy)*shadowNearPart.z);
++  near=1-smoothstep(0.4,0.49,max(off.x,off.y));
++ }
++ [branch]if(near>0)lit=near*soft_compare(shadowNear,uv,shadowNearPart.xyz,reference,beyond,limits,firstBlock,blocks);
++ [branch]if(near<1)lit+=(1-near)*soft_compare(shadowMap,uv,float3(0.5,0.5,1),reference,beyond,limits,firstBlock,blocks);
++ return lit;
++}
 +#ifdef NV_LEVEL_SHADOW
 +/* The shadow on a level surface whose four textures leave no stage for the
 +   shadow map (level_shadow_rows, nv2a_gpu.cpp): the compare the title's other
@@ -47868,6 +48061,7 @@ index e27083f..b04bb91 100644
 + float reference=min(depth+max(NV_SHADOW_TOLERANCE*left*left/shadowLight.y,0.012),65534.5);
 + float2 size,limitSize;
 + shadowMap.GetDimensions(size.x,size.y); shadowLimit.GetDimensions(limitSize.x,limitSize.y);
++ [branch]if(shadowNearPart.w!=0)return lerp(1,soft_shadow(uv,reference/65535,depth/65535),grazing);
 + float2 first=floor(uv*size-0.5),blend=frac(uv*size-0.5);
 + float4 lit;
 + [unroll]for(uint corner=0;corner<4;corner++) {
@@ -48059,7 +48253,7 @@ index e27083f..b04bb91 100644
    float4 coordinate=coordinates[stage]; float4 value=float4(0,0,0,1);
    if(mode==4)value=coordinate;
    if(mode==9 || mode==11 || mode==12 || mode==14 || mode==17 || mode==18) {
-@@ -444,14 +1081,48 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -444,14 +1139,48 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
          uint sourceSign=TEXTURE_SIGN(sourceStage);
          if(sourceSign&8)perturbation.x=registers[8+sourceStage].b;
          if(sourceSign&4)perturbation.y=registers[8+sourceStage].g;
@@ -48110,7 +48304,7 @@ index e27083f..b04bb91 100644
    float2 gradientX=ddx(uv),gradientY=ddy(uv);
    if(textureFlags&4)uv.x=saturate(uv.x);
    if(textureFlags&8)uv.y=saturate(uv.y);
-@@ -471,8 +1142,111 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -471,8 +1200,119 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
    default:value=cube3.Sample(sampler3,direction);break;
     }
    }
@@ -48170,6 +48364,13 @@ index e27083f..b04bb91 100644
 +   /* A linear filter compares the four texels of the bilinear footprint and
 +    * blends the results (percentage-closer filtering), as the NV2A does;
 +    * point sampling compares one texel. */
++   /* 524288: an enhanced shadow with the level's limits (soft_shadow). */
++   [branch]if(textureFlags&524288) {
++    float beyond=uvw.z;
++    if(turned && shadowLight.y>0 && beyond<shadowLight.x)
++     beyond=min(shadowLight.x-shadowLight.y/(shadowLight.y/(shadowLight.x-beyond)+1.1),maxDepth);
++    value=lerp(1,soft_shadow(uv,reference/maxDepth,beyond/maxDepth),facing);
++   } else {
 +   float4 stored; float2 size;
 +   switch(stage) {
 +   case 0:image0.GetDimensions(size.x,size.y);stored=(textureFlags&2048)?image0.GatherRed(sampler0,uv):image0.SampleLevel(sampler0,uv,0).rrrr;break;
@@ -48218,13 +48419,14 @@ index e27083f..b04bb91 100644
 +   if(!all(isfinite(blend)))blend=0;   /* q == 0 with a nonzero s or t */
 +   value=lerp(lerp(lit.w,lit.z,blend.x),lerp(lit.x,lit.y,blend.x),blend.y);
 +   value=lerp(1,value,facing);
++   }
 +  }
 +  else if(mode==2) {
 +   float3 uvw=guest_project(coordinate);
     float3 gradientX=ddx(uvw),gradientY=ddy(uvw);
     if(textureFlags&4)uvw.x=saturate(uvw.x);
     if(textureFlags&8)uvw.y=saturate(uvw.y);
-@@ -517,6 +1291,9 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -517,6 +1357,9 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
    store(registers,COMBINER_STAGES[stage].z,false,rgbAB,rgbCD,rgbSum);
    store(registers,COMBINER_STAGES[stage].w,true,alphaAB,alphaCD,alphaSum);
   }
@@ -48234,7 +48436,7 @@ index e27083f..b04bb91 100644
   registers[1]=factors[16];registers[2]=factors[17];
   float4 specular=registers[5],temporary=registers[12];
   if(NV_FINAL1&0x40)specular=1-specular;
-@@ -524,12 +1301,19 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -524,12 +1367,19 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
   registers[14]=specular+temporary; if(NV_FINAL1&0x80)registers[14]=saturate(registers[14]);
   registers[15]=mapped(registers,NV_FINAL1>>24,false)*mapped(registers,NV_FINAL1>>16,false);
   registers[14].a=0;registers[15].a=0;
@@ -52752,7 +52954,7 @@ index 0000000..7b909a1
 +                      std::vector<uint32_t> &words, std::string &errors);
 diff --git a/src/kernel/vulkan/nv2a_vulkan_engine.cpp b/src/kernel/vulkan/nv2a_vulkan_engine.cpp
 new file mode 100644
-index 0000000..40bf6e5
+index 0000000..9d74814
 --- /dev/null
 +++ b/src/kernel/vulkan/nv2a_vulkan_engine.cpp
 @@ -0,0 +1,1502 @@
@@ -53704,7 +53906,7 @@ index 0000000..40bf6e5
 +        VkImageView made;
 +        if (vkCreateImageView(device, &view, nullptr, &made) != VK_SUCCESS) return false;
 +        for (int slot = kind * 4; slot < kind * 4 + 4; slot++) null_views[slot] = made;
-+        if (kind == 0) null_views[12] = null_views[13] = made;
++        if (kind == 0) for (int slot = 12; slot < 16; slot++) null_views[slot] = made;
 +    }
 +    VkSamplerCreateInfo sampler = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
 +    sampler.magFilter = sampler.minFilter = VK_FILTER_LINEAR;
@@ -54260,7 +54462,7 @@ index 0000000..40bf6e5
 +}  // namespace vkl
 diff --git a/src/kernel/vulkan/nv2a_vulkan_engine.h b/src/kernel/vulkan/nv2a_vulkan_engine.h
 new file mode 100644
-index 0000000..2bbb7d8
+index 0000000..0b4d93e
 --- /dev/null
 +++ b/src/kernel/vulkan/nv2a_vulkan_engine.h
 @@ -0,0 +1,323 @@
@@ -54448,7 +54650,7 @@ index 0000000..2bbb7d8
 +
 +    /* Unbound slots: t0-3 2D, t4-7 cube, t8-11 3D (as the renderer's shaders
 +     * declare them); a 64 KB buffer of zeros for unbound constants. */
-+    VkImageView null_views[14] = {};
++    VkImageView null_views[16] = {};
 +    VkBuffer zero_buffer = VK_NULL_HANDLE;
 +    VkSampler default_sampler = VK_NULL_HANDLE;
 +
@@ -54621,7 +54823,7 @@ index 0000000..657afc8
 +}  /* namespace gfx */
 diff --git a/src/kernel/vulkan/nv2a_vulkan_shader.cpp b/src/kernel/vulkan/nv2a_vulkan_shader.cpp
 new file mode 100644
-index 0000000..5d3eb43
+index 0000000..e9e3b2f
 --- /dev/null
 +++ b/src/kernel/vulkan/nv2a_vulkan_shader.cpp
 @@ -0,0 +1,426 @@
@@ -54825,9 +55027,9 @@ index 0000000..5d3eb43
 +{
 +    if (!profile || std::strlen(profile) < 2) return false;
 +    std::string stage(profile, 2);
-+    if (stage == "vs") shifts = {0, 7, 21, 25};
-+    else if (stage == "ps") shifts = {3, 7, 21, 25};
-+    else if (stage == "gs") shifts = {6, 7, 21, 25};
++    if (stage == "vs") shifts = {0, 7, 23, 27};
++    else if (stage == "ps") shifts = {3, 7, 23, 27};
++    else if (stage == "gs") shifts = {6, 7, 23, 27};
 +    else if (stage == "cs") shifts = {0, 3, 4, 2};
 +    else return false;
 +    target = wide(stage.c_str()) + L"_6_0";
@@ -55053,7 +55255,7 @@ index 0000000..5d3eb43
 +#endif
 diff --git a/src/kernel/vulkan/nv2a_vulkan_shader.h b/src/kernel/vulkan/nv2a_vulkan_shader.h
 new file mode 100644
-index 0000000..3c66853
+index 0000000..4480d6d
 --- /dev/null
 +++ b/src/kernel/vulkan/nv2a_vulkan_shader.h
 @@ -0,0 +1,39 @@
@@ -55073,7 +55275,7 @@ index 0000000..3c66853
 +/* HLSL to SPIR-V, the arguments D3DCompile's (`profile` vs_5_0, ps_5_0, gs_5_0
 + * or cs_5_0; flags D3DCOMPILE_*). Registers become bindings of set 0:
 + *   vertex b0-b2 -> 0-2, pixel b0-b2 -> 3-5, geometry b0 -> 6,
-+ *   t0-t13 -> 7-20, s0-s3 -> 21-24; compute b0-b1 -> 0-1, u0 -> 2.
++ *   t0-t15 -> 7-22, s0-s3 -> 23-26; compute b0-b1 -> 0-1, u0 -> 2.
 + * Stage inputs and outputs get locations by semantic (the same in every
 + * shader), so a vertex shader and a pixel shader meet as Direct3D's do. */
 +HRESULT nv2a_vulkan_compile(const void *source, size_t size, const char *name, const D3D_SHADER_MACRO *defines,
@@ -58300,7 +58502,7 @@ index 734dbc8..6329b1e 100644
          target_compile_options(d3d8_smoke PRIVATE /W3)
      endif()
 diff --git a/tests/d3d8_smoke/test_nv2a_shader.c b/tests/d3d8_smoke/test_nv2a_shader.c
-index 0650472..b124b55 100644
+index 0650472..0800ec5 100644
 --- a/tests/d3d8_smoke/test_nv2a_shader.c
 +++ b/tests/d3d8_smoke/test_nv2a_shader.c
 @@ -4,19 +4,24 @@
@@ -58967,7 +59169,7 @@ index 0650472..b124b55 100644
      nv2a_gpu_invalidate();
      state.textures[0].source = (const uint8_t *)texels; state.textures[0].source_bytes = 4;
      state.textures[0].width = state.textures[0].height = 1; state.textures[0].pitch = 4; state.textures[0].decode_context = texels;
-@@ -1128,15 +1243,701 @@ static void test_gpu(void)
+@@ -1128,15 +1243,762 @@ static void test_gpu(void)
      nv2a_gpu_invalidate();
  }
  
@@ -58996,6 +59198,8 @@ index 0650472..b124b55 100644
 +        out[row] = shadow_light[row][0] * x + shadow_light[row][1] * y + shadow_light[row][2] * z + shadow_light[row][3];
 +}
 +
++static float shadow_cast_aside;   /* how far along x the caster is moved */
++
 +static void shadow_cast(uint8_t *map)
 +{
 +    Nv2aGpuDraw state = {0};
@@ -59007,7 +59211,7 @@ index 0650472..b124b55 100644
 +    state.depth_format = 1; state.depth_enable = state.depth_mask = 1; state.depth_function = 0x207;
 +    for (vertex = 0; vertex < 6; vertex++) {
 +        float place[4];
-+        shadow_place(corners[vertex][0], 2, corners[vertex][1], place);
++        shadow_place(corners[vertex][0] + shadow_cast_aside, 2, corners[vertex][1], place);
 +        vertices[vertex].position[0] = place[0] / place[3];
 +        vertices[vertex].position[1] = place[1] / place[3];
 +        vertices[vertex].position[2] = place[2] / place[3];
@@ -59279,6 +59483,65 @@ index 0650472..b124b55 100644
 +    nv2a_gpu_invalidate();
 +}
 +
++/* The same map four times finer, as the title's Enhanced shadows have it, and
++ * near the player finer again (near_shadow, nv2a_gpu.cpp): a frame clears the
++ * map, casts into it and looks at a floor, from which the next frame knows
++ * where the player is. A shadow's edge is soft and in the same place with
++ * both maps, and all else as it was. */
++static uint32_t shadow_frame(uint8_t *map, float x, float z, int player, int shiny)
++{
++    static uint32_t picture[64];
++    static const float away[3] = {-6, 0, 4}, far_off[3] = {-6, 0, -6};
++    Nv2aGpuDraw state = {0};
++    float at[3] = {x, 0, z};
++    uint32_t color;
++    nv2a_gpu_flip(picture, sizeof picture, 0, 32);
++    state.depth = map; state.width = state.height = state.clip_width = state.clip_height = 2048;
++    state.depth_pitch = state.pitch = 4096; state.bytes_per_pixel = 2;
++    state.depth_format = 1; state.depth_enable = state.depth_mask = 1; state.depth_function = 0x207;
++    check("shadow map cleared", nv2a_gpu_clear(&state, 1, 0, 0xFFFF) == 1);
++    shadow_cast(map);
++    if (player) shadow_face(map, away, at, 0.8f, 0, 0);
++    color = shadow_face(map, far_off, at, 0.8f, 0, 0);
++    return shiny ? shadow_shiny(x, 0, z, 0) : color;
++}
++
++static void test_gpu_shadow_near(void)
++{
++    static const float level[6][3] = {{-10,0,-10},{18,0,-10},{-10,0,18},{-10,0,18},{18,0,-10},{18,0,18}};
++    uint8_t *map = malloc(4096 * 2048);
++    int step, wrong = 0, steps = 0, between = 0, last = 0;
++    if (!map) { check("near shadow map memory", 0); return; }
++    shadow_light_at(1005, 251, 1405);
++    memset(map, 0xFF, 4096 * 2048);
++    nv2a_gpu_set_shadow_mode(1); nv2a_gpu_set_shadow_scale(4);
++    nv2a_gpu_set_shadow_level(level[0], 6);
++    shadow_frame(map, 4, 4, 1, 0); shadow_frame(map, 4, 4, 1, 0); shadow_frame(map, 4, 4, 1, 0);
++    check("near map: dark under the caster", near_grey(shadow_frame(map, 4, 4, 1, 0), 0));
++    check("near map: lit beside it", near_grey(shadow_frame(map, 6, 4, 1, 0), 255));
++    check("near map: half the light on a shiny floor", near_grey(shadow_frame(map, 4, 4, 1, 1), 128));
++    check("near map: a shiny floor lit beside it", near_grey(shadow_frame(map, 6, 4, 1, 1), 255));
++    /* The caster drawn back from over the place, its edge across it a
++     * fiftieth of the 2048 map's texel, 0.1 units, at a time. */
++    for (step = 0; step < 24; step++) {
++        int grey;
++        shadow_cast_aside = 0.024f - 0.002f * step;
++        grey = (int)(shadow_frame(map, 5, 4, 1, 0) & 255);
++        if (step && grey < last - 2) wrong++;
++        between += grey > 8 && grey < 247;
++        last = grey; steps += grey > 127;
++    }
++    printf("near shadow edge: %d of 24 steps past the middle, %d in it, %d back\n", steps, between, wrong);
++    check("a shadow's edge only gets lighter outwards", !wrong && last > 247);
++    check("and softly", between >= 2);
++    shadow_cast_aside = 0;
++    nv2a_gpu_set_shadow_level(NULL, 0);
++    nv2a_gpu_set_shadow_scale(1);
++    shadow_frame(map, 4, 4, 0, 0);
++    nv2a_gpu_invalidate();
++    /* `map` stays: a flip may still write to it. */
++}
++
 +/* Particles behind a waterfall (see_through, nv2a_gpu.cpp). The title draws
 + * the falls, then a cloud of puffs; the marks around each let the renderer
 + * blend a puff behind the falls as if it had come before them. So the marked
@@ -59359,7 +59622,8 @@ index 0650472..b124b55 100644
 +}
 +
 +static void test_gpu_see_through(void)
-+{
+ {
+-    TestVertex *vertices = (TestVertex *)((uint8_t *)memory + 0x4000);
 +    static const char *const kinds[] = {"smoke", "sparks", "smoke times its alpha", "a solid piece"};
 +    uint32_t kind;
 +    for (kind = 0; kind < 4; kind++) {
@@ -59458,8 +59722,7 @@ index 0650472..b124b55 100644
 +}
 +
 +static void test_gpu_ambient_occlusion(void)
- {
--    TestVertex *vertices = (TestVertex *)((uint8_t *)memory + 0x4000);
++{
 +    const uint32_t plain = 0xC8C8C8C8, sky = 0xFF305070;
 +    uint32_t level, x, last = 200;
 +    for (level = 0; level < 5; level++) {
@@ -59672,7 +59935,7 @@ index 0650472..b124b55 100644
      check("DMA rejects overflowing address",
            xbox_DmaPhysicalPointer(UINT64_MAX, 4) == NULL);
      check("register aperture resolves DMA registers",
-@@ -1145,7 +1946,6 @@ int main(int argument_count, char **arguments)
+@@ -1145,7 +2007,6 @@ int main(int argument_count, char **arguments)
            xbox_Nv2aRegisterPointer(1, 4) == NULL);
      check("register aperture rejects out-of-bounds span",
            xbox_Nv2aRegisterPointer(sizeof nv2a_registers - 4, 8) == NULL);
@@ -59680,7 +59943,7 @@ index 0650472..b124b55 100644
      if (getenv("NV2A_GPU_DEPTH_ONLY")) {
          _putenv_s("RECOMP_GPU_EXPERIMENTAL_DEPTH", "1");
          check("minimal D3D11 device", nv2a_gpu_available());
-@@ -1153,31 +1953,31 @@ int main(int argument_count, char **arguments)
+@@ -1153,31 +2014,32 @@ int main(int argument_count, char **arguments)
          printf("nv2a_shader_depth: %s\n", failures ? "FAILED" : "ALL PASS");
          return failures ? 1 : 0;
      }
@@ -59713,6 +59976,7 @@ index 0650472..b124b55 100644
 +    test_gpu_shadow_level(100, 0.1f);
 +    test_gpu_shadow_level(1005, 0.1f);    /* the title's farthest light seen */
 +    test_gpu_shadow_level(1005, 251);
++    test_gpu_shadow_near();
 +    test_gpu_see_through();
 +    test_gpu_ambient_occlusion();
 +    test_gpu_water();
@@ -59733,7 +59997,7 @@ index 0650472..b124b55 100644
      method(0x1D90, 0xFF000000);
      method(0x1D8C, 0xFFFFFF00);
      method(0x1D94, 0xF3);
-@@ -1206,13 +2006,13 @@ int main(int argument_count, char **arguments)
+@@ -1206,13 +2068,13 @@ int main(int argument_count, char **arguments)
      method(0x0288, 0x0000000C);
      method(0x028C, 0x00001C80);
      draw(5, 3);
@@ -59750,7 +60014,7 @@ index 0650472..b124b55 100644
      method(0x1E70, 1);
      method(0x0AC0, 0x08040000);
      method(0x030C, 1);
-@@ -1226,7 +2026,7 @@ int main(int argument_count, char **arguments)
+@@ -1226,7 +2088,7 @@ int main(int argument_count, char **arguments)
          vertices[index].diffuse[0] = 1;
      }
      draw(5, 3);
@@ -59759,7 +60023,7 @@ index 0650472..b124b55 100644
      method(0x0300, 1);
      method(0x033C, 0x0204);
      method(0x0340, 128);
-@@ -1236,7 +2036,7 @@ int main(int argument_count, char **arguments)
+@@ -1236,7 +2098,7 @@ int main(int argument_count, char **arguments)
      }
      draw(5, 3);
      check("alpha discard preserves depth", (memory[0x2000 / 4 + 3 * 8 + 3] >> 8) == 100);
@@ -59768,7 +60032,7 @@ index 0650472..b124b55 100644
      method(0x0300, 0);
      method(0x030C, 0);
      method(0x1D94, 0xF0);
-@@ -1252,12 +2052,15 @@ int main(int argument_count, char **arguments)
+@@ -1252,12 +2114,15 @@ int main(int argument_count, char **arguments)
      vertices[2].position[0] = 8;
      vertices[3].position[1] = 8;
      draw(8, 4);
@@ -59787,7 +60051,7 @@ index 0650472..b124b55 100644
      vertices[1].position[3] = 1;
      method(0x0304, 0);
      method(0x1D94, 0xF0);
-@@ -1271,7 +2074,8 @@ int main(int argument_count, char **arguments)
+@@ -1271,7 +2136,8 @@ int main(int argument_count, char **arguments)
      float_method(0x0A20, 2); float_method(0x0A24, 2);
      float_method(0x0A28, 0); float_method(0x0A2C, 0);
      draw(5, 3);
@@ -59797,7 +60061,7 @@ index 0650472..b124b55 100644
      method(0x1D94, 0xF0);
      method(0x1E9C, 0);
      method(0x0B00, 0);
-@@ -1306,7 +2110,7 @@ int main(int argument_count, char **arguments)
+@@ -1306,7 +2172,7 @@ int main(int argument_count, char **arguments)
      method(0x0AC0, 0x08040000);
      memory[0x3000 / 4] = 0xFFFFFFFF;
      draw(5, 3);
@@ -59806,7 +60070,7 @@ index 0650472..b124b55 100644
      memory[0x1000 / 4 + 48] = 0x12345678;
      method(0x020C, 24u | (32u << 16));
      method(0x1D94, 0xF0);
-@@ -1314,7 +2118,7 @@ int main(int argument_count, char **arguments)
+@@ -1314,7 +2180,7 @@ int main(int argument_count, char **arguments)
      check("surface format is independent of clip-to-pitch ratio", memory[0x1000 / 4 + 3 * 6 + 3] == 0xFF204080);
      check("narrow render target preserves following memory", memory[0x1000 / 4 + 48] == 0x12345678);
      method(0x020C, 32u | (32u << 16));
@@ -59815,7 +60079,7 @@ index 0650472..b124b55 100644
          for (index = 0; index < 6; index++) memory[0x6000 / 4 + index * 32] = 0xFF804020;
          for (index = 0; index < 3; index++) {
              vertices[index].texture0[0] = 1; vertices[index].texture0[1] = vertices[index].texture0[2] = 0;
-@@ -1322,22 +2126,22 @@ int main(int argument_count, char **arguments)
+@@ -1322,22 +2188,22 @@ int main(int argument_count, char **arguments)
          method(0x1B00, 0x6000); method(0x1B04, (6u << 8) | (1u << 16) | 4u);
          method(0x1E70, 3); method(0x0AC0, 0x08200000); method(0x1D94, 0xF0);
          draw(5, 3);
@@ -59843,7 +60107,7 @@ index 0650472..b124b55 100644
          method(0x1E60, 1); method(0x0288, 0xC); method(0x028C, 0x1C80); method(0x1E70, 1);
          {
              uint32_t texels[16];
-@@ -1355,13 +2159,13 @@ int main(int argument_count, char **arguments)
+@@ -1355,13 +2221,13 @@ int main(int argument_count, char **arguments)
              method(0x0AC0, 0x0A200000); method(0x0260, 0x0000201A);
              method(0x1E70, 1u | (4u << 5) | (15u << 10)); method(0x1E78, 0); method(0x1D94, 0xF0);
              draw(5, 3);
@@ -59860,7 +60124,7 @@ index 0650472..b124b55 100644
              {
                  const uint32_t expected_dot_texels[4] = {13,9,10,6};
                  uint32_t mapping;
-@@ -1374,14 +2178,17 @@ int main(int argument_count, char **arguments)
+@@ -1374,14 +2240,17 @@ int main(int argument_count, char **arguments)
                  for (mapping = 0; mapping < 4; mapping++) {
                      method(0x1E74, mapping | (mapping << 4)); method(0x1D94, 0xF0);
                      draw(5, 3);

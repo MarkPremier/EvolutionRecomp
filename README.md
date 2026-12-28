@@ -86,8 +86,14 @@ CPU-renderer build (about 9 fps on the title screen).
   Shiny floors (the wooden one in Halls of Battle) take shadows too: their
   four textures leave the console no room for the shadow map, so the game
   has none there.
-  `RECOMP_SHADOW_LEVEL=0` turns this off (shadows then fade well below the
-  creature instead, in the indoor levels and pod 05, as before;
+  Near the player shadows are drawn some four times finer again, in a map of
+  their own, and all their edges are smoothed: a texel of the one map for
+  everything was about ten 4K pixels across on the ground at Turok's feet,
+  which showed as steps. `RECOMP_SHADOW_FINE=0` has them as before, `1` only
+  smooths the edges.
+  `RECOMP_SHADOW_LEVEL=0` lets shadows through the level's surfaces again (they
+  then fade well below the creature instead, in the indoor levels and pod 05,
+  as before;
   `RECOMP_SHADOW_GROUNDED=0`, a diagnostic, fades all of them), and
   `RECOMP_SHADOW_LEVEL=show`, a diagnostic, leaves a hole where a shadow was
   ended. The map's size changes when the game next starts. The
