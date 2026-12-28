@@ -79,6 +79,11 @@ int main(void)
     assert(text_label(SET_TEXTURES) == text_label(SET_OCCLUSION) + 1 + k_settings[SET_OCCLUSION].count);
     assert(GAME_TEXT_RESTART == text_label(SET_TEXTURES) + 1 &&
            GAME_TEXT_WHEEL_KEY == GAME_TEXT_BLANK + 1 && GAME_TEXT_WHEEL_KEY < 128);   /* a signed byte to the game */
+    /* Water (issue #59): the console's; its first value's key the last a signed byte can hold. */
+    assert(k_settings[SET_WATER].count == 3 && k_settings[SET_WATER].fallback == 0 && in_game_text(SET_WATER));
+    assert(value_index(SET_WATER, "original") == 0 && value_index(SET_WATER, "Enhanced") == 1 &&
+           value_index(SET_WATER, "realistic") == 2);
+    assert(text_label(SET_WATER) == GAME_TEXT_WHEEL_KEY + 1 && text_values(SET_WATER) < 128);
     /* Video Options' rows: Renderer first, then every setting before Mouse look once, Effect order after Heat haze,
      * in four groups. */
     {
@@ -87,7 +92,7 @@ int main(void)
         for (row = 0; row < SETTING_COUNT; row++)
             assert(seen[row] == (row < SET_MOUSE_LOOK || row == SET_RENDERER || row == SET_EFFECT_ORDER ||
                                  row == SET_KEEP_BODIES || row == SET_KEEP_DECALS || row == SET_OCCLUSION ||
-                                 row == SET_TEXTURES));
+                                 row == SET_TEXTURES || row == SET_WATER));
         for (row = 0; video_row_setting(row) != SET_HEAT_HAZE; row++) {}
         assert(video_row_setting(0) == SET_RENDERER && video_row_setting(row + 1) == SET_EFFECT_ORDER);
         for (row = 0, seen[0] = 0; row < VIDEO_ROWS; row++) seen[0] += starts_group(video_row_setting(row));

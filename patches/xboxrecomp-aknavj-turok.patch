@@ -33779,10 +33779,10 @@ index 0000000..bfb7176
 +}  /* namespace gfx */
 diff --git a/src/kernel/nv2a_gpu.cpp b/src/kernel/nv2a_gpu.cpp
 new file mode 100644
-index 0000000..3714669
+index 0000000..d810c85
 --- /dev/null
 +++ b/src/kernel/nv2a_gpu.cpp
-@@ -0,0 +1,9362 @@
+@@ -0,0 +1,9771 @@
 +#include "nv2a_gpu.h"
 +#include <d3d11.h>
 +#include <d3d11_1.h>
@@ -35458,7 +35458,7 @@ index 0000000..3714669
 +        uint64_t key[2] = {0xCBF29CE484222325ull, 0x84222325CBF29CE4ull};
 +        shader_key_mix(key, source, size);
 +        if (vulkan_shaders && nv2a_specialize::wanted(defines)) {
-+            static const char written_out[] = "written-out-v1";   /* nv2a_shader_specialize.h */
++            static const char written_out[] = "written-out-v2";   /* nv2a_shader_specialize.h */
 +            shader_key_mix(key, written_out, sizeof written_out);
 +        }
 +        if (vulkan_shaders) {   /* where a slot's binding is (nv2a_vulkan_shader.h) */
@@ -35670,6 +35670,8 @@ index 0000000..3714669
 +/* In a pixel variant's key[42], above the see-through mode: the draw takes
 + * the shadow its stages have no room for (level_shadow). */
 +static constexpr uint32_t kLevelShadowKey = 0x1000u;
++/* And here its water, better than its own (water_scene): 1 or 2. */
++static constexpr uint32_t kWaterKey = 0x2000u;
 +
 +static HRESULT compile_pixel_variant(const PixelCompileJob &job, ComPtr<ID3DBlob> &code, ComPtr<ID3DBlob> &errors,
 +                                     bool compile = true)
@@ -35691,14 +35693,15 @@ index 0000000..3714669
 +        {"NV_SHADOW_TOLERANCE",shadow_tolerance()}, {"NV_SHADOW_GROUNDED",shadow_grounded()},
 +        /* key[42] above the window clip: the see-through mode (see_through_mode), only when set, so
 +         * every other variant keeps its cached code */
-+        {nullptr,nullptr}, {nullptr,nullptr}, {nullptr,nullptr}, {nullptr,nullptr}
++        {nullptr,nullptr}, {nullptr,nullptr}, {nullptr,nullptr}, {nullptr,nullptr}, {nullptr,nullptr}
 +    };
-+    size_t extra = sizeof definitions / sizeof *definitions - 4;
++    size_t extra = sizeof definitions / sizeof *definitions - 5;
 +    if ((job.key[42] >> 8) & 15u) {
 +        definitions[extra++] = {"NV_SEE_THROUGH", see_through_digits[(job.key[42] >> 8) & 15u]};
 +        if (see_through_debug()) definitions[extra++] = {"NV_SEE_DEBUG", "1"};
 +    }
 +    if (job.key[42] & kLevelShadowKey) definitions[extra++] = {"NV_LEVEL_SHADOW", "1"};
++    if (job.key[42] / kWaterKey & 3u) definitions[extra++] = {"NV_WATER", see_through_digits[job.key[42] / kWaterKey & 3u]};
 +    if (job.key[44]) {
 +        if (job.light_source.empty()) return E_FAIL;
 +        std::string source = std::string("#define NV_PIXEL_LIGHTING 1\n") + nv2a_gpu_shader_source + job.light_source;
@@ -41959,6 +41962,363 @@ index 0000000..3714669
 +    return see_through.uncombined[mode].get();
 +}
 +
++/* The title's water, better than its own (nv2a_gpu_set_water; issue #59). Off
++ * unless asked for: the console's is a flat sheet with a rippling picture on
++ * it, blended over what is below, cut off hard at the shore, mirroring
++ * nothing. The title draws all of it one way (water_draw) and in the world's own place,
++ * after its solid world, so the picture and the depth behind it are there to
++ * be used: they are copied before the first of it in a view (water_scene),
++ * and its pixel shader takes its colour from the title's combiners and goes
++ * on from there (water_surface in the shader).
++ *
++ * What a mirrored ray does not meet in the picture -- the sky overhead, most
++ * of the time -- comes from a small map of the far world all round, filled in
++ * as the view turns (sky).
++ *
++ * Its sheets do not come far to near, and this replaces the picture where the
++ * title's blends over it, so each draw first records its distance and then
++ * leaves out what is behind the nearest (nearest). */
++static std::atomic<int> water_setting{-1};
++
++extern "C" void nv2a_gpu_set_water(int style)
++{
++    water_setting.store(std::clamp(style, 0, 2), std::memory_order_relaxed);
++}
++
++/* RECOMP_WATER=0..2 wins over the setting. */
++static int water_style()
++{
++    static const int forced = [] {
++        const char *value = std::getenv("RECOMP_WATER");
++        return value && *value ? std::clamp(std::atoi(value), 0, 2) : -1;
++    }();
++    return forced >= 0 ? forced : std::max(water_setting.load(std::memory_order_relaxed), 0);
++}
++
++static struct {
++    struct {
++        float screen[3][4], world[3][4], eye[4], part[4], more[4];
++    } values;
++    gfx::Ref<gfx::Shader> linear, sky_pass, nearest_pass;
++    gfx::Ref<gfx::Texture> scene, distance, nearest, sky, waves;
++    gfx::Ref<gfx::Sampler> smooth;
++    uint32_t width = 0, height = 0;
++    uint64_t frame = 0;                 /* the view the copies are of */
++    const uint8_t *color = nullptr;
++    float view[4] = {};
++    uint64_t clock_frame = 0;
++    double clock = 0, last = 0, moved = 0;   /* seconds */
++    const void *ripple = nullptr;
++    bool failed = false, told = false;
++} water;
++
++static bool water_draw(const Nv2aGpuDraw &state, int projection)
++{
++    /* Its picture, the ripples' bump map and the picture again bent by it. */
++    if (state.stage_program != 0x1821u || state.textures[1].format != 0x28u || state.textures[0].cube ||
++            state.textures[2].cube || projection != 96 || !state.vertex_program || !state.vertex_constants ||
++            !state.color || !state.depth || !state.depth_enable || state.depth_mask || (state.control0 & 0x10000u) ||
++            !state.blend_enable || state.blend_source != 0x302u || state.blend_destination != 0x303u ||
++            state.topology != NV2A_GPU_TOPOLOGY_TRIANGLES || !(state.color_mask & 0x01010101u)) return false;
++    for (int row = 0; row < 3; row++)   /* at the world's own place */
++        for (int column = 0; column < 4; column++)
++            if (state.vertex_constants[100 + row][column] != (row == column ? 1.0f : 0.0f)) return false;
++    return true;
++}
++
++/* Waves that meet themselves at the edges, 256 across: slopes in red and
++ * green, the height in blue and the slope's square in alpha, so a smaller
++ * level still says how rough what it averages was. */
++static gfx::Ref<gfx::Texture> water_waves()
++{
++    const int size = 256, waves = 56;
++    std::vector<float> texels((size_t)size * size * 4);
++    uint32_t seed = 0x2F6E2B1u;
++    const auto random = [&seed] { seed = seed * 1664525u + 1013904223u; return (seed >> 8) / 16777216.0f; };
++    const float turn = 6.2831853f;
++    double total = 0;
++    for (int wave = 0; wave < waves; wave++) {
++        const float length = 2.0f * std::pow(13.0f, (float)wave / (waves - 1)), way = (random() - 0.5f) * 4.2f;
++        const int x = (int)std::lround(length * std::cos(way)), y = (int)std::lround(length * std::sin(way));
++        const float k = std::sqrt((float)(x * x + y * y)), phase = random() * turn;
++        if (!(k > 0)) continue;
++        const float steep = std::pow(k, -0.35f);   /* the slope it adds */
++        float across[2][256], down[2][256];
++        for (int i = 0; i < size; i++) {
++            across[0][i] = std::cos(turn * x * i / size + phase); across[1][i] = std::sin(turn * x * i / size + phase);
++            down[0][i] = std::cos(turn * y * i / size); down[1][i] = std::sin(turn * y * i / size);
++        }
++        for (int row = 0; row < size; row++)
++            for (int column = 0; column < size; column++) {
++                const float c = across[0][column] * down[0][row] - across[1][column] * down[1][row];
++                const float s = across[1][column] * down[0][row] + across[0][column] * down[1][row];
++                float *texel = &texels[((size_t)row * size + column) * 4];
++                texel[0] -= steep * s * x / k; texel[1] -= steep * s * y / k;
++                texel[2] += steep * c / k;
++            }
++        total += 0.5 * steep * steep;
++    }
++    const float scale = 0.42f / (float)std::sqrt(total);   /* both ways together, root mean square */
++    for (size_t at = 0; at < texels.size(); at += 4) {
++        texels[at] *= scale; texels[at + 1] *= scale; texels[at + 2] *= scale * 2;
++        texels[at + 3] = texels[at] * texels[at] + texels[at + 1] * texels[at + 1];
++    }
++    std::vector<uint8_t> bytes;
++    gfx::SubresourceData levels[9];
++    size_t offsets[9];
++    int level = 0;
++    for (int side = size; side; side >>= 1, level++) {
++        offsets[level] = bytes.size();
++        for (size_t at = 0; at < (size_t)side * side * 4; at++) {
++            const float value = (at & 3) == 3 ? texels[at] : texels[at] * 0.5f + 0.5f;
++            bytes.push_back((uint8_t)std::lround(std::clamp(value, 0.0f, 1.0f) * 255));
++        }
++        for (int row = 0; row < side / 2; row++)
++            for (int column = 0; column < side / 2; column++)
++                for (int part = 0; part < 4; part++) {
++                    const size_t from = ((size_t)row * 2 * side + column * 2) * 4 + part;
++                    texels[((size_t)row * (side / 2) + column) * 4 + part] =
++                        (texels[from] + texels[from + 4] + texels[from + side * 4] + texels[from + side * 4 + 4]) / 4;
++                }
++    }
++    for (int i = 0; i < level; i++)
++        levels[i] = {bytes.data() + offsets[i], (uint32_t)(size >> i) * 4, (uint32_t)(size >> i) * (uint32_t)(size >> i) * 4};
++    gfx::TextureDesc description;
++    description.width = description.height = size;
++    description.mips = (uint32_t)level;
++    description.format = gfx::Format::RGBA8;
++    description.usage = gfx::Sampled | gfx::Immutable;
++    return gpu->create_texture(description, levels);
++}
++
++static const char water_source[] = R"(
++cbuffer Water:register(b1){
++ float4 screen[3]; float4 world[3]; float4 eye; float4 part; float4 more;
++};
++Texture2D<float4> scene:register(t0);
++Texture2D<float> image:register(t1);      /* the depth, then distances */
++float linear_ps(float4 p:SV_Position):SV_Target{
++ float stored=image.Load(int3(int2(p.xy),0)),w=screen[0].w/(stored-more.w);
++ return stored<1&&w>0&&w<60000?w:60000;
++}
++/* The far world: a place in the map is a way up from here (water_sky). */
++float4 sky_ps(float4 p:SV_Position):SV_Target{
++ float2 at=p.xy*more.z*2-1;
++ float3 way=float3(at.x+at.y,0,at.x-at.y)*0.5; way.y=1-abs(way.x)-abs(way.z);
++ way=normalize(way);
++ float3 q=float3(dot(screen[0].xyz,way),dot(screen[1].xyz,way),dot(screen[2].xyz,way));
++ if(!(q.z>0.05))discard;
++ float2 pixel=q.xy/q.z;
++ if(any(pixel<part.xy+4)||any(pixel>part.zw-4))discard;
++ int2 middle=int2(pixel);
++ if(image.Load(int3(middle,0))<15)discard;
++ float3 sum=0; float total=0;
++ for(int i=0;i<9;i++){
++  int2 near=clamp(middle+(int2(i%3,i/3)-1)*3,int2(part.xy),int2(part.zw));
++  float weight=image.Load(int3(near,0))<15?0:1;
++  sum+=scene.Load(int3(near,0)).rgb*weight; total+=weight;
++ }
++ return float4(sum/max(total,1),0.25);
++}
++)";
++
++static bool water_pipeline()
++{
++    if (water.failed || !taa_pipeline()) return false;   /* its triangle over the screen */
++    if (water.waves) return true;
++    water.linear = make_shader(gfx::Stage::Pixel, water_source, sizeof water_source - 1, "water", "linear_ps");
++    water.sky_pass = make_shader(gfx::Stage::Pixel, water_source, sizeof water_source - 1, "water", "sky_ps");
++    const D3D_SHADER_MACRO defines[] = {{"NV_WATER_NEAREST", "1"}, {nullptr, nullptr}};
++    water.nearest_pass = make_shader(gfx::Stage::Pixel, nv2a_gpu_shader_source, sizeof nv2a_gpu_shader_source - 1,
++                                     "NV2A", "ps_water_nearest", D3DCOMPILE_OPTIMIZATION_LEVEL3, defines);
++    gfx::SamplerDesc smooth;
++    smooth.min = smooth.mag = smooth.mip = gfx::Filter::Linear;
++    smooth.anisotropy = 8;
++    smooth.u = smooth.v = smooth.w = gfx::Address::Wrap;
++    water.smooth = gpu->create_sampler(smooth);
++    gfx::TextureDesc description;
++    description.width = description.height = 96;
++    description.format = gfx::Format::RGBA16F;
++    description.usage = gfx::RenderTarget | gfx::Sampled;
++    water.sky = gpu->create_texture(description);
++    if (water.linear && water.sky_pass && water.nearest_pass && water.smooth && water.sky) water.waves = water_waves();
++    if (!water.waves) {
++        std::fprintf(stderr, "[GPU] water: unavailable, the title's own drawn\n");
++        water.failed = true;
++        return false;
++    }
++    return true;
++}
++
++static void water_release()
++{
++    water.scene.reset(); water.distance.reset(); water.nearest.reset();
++    water.width = water.height = 0;
++    water.frame = 0;
++}
++
++static bool water_targets(const gfx::Texture &color)
++{
++    const uint32_t width = color.desc().width, height = color.desc().height;
++    if (water.scene && water.width == width && water.height == height &&
++            water.scene->desc().format == color.desc().format) return true;
++    water_release();
++    gfx::TextureDesc description;
++    description.width = width; description.height = height;
++    description.format = color.desc().format;
++    description.usage = gfx::Sampled;
++    water.scene = gpu->create_texture(description);
++    description.format = gfx::Format::R32F;
++    description.usage = gfx::RenderTarget | gfx::Sampled;
++    water.distance = gpu->create_texture(description);
++    water.nearest = gpu->create_texture(description);
++    if (!water.scene || !water.distance || !water.nearest) { water_release(); return false; }
++    water.width = width; water.height = height;
++    return true;
++}
++
++/* Its waves go on while the title's own ripples do, which change picture many
++ * times a second: not while the game is paused. */
++static void water_clock(const void *ripple)
++{
++    if (water.clock_frame == surface_frame_serial) return;
++    water.clock_frame = surface_frame_serial;
++    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++    if (ripple != water.ripple) { water.ripple = ripple; water.moved = now; }
++    if (now - water.moved < 0.35) water.clock += std::clamp(now - water.last, 0.0, 0.1);
++    water.last = now;
++    if (water.clock > 7200) water.clock -= 7200;
++}
++
++/* Before a draw of the title's water: the view it is in, and at the view's
++ * first the copies of what is behind. False: drawn as the title draws it. */
++static bool water_scene(const Nv2aGpuDraw &state, Surface &surface, DepthSurface &depth, const float (*constants)[4],
++                        const float *logical, float covered_width, float covered_height)
++{
++    if (!screen_shaped(surface.width, surface.height) || !surface.texture || !depth.texture ||
++            surface.texture_width != depth.texture_width || surface.texture_height != depth.texture_height) return false;
++    const float (*c)[4] = constants;
++    /* The world to the target's pixels, times w: the projection and the
++     * viewport the title's programs end with (c58, c59). */
++    const double across = covered_width / logical[0], down = covered_height / logical[1];
++    if (!nv_cpu_finite((float)across) || !nv_cpu_finite((float)down)) return false;
++    double rows[3][4], back[3][3];
++    for (int column = 0; column < 4; column++) {
++        rows[0][column] = ((double)c[96][column] * c[58][0] + (double)c[99][column] * c[59][0]) * across;
++        rows[1][column] = ((double)c[97][column] * c[58][1] + (double)c[99][column] * c[59][1]) * down;
++        rows[2][column] = c[99][column];
++    }
++    double determinant = 0;
++    for (int row = 0; row < 3; row++)
++        for (int column = 0; column < 3; column++) {
++            const int r1 = (column + 1) % 3, r2 = (column + 2) % 3, c1 = (row + 1) % 3, c2 = (row + 2) % 3;
++            back[row][column] = rows[r1][c1] * rows[r2][c2] - rows[r1][c2] * rows[r2][c1];
++        }
++    for (int column = 0; column < 3; column++) determinant += rows[0][column] * back[column][0];
++    if (!(std::fabs(determinant) > 1e-9)) return false;
++    auto &values = water.values;
++    double eye[3];
++    for (int row = 0; row < 3; row++) {
++        eye[row] = 0;
++        for (int column = 0; column < 4; column++) values.screen[row][column] = (float)rows[row][column];
++        for (int column = 0; column < 3; column++) {
++            back[row][column] /= determinant;
++            values.world[row][column] = (float)back[row][column];
++            eye[row] -= back[row][column] * rows[column][3];
++        }
++        values.world[row][3] = 0;
++    }
++    /* Distance from the depth stored: as for ambient occlusion. */
++    const double forward = rows[2][0] * rows[2][0] + rows[2][1] * rows[2][1] + rows[2][2] * rows[2][2];
++    const double along = (c[98][0] * rows[2][0] + c[98][1] * rows[2][1] + c[98][2] * rows[2][2]) / forward;
++    const double most = depth.format == 1 ? 65535.0 : 16777215.0;
++    const double base = (along * c[58][2] + c[59][2]) / most, span = (c[98][3] - along * rows[2][3]) * c[58][2] / most;
++    if (!(forward > 1e-9) || !nv_cpu_finite((float)base) || !(std::fabs(span) > 1e-12)) return false;
++    const float left = (float)((c[59][0] - std::fabs(c[58][0])) * across), right = (float)((c[59][0] + std::fabs(c[58][0])) * across);
++    const float top = (float)((c[59][1] - std::fabs(c[58][1])) * down), bottom = (float)((c[59][1] + std::fabs(c[58][1])) * down);
++    const uint32_t width = surface.texture_width, height = surface.texture_height;
++    const gfx::Rect part = {std::clamp((int)std::lround(left), 0, (int)width), std::clamp((int)std::lround(top), 0, (int)height),
++                            std::clamp((int)std::lround(right), 0, (int)width), std::clamp((int)std::lround(bottom), 0, (int)height)};
++    if (part.right - part.left < 16 || part.bottom - part.top < 16) return false;
++    if (!water_pipeline()) return false;
++    water_clock(state.textures[1].source);
++    static const float rough = [] {
++        const char *value = std::getenv("RECOMP_WATER_WAVES");
++        return value && *value ? std::clamp((float)std::atof(value), 0.0f, 4.0f) : 0.5f;
++    }();
++    for (int row = 0; row < 3; row++) values.eye[row] = (float)eye[row];
++    values.eye[3] = (float)water.clock;
++    values.part[0] = (float)part.left; values.part[1] = (float)part.top;
++    values.part[2] = (float)part.right - 1; values.part[3] = (float)part.bottom - 1;
++    values.more[0] = taa_active() ? (float)(surface_frame_serial % 64) : -1.0f;
++    values.more[1] = rough; values.more[2] = (float)height; values.more[3] = 0;
++    const float view[4] = {c[59][0], c[59][1], c[58][0], c[58][1]};
++    if (water.frame == surface_frame_serial && water.color == surface.memory && !std::memcmp(view, water.view, sizeof view))
++        return true;
++
++    resolve_color(surface);
++    resolve_depth(depth);
++    if (!water_targets(*surface.texture)) return false;
++    gctx->set_targets(nullptr, nullptr);
++    taa_unbind_textures(12);
++    gctx->copy(water.scene.get(), surface.texture.get());
++    const float nothing[4] = {60000, 0, 0, 0};
++    gctx->clear_color(water.nearest.get(), nothing);
++    const auto pass = [&](gfx::Shader *shader, gfx::Texture *target, gfx::Rect scissor, const void *constants_of,
++                          gfx::Texture *t0, gfx::Texture *t1, bool blended) {
++        gfx::Upload memory = gctx->upload(gfx::UploadKind::Constants, sizeof values, 256);
++        if (!memory) return;
++        std::memcpy(memory.cpu, constants_of, sizeof values);
++        taa_pass_state(target, shader, target->desc().width, target->desc().height);
++        gctx->set_scissor(scissor);
++        gfx::RasterDesc raster;
++        raster.depth_clip = false;
++        raster.scissor = true;
++        gctx->set_raster(raster);
++        gfx::Texture *sources[2] = {t0, t1}, *none[2] = {};
++        gctx->set_textures(0, 2, sources);
++        gctx->set_constants(gfx::PixelStage, 1, memory);
++        if (blended) {
++            gfx::BlendDesc over;
++            over.enable = true;
++            over.source = gfx::Blend::SrcAlpha;
++            over.destination = over.destination_alpha = gfx::Blend::InvSrcAlpha;
++            over.source_alpha = gfx::Blend::One;
++            gctx->set_blend(over);
++        }
++        gctx->draw(3, 0);
++        gctx->set_textures(0, 2, none);
++    };
++    auto other = values;
++    other.screen[0][3] = (float)span; other.more[3] = (float)base;
++    pass(water.linear.get(), water.distance.get(), part, &other, nullptr, depth.texture.get(), false);
++    /* Another place, or a long time since: what was seen is not the sky here. */
++    static float seen_from[3];
++    static uint64_t seen_frame;
++    const float moved = std::hypot(values.eye[0] - seen_from[0], values.eye[1] - seen_from[1], values.eye[2] - seen_from[2]);
++    if (!seen_frame || moved > 40 || surface_frame_serial - seen_frame > 1200) {
++        const float none[4] = {0, 0, 0, 0};
++        gctx->clear_color(water.sky.get(), none);
++    }
++    std::memcpy(seen_from, values.eye, sizeof seen_from);
++    seen_frame = surface_frame_serial;
++    other = values;
++    const uint32_t side = water.sky->desc().width;
++    other.more[2] = 1.0f / side;
++    pass(water.sky_pass.get(), water.sky.get(), {0, 0, (int)side, (int)side}, &other, water.scene.get(), water.distance.get(), true);
++    gctx->set_targets(nullptr, nullptr);
++    water.frame = surface_frame_serial;
++    water.color = surface.memory;
++    std::memcpy(water.view, view, sizeof view);
++    if (!water.told) {
++        water.told = true;
++        std::fprintf(stderr, "[GPU] water: style %d, first drawn; view %d,%d to %d,%d of %ux%u, seen from %.1f %.1f %.1f, nearest %.3f\n",
++                     water_style(), part.left, part.top, part.right, part.bottom, width, height, eye[0], eye[1], eye[2],
++                     span / (0.0 - base));
++    }
++    return true;
++}
++
 +extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, uint32_t count)
 +{
 +    /* The hint is for this draw alone, whatever path it takes. */
@@ -42260,6 +42620,15 @@ index 0000000..3714669
 +        occlusion_view(*state, *surface, *depth, constants.vertex_constants, projection, constants.viewport,
 +                       (float)scale_edge((LONG)state->width, guest_width, target_width),
 +                       (float)scale_edge((LONG)state->height, guest_height, target_height));
++    /* Better water (water_scene). Not in the title's second pass over its
++     * see-through world, which leaves the water out. */
++    uint32_t better_water = 0;
++    if (!water_style()) { if (water.scene) water_release(); }
++    else if (surface && depth && see_through.only != 2 && water_draw(*state, projection) &&
++             water_scene(*state, *surface, *depth, constants.vertex_constants, constants.viewport,
++                         (float)scale_edge((LONG)state->width, guest_width, target_width),
++                         (float)scale_edge((LONG)state->height, guest_height, target_height)))
++        better_water = (uint32_t)water_style();
 +    /* Temporal AA (see taa_scene_draw, taa_resolve): a 3D draw into the scene
 +     * is jittered and finds its previous constants; the first 2D draw into it
 +     * resolves it first. */
@@ -42695,6 +43064,12 @@ index 0000000..3714669
 +        if (water != (see_through.only == 1)) return 1;
 +    }
 +    if (!program) return 0;
++    if (better_water) {
++        gfx::Shader *better = uncombined ? nullptr : get_pixel_shader(*state, constants.window_clip_control[0] |
++                                                                      better_water * kWaterKey, conservative_depth, light_slot);
++        if (better && better != generic_pixel_shader.get()) program = better;
++        else better_water = 0;   /* its shader is not made yet: the title's own until then */
++    }
 +    /* See-through fade (see_through): a blended draw, depth tested and not
 +     * written, by source alpha or one (the rest of its blend is the title's). */
 +    uint32_t see_record = 0, see_fade = 0;
@@ -42766,6 +43141,12 @@ index 0000000..3714669
 +        if (!see_through.faded++)
 +            std::fprintf(stderr, "[GPU] see-through fade: first particle drawn faded behind water or mist\n");
 +    }
++    if (better_water) {
++        resources[7] = water.scene.get();
++        resources[10] = water.sky.get();
++        resources[11] = water.distance.get();
++        sampler_states[3] = water.smooth.get();
++    }
 +    float blend_color[4]; nv_cpu_unpack_argb(state->blend_constant, blend_color);
 +    if (taa_writes_motion && target && (target == surface->ms_texture.get()) == (taa.motion_samples > 1)) {
 +        gfx::Texture *both[2] = {target, taa.motion.get()};
@@ -42815,6 +43196,34 @@ index 0000000..3714669
 +    /* On Direct3D 12 and Vulkan a game draw's new pipeline state is made in
 +     * the background, the draw skipped until then (as for its shaders above). */
 +    gpu->background_pipelines(true);
++    if (better_water) {
++        /* First how near it is, the nearest of its sheets kept. */
++        gfx::Texture *none = nullptr, *more[2] = {water.waves.get(), water.nearest.get()};
++        gfx::Upload memory = gctx->upload(gfx::UploadKind::Constants, sizeof water.values, 256);
++        if (memory) {
++            std::memcpy(memory.cpu, &water.values, sizeof water.values);
++            gctx->set_constants(gfx::PixelStage, 1, memory);
++        }
++        gctx->set_textures(13, 1, &none);
++        gfx::BlendDesc nearest;
++        nearest.enable = true;
++        nearest.source = nearest.destination = nearest.source_alpha = nearest.destination_alpha = gfx::Blend::One;
++        nearest.operation = nearest.operation_alpha = gfx::BlendOp::Min;
++        gctx->set_stand_in(nullptr);
++        gctx->set_targets(water.nearest.get(), nullptr);
++        gctx->set_depth(gfx::DepthDesc{}, 0);
++        gctx->set_blend(nearest);
++        gctx->set_shader(gfx::Stage::Pixel, water.nearest_pass.get());
++        if (state->indices) gctx->draw_indexed(state->index_count, 0, 0);
++        else gctx->draw(count, 0);
++        gctx->set_targets(target, depth_target);
++        gctx->set_depth(depth_state, state->stencil_reference & 255u);
++        gctx->set_blend(blending, blend_color);
++        gctx->set_shader(gfx::Stage::Pixel, program);
++        gctx->set_viewport(viewport);
++        gctx->set_scissor({(int32_t)clip.left, (int32_t)clip.top, (int32_t)clip.right, (int32_t)clip.bottom});
++        gctx->set_textures(12, 2, more);
++    }
 +    gctx->set_stand_in(uncombined || see_fade ? nullptr : generic_pixel_shader.get());
 +    if (state->indices) gctx->draw_indexed(state->index_count, 0, 0);
 +    else gctx->draw(count, 0);
@@ -43146,10 +43555,10 @@ index 0000000..3714669
 +    return gpu != nullptr;
 +}
 diff --git a/src/kernel/nv2a_gpu.h b/src/kernel/nv2a_gpu.h
-index b8d804a..70a66d2 100644
+index b8d804a..a203045 100644
 --- a/src/kernel/nv2a_gpu.h
 +++ b/src/kernel/nv2a_gpu.h
-@@ -9,11 +9,106 @@ extern "C" {
+@@ -9,11 +9,111 @@ extern "C" {
  #endif
  
  int nv2a_gpu_available(void);
@@ -43246,6 +43655,11 @@ index b8d804a..70a66d2 100644
 + * is on. */
 +void nv2a_gpu_set_ambient_occlusion(int level);
 +int nv2a_gpu_ambient_occlusion(void);
++/* How the title's water is drawn (nv2a_gpu.cpp): 0 as the title does, 1 the
++ * same colours but clear in the shallows and soft at the shore, the sky on it,
++ * 2 bending what is under it and mirroring what is around. Any thread; the
++ * next frame sees it. RECOMP_WATER overrides. */
++void nv2a_gpu_set_water(int style);
 +/* While a loading screen is up: the temporal targets and DLAA for a scene
 + * `wide` times 4:3's width, made ahead of its first frame. Any thread. */
 +void nv2a_gpu_prepare_scene(float wide);
@@ -43256,7 +43670,7 @@ index b8d804a..70a66d2 100644
  void nv2a_gpu_surface_modified(const void *addr, size_t bytes);
  void nv2a_gpu_surface_publish(const void *addr, size_t bytes);
  void nv2a_gpu_invalidate(void);
-@@ -42,6 +137,8 @@ typedef struct Nv2aGpuTexture {
+@@ -42,6 +142,8 @@ typedef struct Nv2aGpuTexture {
  	uint32_t color_key;
  	uint32_t mip_levels;
  	uint32_t disabled; /* sampled by the stage program but the texture unit is off */
@@ -43265,7 +43679,7 @@ index b8d804a..70a66d2 100644
  	float bump_matrix[4], bump_scale, bump_offset;
  	void *decode_context;
  	int (*decode)(void *, uint32_t, uint32_t, uint32_t *);
-@@ -96,6 +193,9 @@ typedef struct Nv2aGpuDraw {
+@@ -96,6 +198,9 @@ typedef struct Nv2aGpuDraw {
  	const uint32_t *vertex_valid;
  	const float (*vertex_constants)[4];
  	uint32_t vertex_start, fixed_transform, flat_shading;
@@ -43275,7 +43689,7 @@ index b8d804a..70a66d2 100644
  	const uint32_t *indices;
  	uint32_t index_count;
  	uint32_t topology, point_size;
-@@ -111,11 +211,50 @@ typedef struct Nv2aGpuDraw {
+@@ -111,11 +216,50 @@ typedef struct Nv2aGpuDraw {
  	float light_infinite_direction[8][4];
  	float light_infinite_half_vector[8][4];
  	float light_spot_direction[8][4];    /* xyz = direction, w = spot cone parameter */
@@ -46861,7 +47275,7 @@ index 0000000..5aa75f1
 +HRESULT nv2a_native_blob(size_t size, ID3DBlob **blob);
 +#define D3DCreateBlob nv2a_native_blob
 diff --git a/src/kernel/nv2a_gpu_shader.h b/src/kernel/nv2a_gpu_shader.h
-index e27083f..94906e0 100644
+index e27083f..b04bb91 100644
 --- a/src/kernel/nv2a_gpu_shader.h
 +++ b/src/kernel/nv2a_gpu_shader.h
 @@ -30,7 +30,17 @@ cbuffer State : register(b0) {
@@ -46882,7 +47296,7 @@ index e27083f..94906e0 100644
  #ifndef NV_WINDOW_CLIP_MODE
  #define NV_WINDOW_CLIP_MODE windowClipControl.x
  #endif
-@@ -55,9 +65,46 @@ static const uint4 compiledTextureSigns=NV_TEXTURE_SIGNS;
+@@ -55,9 +65,72 @@ static const uint4 compiledTextureSigns=NV_TEXTURE_SIGNS;
  Texture2D image0 : register(t0); Texture2D image1 : register(t1);
  Texture2D image2 : register(t2); Texture2D image3 : register(t3);
  TextureCube cube0 : register(t4); TextureCube cube1 : register(t5);
@@ -46890,7 +47304,12 @@ index e27083f..94906e0 100644
 +TextureCube cube2 : register(t6);
  Texture3D volume0 : register(t8); Texture3D volume1 : register(t9);
 -Texture3D volume2 : register(t10); Texture3D volume3 : register(t11);
++#ifdef NV_WATER
++#define volume2 volume1
++#define volume3 volume1
++#else
 +Texture3D volume2 : register(t10);
++#endif
 +/* See-through fade (nv2a_gpu_host_marker, nv2a_gpu.cpp). NV_SEE_THROUGH
 +   1 and 2: the draw (a see-through surface -- water, mist) records its pixels'
 +   distance where it shows, by its alpha or its colour; 3 and 4: the draw (a
@@ -46919,19 +47338,40 @@ index e27083f..94906e0 100644
 +Texture2D<float4> seeThroughTint : register(t6);
 +#define cube3 cube1
 +#define cube2 cube1
++#elif defined(NV_WATER)
++#define cube3 cube1
 +#else
 +TextureCube cube3 : register(t7);
 +#endif
++#ifndef NV_WATER
 +Texture3D volume3 : register(t11);
 +/* The shadow limit (shadow_limit_map, nv2a_gpu.cpp): how deep, from the
 +   light, the shadow of what is at a place in the shadow map goes -- to the
 +   first of the level's surfaces beyond it, and its thickness more. */
 +Texture2D<float> shadowLimit : register(t12);
 +Texture2D<float> shadowMap : register(t13);   /* the shadow map itself, for level_shadow */
++#else
++/* The title's water, better than its own (water_surface): it has two
++   dimensional textures in stages 0 to 2 alone, so the rest are free. */
++cbuffer Water : register(b1) {
++ float4 waterScreen[3];   /* the world to the target's pixels: x*w, y*w, w */
++ float4 waterWorld[3];    /* and back, from those less waterScreen's w column */
++ float4 waterEye;         /* w: the water's clock, seconds */
++ float4 waterPart;        /* the view's first and last pixel */
++ float4 waterMore;        /* x the frame's noise; y how rough; z the target's height */
++};
++Texture2D<float4> waterScene : register(t7);    /* the picture under the water */
++Texture2D<float> waterFar : register(t11);      /* how far away that is */
++Texture2D<float4> waterWaves : register(t12);   /* slope, height, the slope's square */
++Texture2D<float> waterNearest : register(t13);  /* the nearest water */
++Texture2D<float4> waterSky : register(t10);     /* the far world all round, as last seen */
++#define shadowLimit waterNearest
++#define shadowMap waterNearest
++#endif
  SamplerState sampler0 : register(s0); SamplerState sampler1 : register(s1);
  SamplerState sampler2 : register(s2); SamplerState sampler3 : register(s3);
  struct Vertex {
-@@ -74,6 +121,14 @@ struct Pixel {
+@@ -74,6 +147,14 @@ struct Pixel {
   noperspective float depthZ:TEXCOORD5;
   float fog:TEXCOORD6;
   nointerpolation float depthSlope:TEXCOORD7;
@@ -46946,7 +47386,7 @@ index e27083f..94906e0 100644
  };
  float fog_factor(float distance) {
   if(textureControl.z==0)return 1;
-@@ -93,6 +148,74 @@ float4 guest_multiply(float4 left,float4 right) {
+@@ -93,6 +174,74 @@ float4 guest_multiply(float4 left,float4 right) {
   return float4(left.x==0||right.x==0?0:left.x*right.x,left.y==0||right.y==0?0:left.y*right.y,
                 left.z==0||right.z==0?0:left.z*right.z,left.w==0||right.w==0?0:left.w*right.w);
  }
@@ -47021,7 +47461,7 @@ index e27083f..94906e0 100644
  float guest_clip_w(float value) {
   if(!isfinite(value))return value;
   float magnitude=clamp(abs(value),5.421010862427522e-20,1.8446744073709552e19);
-@@ -106,6 +229,37 @@ float4 fixed_matrix(float4 value,uint firstRow) {
+@@ -106,6 +255,37 @@ float4 fixed_matrix(float4 value,uint firstRow) {
   }
   return result;
  }
@@ -47059,7 +47499,7 @@ index e27083f..94906e0 100644
  void fixed_eye_transform(Vertex input,out float4 position,out float3 normal) {
   uint mode=lightControl.z;
   uint count=mode==0?1:(mode+3)/2;
-@@ -136,10 +290,16 @@ float4 fixed_texcoord(float4 coordinate,uint stage,float4 objectPosition,float4
+@@ -136,10 +316,16 @@ float4 fixed_texcoord(float4 coordinate,uint stage,float4 objectPosition,float4
  #ifndef NV_FIXED_TRANSFORM
  #define NV_FIXED_TRANSFORM misc.z
  #endif
@@ -47077,7 +47517,7 @@ index e27083f..94906e0 100644
    float4 eyeSpacePosition;
    float3 eyeSpaceNormal;
    fixed_eye_transform(input,eyeSpacePosition,eyeSpaceNormal);
-@@ -221,6 +381,7 @@ Pixel vs_main(Vertex input) {
+@@ -221,6 +407,7 @@ Pixel vs_main(Vertex input) {
    transformed.xyz/=transformed.w;
    transformed.xy+=vertexConstants[59].xy;
    input.position=transformed;
@@ -47085,7 +47525,7 @@ index e27083f..94906e0 100644
   }
   input.position.w=guest_clip_w(input.position.w);
   output.position=float4((2*input.position.x/viewport.x-1)*input.position.w,
-@@ -230,10 +391,17 @@ Pixel vs_main(Vertex input) {
+@@ -230,10 +417,17 @@ Pixel vs_main(Vertex input) {
   output.tex0=input.tex0; output.tex1=input.tex1; output.tex2=input.tex2; output.tex3=input.tex3;
   output.depthW=input.position.w;
   output.depthZ=input.position.z;
@@ -47103,7 +47543,7 @@ index e27083f..94906e0 100644
  )HLSL" R"HLSL(
  [maxvertexcount(3)]
  void gs_main(triangle Pixel vertices[3],inout TriangleStream<Pixel> stream) {
-@@ -254,8 +422,41 @@ void gs_main(triangle Pixel vertices[3],inout TriangleStream<Pixel> stream) {
+@@ -254,8 +448,41 @@ void gs_main(triangle Pixel vertices[3],inout TriangleStream<Pixel> stream) {
    if(plane.z!=0)slope=max(abs(plane.x),abs(plane.y))/abs(plane.z);
    if(!isfinite(slope))slope=0;
   }
@@ -47145,7 +47585,7 @@ index e27083f..94906e0 100644
    result.depthSlope=slope;
    if(misc.w!=0) {result.diffuse=vertices[2].diffuse;result.specular=vertices[2].specular;}
    stream.Append(result);
-@@ -322,7 +523,47 @@ bool compare_alpha(uint function,uint incoming,uint reference) {
+@@ -322,7 +549,47 @@ bool compare_alpha(uint function,uint incoming,uint reference) {
   case 0x206:return incoming>=reference; default:return true;
   }
  }
@@ -47194,7 +47634,7 @@ index e27083f..94906e0 100644
  void window_clip_pixel(float2 position) {
   if(NV_WINDOW_CLIP_MODE!=0) {
    float2 coordinate=position-0.5;
-@@ -336,30 +577,115 @@ void window_clip_pixel(float2 position) {
+@@ -336,30 +603,115 @@ void window_clip_pixel(float2 position) {
   }
  }
  PixelOutput finish_pixel(float4 color,Pixel input,bool frontFacing) {
@@ -47320,7 +47760,7 @@ index e27083f..94906e0 100644
  #endif
   return output;
  }
-@@ -400,13 +726,134 @@ float4 texture_color_sign(float4 color,uint mask) {
+@@ -400,13 +752,298 @@ float4 texture_color_sign(float4 color,uint mask) {
   if(mask&1)color.a=2*color.a-1;
   return color;
  }
@@ -47438,6 +47878,170 @@ index e27083f..94906e0 100644
 + return lerp(1,lerp(lerp(lit.x,lit.y,blend.x),lerp(lit.z,lit.w,blend.x),blend.y),grazing);
 +}
 +#endif
++)HLSL" R"HLSL(
++#ifdef NV_WATER
++/* The title's water, better than its own (nv2a_gpu_set_water; water_scene in
++   nv2a_gpu.cpp). 1: its own colours, clear where shallow and soft at the
++   shore, with the sky on it. 2: what is under it bent by the waves and
++   dimmed by its depth, and the world mirrored in it. */
++float3 water_to_screen(float3 at,float one) {
++ float4 p=float4(at,one);
++ return float3(dot(waterScreen[0],p),dot(waterScreen[1],p),dot(waterScreen[2],p));
++}
++float water_far(float2 pixel) {
++ return waterFar.Load(int3(clamp(pixel,waterPart.xy,waterPart.zw),0));
++}
++float3 water_scene_at(float2 pixel) {
++ float2 size; waterScene.GetDimensions(size.x,size.y);
++ float2 from=clamp(pixel,waterPart.xy+0.5,waterPart.zw+0.5)-0.5,part=frac(from);
++ int3 at=int3(from,0); int2 last=int2(waterPart.zw);
++ float3 a=waterScene.Load(at).rgb,b=waterScene.Load(int3(min(at.x+1,last.x),at.y,0)).rgb;
++ float3 c=waterScene.Load(int3(at.x,min(at.y+1,last.y),0)).rgb,d=waterScene.Load(int3(min(at.xy+1,last),0)).rgb;
++ return lerp(lerp(a,b,part.x),lerp(c,d,part.x),part.y);
++}
++/* The far world that way (the upper half of the sphere, folded flat), or
++   `otherwise` where nobody has looked yet. */
++float3 water_sky(float3 way,float3 otherwise) {
++ way.y=max(way.y,0); way/=abs(way.x)+way.y+abs(way.z);
++ float2 at=float2(way.x+way.z,way.x-way.z)*0.5+0.5;
++ float4 seen=0;
++ float2 size; waterSky.GetDimensions(size.x,size.y);
++ float2 from=clamp(at*size,0.5,size-0.5)-0.5,part=frac(from); int2 pixel=int2(from);
++ [unroll]for(int i=0;i<4;i++) {
++  int2 step=int2(i&1,i>>1);
++  seen+=waterSky.Load(int3(min(pixel+step,int2(size)-1),0))*(step.x?part.x:1-part.x)*(step.y?part.y:1-part.y);
++ }
++ float known=saturate(seen.a*1.5);
++ return lerp(otherwise,seen.rgb/max(seen.a,1e-3),known);
++}
++/* The surface's slope from two sizes of the same waves going across each
++   other; how much of it is too fine to see here in z. */
++float3 water_slope(float2 at,float2 flow) {
++ float t=waterEye.w;
++ float2 turned=float2(at.x*0.8-at.y*0.6,at.x*0.6+at.y*0.8);
++ float4 a=waterWaves.SampleBias(sampler3,at/9.0+float2(0.031,0.019)*t-flow*t/9,0);
++ float4 b=waterWaves.SampleBias(sampler3,turned/23.0+float2(-0.011,0.017)*t,0);
++ float4 c=waterWaves.SampleBias(sampler3,turned.yx/4.1+float2(0.043,-0.057)*t,0);
++ float2 sa=a.rg*2-1,sb=b.rg*2-1,sc=c.rg*2-1;
++ sb=float2(sb.x*0.8+sb.y*0.6,-sb.x*0.6+sb.y*0.8);
++ sc=float2(sc.y*0.8+sc.x*0.6,-sc.y*0.6+sc.x*0.8);
++ float lost=saturate(a.a-dot(a.rg*2-1,a.rg*2-1))+saturate(b.a-dot(b.rg*2-1,b.rg*2-1))*0.8+saturate(c.a-dot(c.rg*2-1,c.rg*2-1))*0.2;
++ return float3(sa*0.45+sb*0.42+sc*0.16,lost);
++}
++/* What the ray from `at` meets in the picture; w: how sure. `last`: the
++   last of the picture behind it on its way, for want of anything better. */
++float4 water_mirror(float3 at,float3 way,float noise,inout float3 last) {
++ float3 from=water_to_screen(at,1),along=water_to_screen(way,0);
++ const int STEPS=28; const float REACH=90;
++ float before=0; float2 passed=-1;
++ [loop]for(int i=0;i<STEPS;i++) {
++  float part=(i+noise)/STEPS,t=REACH*part*part*part+part*0.6+0.02;
++  float3 q=from+along*t;
++  if(!(q.z>0.05))break;
++  float2 pixel=q.xy/q.z;
++  if(any(pixel<waterPart.xy)||any(pixel>waterPart.zw+1))break;
++  float there=waterFar.Load(int3(pixel,0));
++  if(q.z<=there)passed=pixel;
++  if(q.z>there) {
++   float low=before,high=t;
++   [unroll]for(int k=0;k<6;k++) {
++    float middle=(low+high)*0.5; q=from+along*middle;
++    if(q.z>water_far(q.xy/q.z))high=middle; else low=middle;
++   }
++   q=from+along*high; pixel=q.xy/q.z; there=water_far(pixel);
++   /* Past it by more than a thing's thickness: behind it, not at it. */
++   if(q.z-there<0.25+0.03*there+abs(along.z)*(high-low)*2) {
++    float2 border=min(pixel-waterPart.xy,waterPart.zw-pixel)/waterMore.z;
++    float sure=saturate(min(border.x*12,border.y*20))*saturate((REACH-high)/(REACH*0.3));
++    return float4(water_scene_at(pixel),sure);
++   }
++  }
++  before=t;
++ }
++ if(passed.x>=0)last=water_scene_at(passed);
++ return 0;
++}
++float4 water_surface(float4 game,float4 fog,Pixel input) {
++ float w=input.depthW;
++ float2 pixel=input.position.xy;
++ if(w>waterNearest.Load(int3(pixel,0))*1.002+0.02)discard;   /* another sheet of it is in front */
++ float3 off=float3(pixel*w,w)-float3(waterScreen[0].w,waterScreen[1].w,waterScreen[2].w);
++ float3 at=float3(dot(waterWorld[0].xyz,off),dot(waterWorld[1].xyz,off),dot(waterWorld[2].xyz,off));
++ float3 face=normalize(cross(ddx(at),ddy(at)));
++ if(face.y<0)face=-face;
++ if(!(face.y>0.2)||face.y>0.985)face=float3(0,1,0);
++ float3 sight=at-waterEye.xyz; float away=length(sight); sight/=max(away,1e-4);
++ bool below=sight.y>0;
++ float2 flow=face.xz/face.y*1.5;
++ float3 slope=water_slope(at.xz,flow);
++ /* Under a leaf's edge the picture's depth is the leaf's: the farthest of
++    those around is the water's own. */
++ float there=water_far(pixel);
++ [branch]if(there<w)there=max(max(water_far(pixel+float2(1,0)),water_far(pixel-float2(1,0))),max(water_far(pixel+float2(0,1)),water_far(pixel-float2(0,1))));
++ float ray=away/max(w,1e-3);                      /* along the sight, for each of w */
++ float thick=max(there-w,0)*ray,deep=thick*abs(sight.y);
++ float shore=saturate(deep/0.22); shore*=shore*(3-2*shore);
++ float rough=waterMore.y*lerp(0.35,1,saturate(deep*1.2));
++ float3 normal=normalize(face-float3(slope.x,0,slope.y)*rough);
++ float3 under=water_scene_at(pixel);
++#if NV_WATER==2
++ /* Bent by the waves: seen where the bed would be from a slope like this. */
++ float3 bed=at+sight*min(thick,6)+float3(normal.x-face.x,0,normal.z-face.z)*min(deep,2.5)*0.4;
++ float3 bent=water_to_screen(bed,1);
++ float2 moved=bent.xy/max(bent.z,1e-3);
++ float farther=water_far(moved);
++ if(bent.z>0.05 && farther>w+0.02 && all(moved>=waterPart.xy) && all(moved<=waterPart.zw+1)) {
++  under=water_scene_at(moved);
++  thick=max(farther-w,0)*ray;
++ }
++#endif
++ float facing=saturate(dot(-sight,normal));
++ /* Fine waves tilt every which way, so far water mirrors less than glass. */
++#if NV_WATER==2
++ float mirrored=0.03+0.97*pow(1-facing,4)/(1+slope.z*rough*rough*2);
++#else
++ float mirrored=0.02+0.98*pow(1-facing,5)/(1+slope.z*rough*rough*6);
++#endif
++ float3 mirror_normal=normalize(face-float3(slope.x,0,slope.y)*rough*0.55);
++ float3 way=reflect(sight,mirror_normal);
++ way.y=max(way.y,0.02); way=normalize(way);
++#if NV_WATER==1
++ float3 seen=water_sky(way,game.rgb);
++#endif
++#if NV_WATER==2
++ float3 seen=fog.rgb;
++ [branch]if(!below) {
++  float noise=waterMore.x<0?0.5:frac(52.9829189*frac(dot(pixel+5.588238*waterMore.x,float2(0.06711056,0.00583715))));
++  float3 last=game.rgb;                          /* nothing passed: the title's own */
++  float4 hit=water_mirror(at+face*0.02,way,noise,last);
++  seen=lerp(water_sky(way,last),hit.rgb,hit.a);
++ }
++ seen=lerp(fog.rgb,seen,lerp(1,fog.a,0.5));
++ /* Water takes red first; the title's own colour here is what is lost to. */
++ /* The title's picture on it, evened out: a colour, not leaves of light. */
++ float4 even=0;
++ [unroll]for(int tile=0;tile<9;tile++)even+=image0.SampleLevel(sampler0,input.tex0.xy/input.tex0.w+(float2(tile%3,tile/3)+0.5)/3,2)/9;
++ float3 body=lerp(fog.rgb,saturate(even.rgb*input.diffuse.rgb*1.05),fog.a);
++ float3 tint=body/max(max(body.r,max(body.g,body.b)),1e-3);
++ float3 left=exp(-thick*0.3*(1.25-tint*0.9))*(1-0.25*game.a);
++ float3 color=under*left+body*(1-left);
++ if(below)mirrored*=0.25;
++ color=lerp(color,seen,mirrored);
++#else
++ float clear=exp(-thick*0.45);
++ float solid=saturate(game.a*lerp(1.15,0.35,clear));
++ float3 color=lerp(under,game.rgb,solid);
++ float lit=dot(slope.xy,float2(0.6,0.8))*rough;
++ color*=1+lit*0.35;
++ if(!below)color=lerp(color,seen,mirrored*0.6);
++#endif
++ /* Where the title's own fades out (its shores), so does this. */
++ return float4(lerp(under,color,shore*smoothstep(0,0.2,game.a)),1);
++}
++#endif
++#ifdef NV_WATER_NEAREST
++float ps_water_nearest(Pixel input):SV_TARGET {return input.depthW>0?input.depthW:60000.0;}
++#endif
  PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
 +#ifdef NV_PIXEL_LIGHTING
 + pixel_lighting(input);
@@ -47455,7 +48059,7 @@ index e27083f..94906e0 100644
    float4 coordinate=coordinates[stage]; float4 value=float4(0,0,0,1);
    if(mode==4)value=coordinate;
    if(mode==9 || mode==11 || mode==12 || mode==14 || mode==17 || mode==18) {
-@@ -444,14 +891,48 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -444,14 +1081,48 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
          uint sourceSign=TEXTURE_SIGN(sourceStage);
          if(sourceSign&8)perturbation.x=registers[8+sourceStage].b;
          if(sourceSign&4)perturbation.y=registers[8+sourceStage].g;
@@ -47506,7 +48110,7 @@ index e27083f..94906e0 100644
    float2 gradientX=ddx(uv),gradientY=ddy(uv);
    if(textureFlags&4)uv.x=saturate(uv.x);
    if(textureFlags&8)uv.y=saturate(uv.y);
-@@ -471,8 +952,111 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -471,8 +1142,111 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
    default:value=cube3.Sample(sampler3,direction);break;
     }
    }
@@ -47620,7 +48224,7 @@ index e27083f..94906e0 100644
     float3 gradientX=ddx(uvw),gradientY=ddy(uvw);
     if(textureFlags&4)uvw.x=saturate(uvw.x);
     if(textureFlags&8)uvw.y=saturate(uvw.y);
-@@ -517,6 +1101,9 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -517,6 +1291,9 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
    store(registers,COMBINER_STAGES[stage].z,false,rgbAB,rgbCD,rgbSum);
    store(registers,COMBINER_STAGES[stage].w,true,alphaAB,alphaCD,alphaSum);
   }
@@ -47630,7 +48234,7 @@ index e27083f..94906e0 100644
   registers[1]=factors[16];registers[2]=factors[17];
   float4 specular=registers[5],temporary=registers[12];
   if(NV_FINAL1&0x40)specular=1-specular;
-@@ -524,12 +1111,16 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -524,12 +1301,19 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
   registers[14]=specular+temporary; if(NV_FINAL1&0x80)registers[14]=saturate(registers[14]);
   registers[15]=mapped(registers,NV_FINAL1>>24,false)*mapped(registers,NV_FINAL1>>16,false);
   registers[14].a=0;registers[15].a=0;
@@ -47643,6 +48247,9 @@ index e27083f..94906e0 100644
   float4 result=aa*mapped(registers,NV_FINAL0>>16,false)+(1-aa)*mapped(registers,NV_FINAL0>>8,false)+mapped(registers,NV_FINAL0,false);
   result.a=mapped(registers,NV_FINAL1>>8,true).x; result=saturate(result);
 + result.a*=hazeCoverage;
++#ifdef NV_WATER
++ result=water_surface(result,registers[3],input);
++#endif
   return finish_pixel(result,input,frontFacing);
  }
  )HLSL";
@@ -50578,10 +51185,10 @@ index 341bcaa..f1989b1 100644
  }
 diff --git a/src/kernel/nv2a_shader_specialize.h b/src/kernel/nv2a_shader_specialize.h
 new file mode 100644
-index 0000000..6bce35f
+index 0000000..72f7c83
 --- /dev/null
 +++ b/src/kernel/nv2a_shader_specialize.h
-@@ -0,0 +1,247 @@
+@@ -0,0 +1,250 @@
 +#pragma once
 +#include <cstdint>
 +#include <cstdlib>
@@ -50777,6 +51384,8 @@ index 0000000..6bce35f
 +        store(code, "c" + s, w[2], false);
 +        store(code, "a" + s, w[3], true);
 +    }
++    uint32_t option;
++    if (macro_value(defines, "NV_LEVEL_SHADOW", option)) code += " r12.rgb*=0.5+0.5*level_shadow(input);\n";
 +    code += " r1=factors[16];r2=factors[17];\n";
 +    code += " float4 specular=r5,temporary=r12;\n";
 +    if (final1 & 0x40) code += " specular=1-specular;\n";
@@ -50794,6 +51403,7 @@ index 0000000..6bce35f
 +        code += " result.a=" + mapped(final1 >> 8, true) + ".x; result=saturate(result);\n";
 +        code += " result.a*=hazeCoverage;\n";
 +    }
++    if (macro_value(defines, "NV_WATER", option)) code += " result=water_surface(result,r3,input);\n";
 +    code += " return finish_pixel(result,input,frontFacing);\n";
 +
 +    std::string zeros = " float4 registers[16];";
@@ -57690,7 +58300,7 @@ index 734dbc8..6329b1e 100644
          target_compile_options(d3d8_smoke PRIVATE /W3)
      endif()
 diff --git a/tests/d3d8_smoke/test_nv2a_shader.c b/tests/d3d8_smoke/test_nv2a_shader.c
-index 0650472..0e81237 100644
+index 0650472..b124b55 100644
 --- a/tests/d3d8_smoke/test_nv2a_shader.c
 +++ b/tests/d3d8_smoke/test_nv2a_shader.c
 @@ -4,19 +4,24 @@
@@ -58357,7 +58967,7 @@ index 0650472..0e81237 100644
      nv2a_gpu_invalidate();
      state.textures[0].source = (const uint8_t *)texels; state.textures[0].source_bytes = 4;
      state.textures[0].width = state.textures[0].height = 1; state.textures[0].pitch = 4; state.textures[0].decode_context = texels;
-@@ -1128,15 +1243,621 @@ static void test_gpu(void)
+@@ -1128,15 +1243,701 @@ static void test_gpu(void)
      nv2a_gpu_invalidate();
  }
  
@@ -58749,8 +59359,7 @@ index 0650472..0e81237 100644
 +}
 +
 +static void test_gpu_see_through(void)
- {
--    TestVertex *vertices = (TestVertex *)((uint8_t *)memory + 0x4000);
++{
 +    static const char *const kinds[] = {"smoke", "sparks", "smoke times its alpha", "a solid piece"};
 +    uint32_t kind;
 +    for (kind = 0; kind < 4; kind++) {
@@ -58773,11 +59382,19 @@ index 0650472..0e81237 100644
 + * the sky at the wall's edge, nor anything without the mark or the option. */
 +static uint32_t corner_color[640 * 480], corner_depth[640 * 480];
 +
-+static void corner_draw(float half, float middle)
++/* `water` (0 none) draws a sheet at that height instead, as the title does its
++ * water (test_gpu_water); a red wall for it to mirror. */
++static int corner_red_wall;
++
++static void corner_draw_part(float half, float middle, float water)
 +{
-+    static const float faces[12][3] = {
++    static const float solid[12][3] = {
 +        {-9,-1,1}, {9,-1,1}, {-9,-1,4}, {-9,-1,4}, {9,-1,1}, {9,-1,4},
 +        {-9,-1,4}, {9,-1,4}, {-9,2,4}, {-9,2,4}, {9,-1,4}, {9,2,4}};
++    static const uint32_t texel = 0x80406040;
++    const float sheet[6][3] = {{-9,water,1}, {9,water,1}, {-9,water,4}, {-9,water,4}, {9,water,1}, {9,water,4}};
++    const float (*faces)[3] = water ? sheet : solid;
++    const uint32_t count = water ? 6 : 12;
 +    uint32_t valid[136] = {15,15,15};
 +    uint32_t program[136][4] = {
 +        {0, (1u << 21) | (96u << 13) | 0x1Bu, 3u << 26, 0xF800u | (4u << 3)},   /* reads the projection, as the title's do */
@@ -58802,17 +59419,34 @@ index 0650472..0e81237 100644
 +    state.combiners.rgb_input[0] = 0x00002004; state.combiners.rgb_output[0] = 0xC00;
 +    state.combiners.alpha_input[0] = 0x00002014; state.combiners.alpha_output[0] = 0xC00;
 +    state.combiners.final_input[0] = 0x0000000C; state.combiners.final_input[1] = 0x00001C80;
-+    for (vertex = 0; vertex < 12; vertex++) {
++    if (water) {
++        state.stage_program = 0x1821;
++        for (vertex = 0; vertex < 3; vertex++) {
++            Nv2aGpuTexture *texture = &state.textures[vertex];
++            texture->source = (const uint8_t *)&texel; texture->source_bytes = 4;
++            texture->width = texture->height = 1; texture->pitch = 4; texture->linear = 1;
++            texture->format = vertex == 1 ? 0x28 : 0x12;
++            texture->decode = gpu_decode; texture->decode_context = (void *)&texel;
++        }
++        for (vertex = 0; vertex < 3; vertex++) constants[100 + vertex][vertex] = 1;
++        state.depth_mask = 0;
++        state.blend_enable = 1; state.blend_source = 0x302; state.blend_destination = 0x303; state.blend_equation = 0x8006;
++    }
++    for (vertex = 0; vertex < count; vertex++) {
 +        const float *at = faces[vertex];
 +        float *to = vertices[vertex].attributes[0];
 +        to[0] = 320 + 320 * at[0] / at[2];
 +        to[1] = middle - half * 4 / 3 * at[1] / at[2];
 +        to[2] = 16777215.0f * (1 - 0.1f / at[2]);
 +        to[3] = at[2];
-+        for (component = 0; component < 4; component++) vertices[vertex].attributes[3][component] = 200 / 255.0f;
++        for (component = 0; component < 4; component++)
++            vertices[vertex].attributes[3][component] =
++                (water ? component == 3 ? 128 : 100 : corner_red_wall && vertex >= 6 && component % 3 ? 40 : 200) / 255.0f;
 +    }
-+    check("corner accepted", nv2a_gpu_draw(&state, vertices, 12));
++    check("corner accepted", nv2a_gpu_draw(&state, vertices, count));
 +}
++
++static void corner_draw(float half, float middle) { corner_draw_part(half, middle, 0); }
 +
 +static uint32_t corner_at(uint32_t x, uint32_t y) { return corner_color[y * 640 + x]; }
 +
@@ -58824,7 +59458,8 @@ index 0650472..0e81237 100644
 +}
 +
 +static void test_gpu_ambient_occlusion(void)
-+{
+ {
+-    TestVertex *vertices = (TestVertex *)((uint8_t *)memory + 0x4000);
 +    const uint32_t plain = 0xC8C8C8C8, sky = 0xFF305070;
 +    uint32_t level, x, last = 200;
 +    for (level = 0; level < 5; level++) {
@@ -58866,6 +59501,61 @@ index 0650472..0e81237 100644
 +    check("the marked view's corner is darker", (corner_at(320, 157) & 255) < 190);
 +    check_color("the other view's is not", corner_at(320, 397), plain);
 +    nv2a_gpu_set_ambient_occlusion(0);
++    nv2a_gpu_invalidate();
++}
++
++/* Better water (water_scene, nv2a_gpu.cpp): a sheet over the corner's floor,
++ * drawn as the title draws its own. Off, that is all it is; realistic, the red
++ * wall is mirrored in it; a sheet behind it, though drawn after, changes
++ * nothing; and with its ripples stopped (the game paused) it keeps still. */
++static void test_gpu_water(void)
++{
++    uint32_t style, sheets, x, seen[3][2] = {{0}}, still[2][16];
++    corner_red_wall = 1;
++    for (style = 0; style < 4; style++) {
++        nv2a_gpu_set_water((int)(style % 3));      /* and off again */
++        for (sheets = 1; sheets < 3; sheets++) {
++            int tries;
++            uint32_t wall, floor_under;
++            /* Its shaders may be made on the side: until they are, the title's own. */
++            for (tries = 0; tries < 200; tries++) {
++                nv2a_gpu_flip(corner_color, sizeof corner_color, 0, 640 * 4);
++                corner_clear();
++                corner_draw(240, 240);
++                corner_draw_part(240, 240, -0.6f);
++                if (sheets == 2 && style % 3) corner_draw_part(240, 240, -0.8f);
++                nv2a_gpu_sync();
++                if (style % 3 != 2 ? tries >= 25 : tries >= 25 && ((corner_at(320, 330) >> 16) & 255) > (corner_at(320, 330) & 255) + 15) break;
++                Sleep(20);
++            }
++            wall = corner_at(320, 150); floor_under = corner_at(320, 330);
++            if (style < 3) seen[style][sheets - 1] = floor_under;
++            for (x = 0; x < 16; x++) still[sheets - 1][x] = corner_at(60 + x * 34, 330 + x * 6);
++            printf("water %u, %u sheet(s): %08X on the floor, wall %08X\n", style, sheets, floor_under, wall);
++            check_color("water: the wall above it as it was", wall, 0xC8C82828);
++            if (style % 3 == 0) check_color_near("water off: blended as the title does", floor_under & 0xFFFFFF, 0x969696);
++        }
++        if (style % 3) {
++            int same = 1;
++            for (x = 0; x < 16; x++) if (still[0][x] != still[1][x]) same = 0;
++            check("water: a sheet behind changes nothing, nor does time stopped", same);
++        }
++    }
++    check("enhanced water is not the title's", seen[1][0] != seen[0][0]);
++    check("nor does it mirror the wall", ((seen[1][0] >> 16) & 255) < (seen[1][0] & 255) + 8);
++    check("realistic water does", ((seen[2][0] >> 16) & 255) > (seen[2][0] & 255) + 15);
++    /* Two views, one over the other (split screen): each mirrors its own. */
++    nv2a_gpu_set_water(2);
++    nv2a_gpu_flip(corner_color, sizeof corner_color, 0, 640 * 4);
++    corner_clear();
++    corner_draw(120, 360); corner_draw_part(120, 360, -0.6f);
++    corner_draw(120, 120); corner_draw_part(120, 120, -0.6f);
++    nv2a_gpu_sync();
++    printf("water, split screen: %08X above, %08X below\n", corner_at(320, 165), corner_at(320, 405));
++    check("both views' water mirrors the wall", ((corner_at(320, 165) >> 16) & 255) > (corner_at(320, 165) & 255) + 15 &&
++          ((corner_at(320, 405) >> 16) & 255) > (corner_at(320, 405) & 255) + 15);
++    nv2a_gpu_set_water(0);
++    corner_red_wall = 0;
 +    nv2a_gpu_invalidate();
 +}
 +
@@ -58982,7 +59672,7 @@ index 0650472..0e81237 100644
      check("DMA rejects overflowing address",
            xbox_DmaPhysicalPointer(UINT64_MAX, 4) == NULL);
      check("register aperture resolves DMA registers",
-@@ -1145,7 +1866,6 @@ int main(int argument_count, char **arguments)
+@@ -1145,7 +1946,6 @@ int main(int argument_count, char **arguments)
            xbox_Nv2aRegisterPointer(1, 4) == NULL);
      check("register aperture rejects out-of-bounds span",
            xbox_Nv2aRegisterPointer(sizeof nv2a_registers - 4, 8) == NULL);
@@ -58990,7 +59680,7 @@ index 0650472..0e81237 100644
      if (getenv("NV2A_GPU_DEPTH_ONLY")) {
          _putenv_s("RECOMP_GPU_EXPERIMENTAL_DEPTH", "1");
          check("minimal D3D11 device", nv2a_gpu_available());
-@@ -1153,31 +1873,30 @@ int main(int argument_count, char **arguments)
+@@ -1153,31 +1953,31 @@ int main(int argument_count, char **arguments)
          printf("nv2a_shader_depth: %s\n", failures ? "FAILED" : "ALL PASS");
          return failures ? 1 : 0;
      }
@@ -59025,6 +59715,7 @@ index 0650472..0e81237 100644
 +    test_gpu_shadow_level(1005, 251);
 +    test_gpu_see_through();
 +    test_gpu_ambient_occlusion();
++    test_gpu_water();
 +    test_gpu_texture_files();
      _putenv_s("RECOMP_FB_DUMP", "");
      _putenv_s("RECOMP_TEX_DUMP", "");
@@ -59042,7 +59733,7 @@ index 0650472..0e81237 100644
      method(0x1D90, 0xFF000000);
      method(0x1D8C, 0xFFFFFF00);
      method(0x1D94, 0xF3);
-@@ -1206,13 +1925,13 @@ int main(int argument_count, char **arguments)
+@@ -1206,13 +2006,13 @@ int main(int argument_count, char **arguments)
      method(0x0288, 0x0000000C);
      method(0x028C, 0x00001C80);
      draw(5, 3);
@@ -59059,7 +59750,7 @@ index 0650472..0e81237 100644
      method(0x1E70, 1);
      method(0x0AC0, 0x08040000);
      method(0x030C, 1);
-@@ -1226,7 +1945,7 @@ int main(int argument_count, char **arguments)
+@@ -1226,7 +2026,7 @@ int main(int argument_count, char **arguments)
          vertices[index].diffuse[0] = 1;
      }
      draw(5, 3);
@@ -59068,7 +59759,7 @@ index 0650472..0e81237 100644
      method(0x0300, 1);
      method(0x033C, 0x0204);
      method(0x0340, 128);
-@@ -1236,7 +1955,7 @@ int main(int argument_count, char **arguments)
+@@ -1236,7 +2036,7 @@ int main(int argument_count, char **arguments)
      }
      draw(5, 3);
      check("alpha discard preserves depth", (memory[0x2000 / 4 + 3 * 8 + 3] >> 8) == 100);
@@ -59077,7 +59768,7 @@ index 0650472..0e81237 100644
      method(0x0300, 0);
      method(0x030C, 0);
      method(0x1D94, 0xF0);
-@@ -1252,12 +1971,15 @@ int main(int argument_count, char **arguments)
+@@ -1252,12 +2052,15 @@ int main(int argument_count, char **arguments)
      vertices[2].position[0] = 8;
      vertices[3].position[1] = 8;
      draw(8, 4);
@@ -59096,7 +59787,7 @@ index 0650472..0e81237 100644
      vertices[1].position[3] = 1;
      method(0x0304, 0);
      method(0x1D94, 0xF0);
-@@ -1271,7 +1993,8 @@ int main(int argument_count, char **arguments)
+@@ -1271,7 +2074,8 @@ int main(int argument_count, char **arguments)
      float_method(0x0A20, 2); float_method(0x0A24, 2);
      float_method(0x0A28, 0); float_method(0x0A2C, 0);
      draw(5, 3);
@@ -59106,7 +59797,7 @@ index 0650472..0e81237 100644
      method(0x1D94, 0xF0);
      method(0x1E9C, 0);
      method(0x0B00, 0);
-@@ -1306,7 +2029,7 @@ int main(int argument_count, char **arguments)
+@@ -1306,7 +2110,7 @@ int main(int argument_count, char **arguments)
      method(0x0AC0, 0x08040000);
      memory[0x3000 / 4] = 0xFFFFFFFF;
      draw(5, 3);
@@ -59115,7 +59806,7 @@ index 0650472..0e81237 100644
      memory[0x1000 / 4 + 48] = 0x12345678;
      method(0x020C, 24u | (32u << 16));
      method(0x1D94, 0xF0);
-@@ -1314,7 +2037,7 @@ int main(int argument_count, char **arguments)
+@@ -1314,7 +2118,7 @@ int main(int argument_count, char **arguments)
      check("surface format is independent of clip-to-pitch ratio", memory[0x1000 / 4 + 3 * 6 + 3] == 0xFF204080);
      check("narrow render target preserves following memory", memory[0x1000 / 4 + 48] == 0x12345678);
      method(0x020C, 32u | (32u << 16));
@@ -59124,7 +59815,7 @@ index 0650472..0e81237 100644
          for (index = 0; index < 6; index++) memory[0x6000 / 4 + index * 32] = 0xFF804020;
          for (index = 0; index < 3; index++) {
              vertices[index].texture0[0] = 1; vertices[index].texture0[1] = vertices[index].texture0[2] = 0;
-@@ -1322,22 +2045,22 @@ int main(int argument_count, char **arguments)
+@@ -1322,22 +2126,22 @@ int main(int argument_count, char **arguments)
          method(0x1B00, 0x6000); method(0x1B04, (6u << 8) | (1u << 16) | 4u);
          method(0x1E70, 3); method(0x0AC0, 0x08200000); method(0x1D94, 0xF0);
          draw(5, 3);
@@ -59152,7 +59843,7 @@ index 0650472..0e81237 100644
          method(0x1E60, 1); method(0x0288, 0xC); method(0x028C, 0x1C80); method(0x1E70, 1);
          {
              uint32_t texels[16];
-@@ -1355,13 +2078,13 @@ int main(int argument_count, char **arguments)
+@@ -1355,13 +2159,13 @@ int main(int argument_count, char **arguments)
              method(0x0AC0, 0x0A200000); method(0x0260, 0x0000201A);
              method(0x1E70, 1u | (4u << 5) | (15u << 10)); method(0x1E78, 0); method(0x1D94, 0xF0);
              draw(5, 3);
@@ -59169,7 +59860,7 @@ index 0650472..0e81237 100644
              {
                  const uint32_t expected_dot_texels[4] = {13,9,10,6};
                  uint32_t mapping;
-@@ -1374,14 +2097,17 @@ int main(int argument_count, char **arguments)
+@@ -1374,14 +2178,17 @@ int main(int argument_count, char **arguments)
                  for (mapping = 0; mapping < 4; mapping++) {
                      method(0x1E74, mapping | (mapping << 4)); method(0x1D94, 0xF0);
                      draw(5, 3);

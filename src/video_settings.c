@@ -77,6 +77,7 @@ extern void nv2a_gpu_set_shadow_mode(int mode);
 extern void nv2a_gpu_set_shadow_indoor(int indoor);
 extern void nv2a_gpu_set_pixel_lighting(int mode);
 extern void nv2a_gpu_set_ambient_occlusion(int level);
+extern void nv2a_gpu_set_water(int style);
 extern void nv2a_gpu_allow_dlaa(int allowed);
 extern void nv2a_gpu_prepare_scene(float wide);
 extern void nv2a_gpu_set_scene_width(int screen);
@@ -95,7 +96,7 @@ enum { SET_RESOLUTION, SET_ASPECT, SET_CUTSCENES, SET_DISPLAY, SET_VSYNC, SET_FR
        SET_CONTROLLER_AIM, SET_LADDER_FREELOOK, SET_LOOK_LIMIT, SET_CLUB_HOLD, SET_KEEP_WEAPONS,
        SET_WEAPON_WHEEL, SET_FALL_DAMAGE, SET_CROSSHAIR, SET_CROSSHAIR_SIZE, SET_AUDIO_OUTPUT, SET_RESAMPLING, SET_SKIP_INTRO,
        SET_MENUS, SET_RENDERER, SET_EFFECT_ORDER, SET_SUBTITLES, SET_DIALOGUE,
-       SET_KEEP_BODIES, SET_KEEP_DECALS, SET_OCCLUSION, SET_TEXTURES, SETTING_COUNT };
+       SET_KEEP_BODIES, SET_KEEP_DECALS, SET_OCCLUSION, SET_TEXTURES, SET_WATER, SETTING_COUNT };
 /* PC Settings' rows end here; Fall damage, the crosshair, Skip intro and Menus are
  * on Game Options (add_game_rows), Audio out, Resampling, Subtitles and
  * Dialogue on Sound Options (add_audio_rows). */
@@ -215,6 +216,8 @@ static const char *const k_decal_lives[] = {"original", "1 min", "10 min"};
 /* Ambient occlusion (issue #60): not the console's, so off unless chosen
  * (nv2a_gpu_set_ambient_occlusion). */
 static const char *const k_occlusions[] = {"off", "subtle", "medium", "strong"};
+/* Water (issue #59): the console's own unless chosen (nv2a_gpu_set_water). */
+static const char *const k_waters[] = {"original", "enhanced", "realistic"};
 static const char *const k_dialogues[] = {"original", "centre"};
 #define COUNT(array) ((int)(sizeof array / sizeof *array))
 
@@ -288,6 +291,8 @@ static const VideoSetting k_settings[SETTING_COUNT] = {
     /* On Video Options, under Keep decals: the player's own textures, in
      * the textures folder (texture_pack.c, issue #61). None there, none drawn. */
     {"custom_textures", "custom textures", k_switches, COUNT(k_switches), 1},
+    /* On Video Options, under Ambient occlusion. */
+    {"water", "water", k_waters, COUNT(k_waters), 0},
 };
 
 static int s_values[SETTING_COUNT];
@@ -1058,6 +1063,9 @@ static int values_of(int setting)
 #define GAME_TEXT_RESTART (GAME_TEXT_TEXTURES + 1)   /* Video Options' note */
 #define GAME_TEXT_BLANK (GAME_TEXT_RESTART + 1)                             /* (and the note when not shown) */
 #define GAME_TEXT_WHEEL_KEY (GAME_TEXT_BLANK + 1)                           /* PC Controls' last row's label */
+/* A row's label and its first value's key are signed bytes to the game: 127 at
+ * most (a value past the first may be over it). */
+#define GAME_TEXT_WATER (GAME_TEXT_WHEEL_KEY + 1)
 
 static int in_game_text(int setting)
 {
@@ -1070,7 +1078,7 @@ static int in_game_text(int setting)
            setting == SET_SKIP_INTRO || setting == SET_MENUS || setting == SET_RENDERER ||
            setting == SET_EFFECT_ORDER || setting == SET_WEAPON_WHEEL || setting == SET_SUBTITLES ||
            setting == SET_DIALOGUE || setting == SET_KEEP_BODIES || setting == SET_KEEP_DECALS ||
-           setting == SET_OCCLUSION || setting == SET_TEXTURES;
+           setting == SET_OCCLUSION || setting == SET_TEXTURES || setting == SET_WATER;
 }
 
 static int text_label(int setting)
@@ -1105,6 +1113,7 @@ static int text_label(int setting)
     if (setting == SET_KEEP_DECALS) return GAME_TEXT_KEEP_DECALS;
     if (setting == SET_OCCLUSION) return GAME_TEXT_OCCLUSION;
     if (setting == SET_TEXTURES) return GAME_TEXT_TEXTURES;
+    if (setting == SET_WATER) return GAME_TEXT_WATER;
     for (s = 0; s < setting; s++)
         if (!in_game_text(s)) key += 1 + (values_of(s) == s ? k_settings[s].count : 0);
     return key;
@@ -1353,9 +1362,9 @@ typedef struct PageRow {
 #define VIDEO_STEP  2.1f
 #define VIDEO_SHOWN 12
 #ifdef _WIN32
-#define VIDEO_ROWS  (SET_MOUSE_LOOK + 6)
+#define VIDEO_ROWS  (SET_MOUSE_LOOK + 7)
 #else
-#define VIDEO_ROWS  (SET_MOUSE_LOOK + 5)   /* no Renderer: Vulkan alone */
+#define VIDEO_ROWS  (SET_MOUSE_LOOK + 6)   /* no Renderer: Vulkan alone */
 #endif
 /* Video Options' rows top to bottom, in groups: the screen, the picture, the
  * world and the interface (Video.hst's items are in the order they were
@@ -1363,7 +1372,7 @@ typedef struct PageRow {
 static const uint8_t k_video_order[] = {
     SET_RENDERER, SET_RESOLUTION, SET_ASPECT, SET_DISPLAY, SET_VSYNC, SET_FRAMES,
     SET_ANISOTROPY, SET_MSAA, SET_FOLIAGE_AA, SET_TAA, SET_SCENE_WIDTH,
-    SET_DRAW_DISTANCE, SET_LOD_RANGE, SET_SHADOWS, SET_LIGHTING, SET_OCCLUSION, SET_HEAT_HAZE,
+    SET_DRAW_DISTANCE, SET_LOD_RANGE, SET_SHADOWS, SET_LIGHTING, SET_OCCLUSION, SET_WATER, SET_HEAT_HAZE,
     SET_EFFECT_ORDER, SET_KEEP_BODIES, SET_KEEP_DECALS, SET_TEXTURES,
     SET_CUTSCENES, SET_ICONS,
 };
@@ -3105,7 +3114,7 @@ static int write_patch(const char *game_dir)
      * come, and a row whose keys came after higher ones (Foliage AA's 26
      * ahead of Shadows' 14) left Shadows blank. */
     {
-        int key, next, weapons = 0;
+        int key, next, weapons = 0, notes = 0;
         for (key = 0;; key = next) {
             int found = -1;
             next = 1 << 30;
@@ -3117,15 +3126,19 @@ static int write_patch(const char *game_dir)
                     add_title_text(&files[GAME_TEXT].data, GAME_TEXT_WEAPONS + s - BIND_WEAPON_FIRST, k_binds[s].label);
                 weapons = 1;
             }
+            /* And the notes' and the weapon wheel's, before Water's. */
+            if (!notes && (found < 0 || next > GAME_TEXT_RESTART)) {
+                add_text(&files[GAME_TEXT].data, GAME_TEXT_RESTART, "Restart the game to apply");
+                add_text(&files[GAME_TEXT].data, GAME_TEXT_BLANK, " ");
+                add_title_text(&files[GAME_TEXT].data, GAME_TEXT_WHEEL_KEY, k_binds[BIND_WHEEL].label);
+                notes = 1;
+            }
             if (found < 0) break;
             add_text(&files[GAME_TEXT].data, text_label(found), k_settings[found].label);
             for (i = 0; values_of(found) == found && i < k_settings[found].count; i++)
                 add_text(&files[GAME_TEXT].data, text_label(found) + 1 + i, k_settings[found].values[i]);
         }
     }
-    add_text(&files[GAME_TEXT].data, GAME_TEXT_RESTART, "Restart the game to apply");
-    add_text(&files[GAME_TEXT].data, GAME_TEXT_BLANK, " ");
-    add_title_text(&files[GAME_TEXT].data, GAME_TEXT_WHEEL_KEY, k_binds[BIND_WHEEL].label);
     for (i = 0; i < KEY_COUNT; i++) add_title_text(&files[OPTIONS_TEXT].data, TEXT_KEYS + i, k_keys[i].name);
     /* Each language's Options.txm and GameOptions.txm (their keys are
      * American's): the same entries added, in English. */
@@ -3894,6 +3907,7 @@ static void apply_setting(int setting)
     case SET_LIGHTING: nv2a_gpu_set_pixel_lighting(s_values[SET_LIGHTING]);
         break;
     case SET_OCCLUSION: nv2a_gpu_set_ambient_occlusion(s_values[SET_OCCLUSION]); break;
+    case SET_WATER: nv2a_gpu_set_water(s_values[SET_WATER]); break;
     case SET_ICONS: nv2a_gpu_set_texture_replacements(s_values[SET_ICONS]); break;
     case SET_TEXTURES: {               /* off and on again: the folder looked through afresh */
         char folder[MAX_PATH];
