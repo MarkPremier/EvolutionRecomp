@@ -5484,6 +5484,8 @@ void video_settings_start(const char *game_dir)
     apply_setting(SET_SHADOWS);   /* its map scale and exact depth (else only when changed) */
     apply_setting(SET_HEAT_HAZE); /* apply the saved haze mode before the first frame */
     apply_setting(SET_LIGHTING);
+    apply_setting(SET_OCCLUSION);
+    apply_setting(SET_WATER);
     apply_setting(SET_RESAMPLING);
     apply_setting(SET_ICONS);
     if (s_values[SET_TEXTURES]) apply_setting(SET_TEXTURES);

@@ -47,8 +47,24 @@ def generated_fixture(generated, signatures, tag, icall_body="(g_esp = (saved))"
     return integration
 
 
+def settings_applied_at_start(settings):
+    """A setting the renderer, the window or the sound is told about must also
+    be told at start-up: ambient occlusion and water were not, so the saved
+    choice did nothing until it was changed in the menu."""
+    cases = function(settings, "static void apply_setting(int setting)\n{")
+    start = function(settings, "void video_settings_start(const char *game_dir)\n{")
+    # Told another way: the environment (settings_load), or apply_* there.
+    elsewhere = {"SET_RESOLUTION", "SET_VSYNC", "SET_ASPECT", "SET_DISPLAY"}
+    told = re.findall(r"case (SET_\w+):(?:(?!case SET_|break;).)*?\b(?:nv2a_gpu_set|xbox_|mcpx_|texture_pack_use)", cases, re.S)
+    missing = [name for name in told if name not in elsewhere and f"apply_setting({name})" not in start]
+    if len(told) < 14 or missing:
+        raise SystemExit(f"FAIL: settings not applied at start-up: {missing} (of {len(told)})")
+    print("PASS: every setting told to the renderer, window or sound is applied at start-up")
+
+
 def game_functions(root, output):
     settings = (root / "src/video_settings.c").read_text(encoding="utf-8")
+    settings_applied_at_start(settings)
     bridge = (root / "src/dlss_bridge.cpp").read_text(encoding="utf-8")
     (output / "dlss_bridge_under_test.inc").write_text(
         bridge[bridge.index("/* This application's NGX project id"):], encoding="utf-8")

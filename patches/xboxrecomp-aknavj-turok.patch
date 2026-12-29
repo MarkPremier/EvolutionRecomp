@@ -47477,7 +47477,7 @@ index 0000000..5aa75f1
 +HRESULT nv2a_native_blob(size_t size, ID3DBlob **blob);
 +#define D3DCreateBlob nv2a_native_blob
 diff --git a/src/kernel/nv2a_gpu_shader.h b/src/kernel/nv2a_gpu_shader.h
-index e27083f..342df0c 100644
+index e27083f..049cb88 100644
 --- a/src/kernel/nv2a_gpu_shader.h
 +++ b/src/kernel/nv2a_gpu_shader.h
 @@ -30,7 +30,22 @@ cbuffer State : register(b0) {
@@ -47972,7 +47972,7 @@ index e27083f..342df0c 100644
  #endif
   return output;
  }
-@@ -400,13 +762,346 @@ float4 texture_color_sign(float4 color,uint mask) {
+@@ -400,13 +762,389 @@ float4 texture_color_sign(float4 color,uint mask) {
   if(mask&1)color.a=2*color.a-1;
   return color;
  }
@@ -48221,6 +48221,43 @@ index e27083f..342df0c 100644
 + if(passed.x>=0)last=water_scene_at(passed);
 + return 0;
 +}
++/* The surface from under it. What is above shows through only within a cone
++   overhead (from water, light at a lower angle than some 41 degrees does not get
++   out), bent outwards; round that the surface is a mirror of the water below.
++   `between`: how far it is from the surface to what is behind it. */
++float3 water_from_below(float4 game,float3 body,float3 at,float3 sight,float3 normal,float between,float blur,float noise) {
++ float2 pixel; float3 seen,q;
++ float along=saturate(dot(sight,normal));
++#if NV_WATER==2
++ float mirrored=0;
++ [unroll]for(int i=0;i<3;i++) {     /* evened out where the waves are too fine to see */
++  float c=saturate(along+(i-1)*blur),k=1-1.777*(1-c*c),out_=sqrt(max(k,0));
++  float s=(1.333*c-out_)/(1.333*c+out_),p=(1.333*out_-c)/(1.333*out_+c);
++  mirrored+=k>0?(s*s+p*p)/6:1.0/3;
++ }
++ float leaves=sqrt(max(1-1.777*(1-along*along),0));
++ float3 way=normalize(1.333*sight+(leaves-1.333*along)*normal);
++ way.y=max(way.y,0.03); way=normalize(way);
++#else
++ float mirrored=0.75*pow(1-along,3);
++ float3 way=sight+float3(normal.x,0,normal.z)*1.3; way.y=max(way.y,0.02); way=normalize(way);
++#endif
++ q=water_to_screen(at+way*clamp(between,0.5,80),1); pixel=q.xy/max(q.z,1e-3);
++ float3 straight=water_to_screen(at,1);
++ bool shown=q.z>0.05 && all(pixel>=waterPart.xy) && all(pixel<=waterPart.zw+1) && water_far(pixel)>straight.z;
++ float3 behind=water_scene_at(straight.xy/straight.z);
++ float2 border=min(pixel-waterPart.xy,waterPart.zw-pixel)/waterMore.z;
++ seen=water_sky(way,behind);
++ [branch]if(shown)seen=lerp(seen,water_scene_at(pixel),saturate(min(border.x,border.y)*12));
++#if NV_WATER==2
++ float3 down=reflect(sight,-normal); down.y=min(down.y,-0.03); down=normalize(down);
++ float3 last=body; float4 hit=water_mirror(at-float3(0,0.02,0),down,noise,last);
++ float3 mirror=lerp(lerp(body,last,0.5),hit.rgb,hit.a*0.8);
++ return lerp(seen*lerp(1,body/max(max(body.r,max(body.g,body.b)),1e-3),0.35),mirror,mirrored);
++#else
++ return lerp(seen,game.rgb,saturate(game.a*0.55+mirrored));
++#endif
++}
 +float4 water_surface(float4 game,float4 fog,Pixel input) {
 + float w=input.depthW;
 + float2 pixel=input.position.xy;
@@ -48231,7 +48268,7 @@ index e27083f..342df0c 100644
 + if(face.y<0)face=-face;
 + if(!(face.y>0.2)||face.y>0.985)face=float3(0,1,0);
 + float3 sight=at-waterEye.xyz; float away=length(sight); sight/=max(away,1e-4);
-+ bool below=sight.y>0;
++ bool below=dot(sight,face)>0;
 + float2 flow=face.xz/face.y*1.5;
 + float3 slope=water_slope(at.xz,flow);
 + /* Under a leaf's edge the picture's depth is the leaf's: the farthest of
@@ -48244,6 +48281,20 @@ index e27083f..342df0c 100644
 + float rough=waterMore.y*lerp(0.35,1,saturate(deep*1.2));
 + float3 normal=normalize(face-float3(slope.x,0,slope.y)*rough);
 + float3 under=water_scene_at(pixel);
++#if NV_WATER==2
++ /* The title's picture on it, evened out: a colour, not leaves of light. */
++ float4 even=0;
++ [unroll]for(int tile=0;tile<9;tile++)even+=image0.SampleLevel(sampler0,input.tex0.xy/input.tex0.w+(float2(tile%3,tile/3)+0.5)/3,2)/9;
++ float3 body=lerp(fog.rgb,saturate(even.rgb*input.diffuse.rgb*1.05),fog.a);
++ float noise=waterMore.x<0?0.5:frac(52.9829189*frac(dot(pixel+5.588238*waterMore.x,float2(0.06711056,0.00583715))));
++#else
++ float3 body=game.rgb; float noise=0;
++#endif
++ [branch]if(below) {
++  float3 above=water_from_below(game,body,at,sight,normal,thick,sqrt(slope.z)*rough*0.5,noise);
++  above*=max(1+dot(slope.xy,float2(0.6,0.8))*rough*(NV_WATER==1?1.1:0.5),0);   /* light through the waves */
++  return float4(lerp(under,above,smoothstep(0,0.2,game.a)),1);
++ }
 +#if NV_WATER==2
 + /* Bent by the waves: seen where the bed would be from a slope like this. */
 + float3 bed=at+sight*min(thick,6)+float3(normal.x-face.x,0,normal.z-face.z)*min(deep,2.5)*0.4;
@@ -48270,22 +48321,14 @@ index e27083f..342df0c 100644
 +#endif
 +#if NV_WATER==2
 + float3 seen=fog.rgb;
-+ [branch]if(!below) {
-+  float noise=waterMore.x<0?0.5:frac(52.9829189*frac(dot(pixel+5.588238*waterMore.x,float2(0.06711056,0.00583715))));
-+  float3 last=game.rgb;                          /* nothing passed: the title's own */
-+  float4 hit=water_mirror(at+face*0.02,way,noise,last);
-+  seen=lerp(water_sky(way,last),hit.rgb,hit.a);
-+ }
++ float3 last=game.rgb;                           /* nothing passed: the title's own */
++ float4 hit=water_mirror(at+face*0.02,way,noise,last);
++ seen=lerp(water_sky(way,last),hit.rgb,hit.a);
 + seen=lerp(fog.rgb,seen,lerp(1,fog.a,0.5));
 + /* Water takes red first; the title's own colour here is what is lost to. */
-+ /* The title's picture on it, evened out: a colour, not leaves of light. */
-+ float4 even=0;
-+ [unroll]for(int tile=0;tile<9;tile++)even+=image0.SampleLevel(sampler0,input.tex0.xy/input.tex0.w+(float2(tile%3,tile/3)+0.5)/3,2)/9;
-+ float3 body=lerp(fog.rgb,saturate(even.rgb*input.diffuse.rgb*1.05),fog.a);
 + float3 tint=body/max(max(body.r,max(body.g,body.b)),1e-3);
 + float3 left=exp(-thick*0.3*(1.25-tint*0.9))*(1-0.25*game.a);
 + float3 color=under*left+body*(1-left);
-+ if(below)mirrored*=0.25;
 + color=lerp(color,seen,mirrored);
 +#else
 + float clear=exp(-thick*0.45);
@@ -48293,7 +48336,7 @@ index e27083f..342df0c 100644
 + float3 color=lerp(under,game.rgb,solid);
 + float lit=dot(slope.xy,float2(0.6,0.8))*rough;
 + color*=1+lit*0.35;
-+ if(!below)color=lerp(color,seen,mirrored*0.6);
++ color=lerp(color,seen,mirrored*0.6);
 +#endif
 + /* Where the title's own fades out (its shores), so does this. */
 + return float4(lerp(under,color,shore*smoothstep(0,0.2,game.a)),1);
@@ -48319,7 +48362,7 @@ index e27083f..342df0c 100644
    float4 coordinate=coordinates[stage]; float4 value=float4(0,0,0,1);
    if(mode==4)value=coordinate;
    if(mode==9 || mode==11 || mode==12 || mode==14 || mode==17 || mode==18) {
-@@ -444,14 +1139,48 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -444,14 +1182,48 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
          uint sourceSign=TEXTURE_SIGN(sourceStage);
          if(sourceSign&8)perturbation.x=registers[8+sourceStage].b;
          if(sourceSign&4)perturbation.y=registers[8+sourceStage].g;
@@ -48370,7 +48413,7 @@ index e27083f..342df0c 100644
    float2 gradientX=ddx(uv),gradientY=ddy(uv);
    if(textureFlags&4)uv.x=saturate(uv.x);
    if(textureFlags&8)uv.y=saturate(uv.y);
-@@ -471,8 +1200,119 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -471,8 +1243,119 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
    default:value=cube3.Sample(sampler3,direction);break;
     }
    }
@@ -48492,7 +48535,7 @@ index e27083f..342df0c 100644
     float3 gradientX=ddx(uvw),gradientY=ddy(uvw);
     if(textureFlags&4)uvw.x=saturate(uvw.x);
     if(textureFlags&8)uvw.y=saturate(uvw.y);
-@@ -517,6 +1357,9 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -517,6 +1400,9 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
    store(registers,COMBINER_STAGES[stage].z,false,rgbAB,rgbCD,rgbSum);
    store(registers,COMBINER_STAGES[stage].w,true,alphaAB,alphaCD,alphaSum);
   }
@@ -48502,7 +48545,7 @@ index e27083f..342df0c 100644
   registers[1]=factors[16];registers[2]=factors[17];
   float4 specular=registers[5],temporary=registers[12];
   if(NV_FINAL1&0x40)specular=1-specular;
-@@ -524,12 +1367,19 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -524,12 +1410,19 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
   registers[14]=specular+temporary; if(NV_FINAL1&0x80)registers[14]=saturate(registers[14]);
   registers[15]=mapped(registers,NV_FINAL1>>24,false)*mapped(registers,NV_FINAL1>>16,false);
   registers[14].a=0;registers[15].a=0;
@@ -58569,7 +58612,7 @@ index 734dbc8..90b40b2 100644
          target_compile_options(d3d8_smoke PRIVATE /W3)
      endif()
 diff --git a/tests/d3d8_smoke/test_nv2a_shader.c b/tests/d3d8_smoke/test_nv2a_shader.c
-index 0650472..f40b00d 100644
+index 0650472..10e0d89 100644
 --- a/tests/d3d8_smoke/test_nv2a_shader.c
 +++ b/tests/d3d8_smoke/test_nv2a_shader.c
 @@ -4,19 +4,26 @@
@@ -59238,7 +59281,7 @@ index 0650472..f40b00d 100644
      nv2a_gpu_invalidate();
      state.textures[0].source = (const uint8_t *)texels; state.textures[0].source_bytes = 4;
      state.textures[0].width = state.textures[0].height = 1; state.textures[0].pitch = 4; state.textures[0].decode_context = texels;
-@@ -1128,15 +1245,762 @@ static void test_gpu(void)
+@@ -1128,15 +1245,780 @@ static void test_gpu(void)
      nv2a_gpu_invalidate();
  }
  
@@ -59395,8 +59438,7 @@ index 0650472..f40b00d 100644
 + * two corners are turned from the light where asked: the title's programs
 + * give those a place in the map of 0, 0, 0, 0. */
 +static uint32_t shadow_face(uint8_t *map, const float from[3], const float at[3], float share, int turned, int placed)
- {
--    TestVertex *vertices = (TestVertex *)((uint8_t *)memory + 0x4000);
++{
 +    static uint32_t color[64], depth[64];
 +    const float view[3][3] = {{4, 0.5f, 0.3f}, {0.2f, 1.0f, 4}, {0.1f, -1.0f, 0.05f}}, middle[3] = {-2.5f, 2.5f, 20};
 +    /* A placed thing's place in the world: turned a quarter, half as large
@@ -59886,6 +59928,24 @@ index 0650472..f40b00d 100644
 +    printf("water, split screen: %08X above, %08X below\n", corner_at(320, 165), corner_at(320, 405));
 +    check("both views' water mirrors the wall", ((corner_at(320, 165) >> 16) & 255) > (corner_at(320, 165) & 255) + 15 &&
 +          ((corner_at(320, 405) >> 16) & 255) > (corner_at(320, 405) & 255) + 15);
++    /* From under it: enhanced, the sky and the wall show through; realistic, at so
++     * low an angle nothing does, and what is mirrored overhead is the floor,
++     * further off the foot of the wall. */
++    for (style = 1; style < 3; style++) {
++        nv2a_gpu_set_water((int)style);
++        nv2a_gpu_flip(corner_color, sizeof corner_color, 0, 640 * 4);
++        corner_clear();
++        corner_draw(240, 240);
++        corner_draw_part(240, 240, 0.6f);
++        nv2a_gpu_sync();
++        seen[style][0] = corner_at(320, 58); seen[style][1] = corner_at(320, 170);
++        printf("water %u, from below: %08X overhead, %08X further off, wall %08X\n", style, seen[style][0], seen[style][1], corner_at(320, 230));
++        check_color("water from below: the wall under it as it was", corner_at(320, 230), 0xC8C82828);
++    }
++    check("enhanced, from below: the sky shows through", (seen[1][0] & 255) > ((seen[1][0] >> 16) & 255) + 20);
++    check("and the wall further off", ((seen[1][1] >> 16) & 255) > (seen[1][1] & 255) + 30);
++    check("realistic: the floor is mirrored overhead", abs((int)((seen[2][0] >> 16) & 255) - (int)(seen[2][0] & 255)) < 15 && (seen[2][0] & 255) > 130);
++    check("realistic: the wall's foot further off", ((seen[2][1] >> 16) & 255) > (seen[2][1] & 255) + 30);
 +    nv2a_gpu_set_water(0);
 +    corner_red_wall = 0;
 +    nv2a_gpu_invalidate();
@@ -59895,7 +59955,8 @@ index 0650472..f40b00d 100644
 + * their own size and levels, for as long as the texture's bytes are those the
 + * file is for. */
 +static void put_dds(const char *path)
-+{
+ {
+-    TestVertex *vertices = (TestVertex *)((uint8_t *)memory + 0x4000);
 +    /* 32-bit, 16x16 and four levels: green, blue, white and red. */
 +    static const uint32_t colors[4] = {0xFF00FF00, 0xFF0000FF, 0xFFFFFFFF, 0xFFFF0000};
 +    uint32_t header[32] = {0}, level, index;
@@ -60004,7 +60065,7 @@ index 0650472..f40b00d 100644
      check("DMA rejects overflowing address",
            xbox_DmaPhysicalPointer(UINT64_MAX, 4) == NULL);
      check("register aperture resolves DMA registers",
-@@ -1145,7 +2009,6 @@ int main(int argument_count, char **arguments)
+@@ -1145,7 +2027,6 @@ int main(int argument_count, char **arguments)
            xbox_Nv2aRegisterPointer(1, 4) == NULL);
      check("register aperture rejects out-of-bounds span",
            xbox_Nv2aRegisterPointer(sizeof nv2a_registers - 4, 8) == NULL);
@@ -60012,7 +60073,7 @@ index 0650472..f40b00d 100644
      if (getenv("NV2A_GPU_DEPTH_ONLY")) {
          _putenv_s("RECOMP_GPU_EXPERIMENTAL_DEPTH", "1");
          check("minimal D3D11 device", nv2a_gpu_available());
-@@ -1153,31 +2016,32 @@ int main(int argument_count, char **arguments)
+@@ -1153,31 +2034,32 @@ int main(int argument_count, char **arguments)
          printf("nv2a_shader_depth: %s\n", failures ? "FAILED" : "ALL PASS");
          return failures ? 1 : 0;
      }
@@ -60066,7 +60127,7 @@ index 0650472..f40b00d 100644
      method(0x1D90, 0xFF000000);
      method(0x1D8C, 0xFFFFFF00);
      method(0x1D94, 0xF3);
-@@ -1206,13 +2070,13 @@ int main(int argument_count, char **arguments)
+@@ -1206,13 +2088,13 @@ int main(int argument_count, char **arguments)
      method(0x0288, 0x0000000C);
      method(0x028C, 0x00001C80);
      draw(5, 3);
@@ -60083,7 +60144,7 @@ index 0650472..f40b00d 100644
      method(0x1E70, 1);
      method(0x0AC0, 0x08040000);
      method(0x030C, 1);
-@@ -1226,7 +2090,7 @@ int main(int argument_count, char **arguments)
+@@ -1226,7 +2108,7 @@ int main(int argument_count, char **arguments)
          vertices[index].diffuse[0] = 1;
      }
      draw(5, 3);
@@ -60092,7 +60153,7 @@ index 0650472..f40b00d 100644
      method(0x0300, 1);
      method(0x033C, 0x0204);
      method(0x0340, 128);
-@@ -1236,7 +2100,7 @@ int main(int argument_count, char **arguments)
+@@ -1236,7 +2118,7 @@ int main(int argument_count, char **arguments)
      }
      draw(5, 3);
      check("alpha discard preserves depth", (memory[0x2000 / 4 + 3 * 8 + 3] >> 8) == 100);
@@ -60101,7 +60162,7 @@ index 0650472..f40b00d 100644
      method(0x0300, 0);
      method(0x030C, 0);
      method(0x1D94, 0xF0);
-@@ -1252,12 +2116,15 @@ int main(int argument_count, char **arguments)
+@@ -1252,12 +2134,15 @@ int main(int argument_count, char **arguments)
      vertices[2].position[0] = 8;
      vertices[3].position[1] = 8;
      draw(8, 4);
@@ -60120,7 +60181,7 @@ index 0650472..f40b00d 100644
      vertices[1].position[3] = 1;
      method(0x0304, 0);
      method(0x1D94, 0xF0);
-@@ -1271,7 +2138,8 @@ int main(int argument_count, char **arguments)
+@@ -1271,7 +2156,8 @@ int main(int argument_count, char **arguments)
      float_method(0x0A20, 2); float_method(0x0A24, 2);
      float_method(0x0A28, 0); float_method(0x0A2C, 0);
      draw(5, 3);
@@ -60130,7 +60191,7 @@ index 0650472..f40b00d 100644
      method(0x1D94, 0xF0);
      method(0x1E9C, 0);
      method(0x0B00, 0);
-@@ -1306,7 +2174,7 @@ int main(int argument_count, char **arguments)
+@@ -1306,7 +2192,7 @@ int main(int argument_count, char **arguments)
      method(0x0AC0, 0x08040000);
      memory[0x3000 / 4] = 0xFFFFFFFF;
      draw(5, 3);
@@ -60139,7 +60200,7 @@ index 0650472..f40b00d 100644
      memory[0x1000 / 4 + 48] = 0x12345678;
      method(0x020C, 24u | (32u << 16));
      method(0x1D94, 0xF0);
-@@ -1314,7 +2182,7 @@ int main(int argument_count, char **arguments)
+@@ -1314,7 +2200,7 @@ int main(int argument_count, char **arguments)
      check("surface format is independent of clip-to-pitch ratio", memory[0x1000 / 4 + 3 * 6 + 3] == 0xFF204080);
      check("narrow render target preserves following memory", memory[0x1000 / 4 + 48] == 0x12345678);
      method(0x020C, 32u | (32u << 16));
@@ -60148,7 +60209,7 @@ index 0650472..f40b00d 100644
          for (index = 0; index < 6; index++) memory[0x6000 / 4 + index * 32] = 0xFF804020;
          for (index = 0; index < 3; index++) {
              vertices[index].texture0[0] = 1; vertices[index].texture0[1] = vertices[index].texture0[2] = 0;
-@@ -1322,22 +2190,22 @@ int main(int argument_count, char **arguments)
+@@ -1322,22 +2208,22 @@ int main(int argument_count, char **arguments)
          method(0x1B00, 0x6000); method(0x1B04, (6u << 8) | (1u << 16) | 4u);
          method(0x1E70, 3); method(0x0AC0, 0x08200000); method(0x1D94, 0xF0);
          draw(5, 3);
@@ -60176,7 +60237,7 @@ index 0650472..f40b00d 100644
          method(0x1E60, 1); method(0x0288, 0xC); method(0x028C, 0x1C80); method(0x1E70, 1);
          {
              uint32_t texels[16];
-@@ -1355,13 +2223,13 @@ int main(int argument_count, char **arguments)
+@@ -1355,13 +2241,13 @@ int main(int argument_count, char **arguments)
              method(0x0AC0, 0x0A200000); method(0x0260, 0x0000201A);
              method(0x1E70, 1u | (4u << 5) | (15u << 10)); method(0x1E78, 0); method(0x1D94, 0xF0);
              draw(5, 3);
@@ -60193,7 +60254,7 @@ index 0650472..f40b00d 100644
              {
                  const uint32_t expected_dot_texels[4] = {13,9,10,6};
                  uint32_t mapping;
-@@ -1374,14 +2242,17 @@ int main(int argument_count, char **arguments)
+@@ -1374,14 +2260,17 @@ int main(int argument_count, char **arguments)
                  for (mapping = 0; mapping < 4; mapping++) {
                      method(0x1E74, mapping | (mapping << 4)); method(0x1D94, 0xF0);
                      draw(5, 3);
@@ -60214,7 +60275,7 @@ index 0650472..f40b00d 100644
                  method(0x1E74, 0); float_method(0x1AB4, 0); float_method(0x1ABC, 1);
              }
              for (index = 0; index < 3; index++) memcpy(vertices[index].texture1, saved_texture1[index], sizeof saved_texture1[index]);
-@@ -1434,6 +2305,7 @@ int main(int argument_count, char **arguments)
+@@ -1434,6 +2323,7 @@ int main(int argument_count, char **arguments)
          draw(5, 3);
          check("affine modulation preserves diffuse-only alpha", memory[0x8000 / 4 + 3 * 128 + 3] == 0xFF401020);
      }
