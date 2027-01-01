@@ -1,5 +1,6 @@
 /* Bodies that stay (bodies.h). */
 #include "bodies.h"
+#include "kernel/state_save.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -580,4 +581,26 @@ void bodies_damage(void)
     }
     g_ecx = self;
     sub_0015F0A0();
+}
+
+/* What a quick save keeps of them; a fade under way by how far it is. */
+void bodies_state(XboxState *state)
+{
+    static Left left[LEFT_MAX];
+    const clock_t now = clock();
+    unsigned i;
+    memcpy(left, s_left, sizeof left);
+    for (i = 0; i < LEFT_MAX; i++) if (left[i].fading) left[i].fading = now - left[i].fading + 1;
+    xbox_StateVariable(state, "bodies", left, sizeof left);
+    xbox_StateVariable(state, "body count", &s_count, sizeof s_count);
+    xbox_StateVariable(state, "body group", &s_group, sizeof s_group);
+    xbox_StateVariable(state, "twitches", &s_twitches, sizeof s_twitches);
+    xbox_StateVariable(state, "twitch stands", s_twitch_stand, sizeof s_twitch_stand);
+    xbox_StateVariable(state, "twitch next", &s_next_twitch, sizeof s_next_twitch);
+    if (state->pass != XBOX_STATE_LOAD) return;
+    for (i = 0; i < LEFT_MAX; i++) if (left[i].fading) left[i].fading = now - left[i].fading + 1;
+    memcpy(s_left, left, sizeof left);
+    s_twitch_due = 0.0f;
+    s_twitch_step = 1;
+    s_ending = 0;
 }

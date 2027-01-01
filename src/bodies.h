@@ -11,4 +11,6 @@ void bodies_frame(uint32_t level, float seconds);   /* once a frame: twitches; t
 void bodies_damage(void);       /* in place of sub_0015F0A0, a plain actor's TakeDamage */
 void bodies_twitch_joint(void); /* in place of sub_00133B00, a twitching joint */
 void bodies_reset(void);        /* the level is being left */
+struct XboxState;
+void bodies_state(struct XboxState *state);     /* a quick save's part (quick_save.c) */
 #endif

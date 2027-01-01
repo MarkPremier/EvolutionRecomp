@@ -25,6 +25,8 @@
 #include <string.h>
 #include "platform/xbox_winnt.h"
 #include "kernel/gpu_queue.h"
+#include "kernel/state_save.h"
+#include "video_settings.h"
 
 #if defined(_MSC_VER)
 #define THREAD_LOCAL __declspec(thread)
@@ -2192,6 +2194,9 @@ static void swap(uint32_t flags)
         if (s_mode == MODE_LIVE) set_dev(D_PRESENT_TIME + (dev(D_PRESENTS) & 1u) * 4u, time);
     }
     if (s_mode == MODE_LIVE && dev(0) != s_unused_commands) command_room("the frame");
+    /* The game reads the pads next. In a menu, not before it has to: the
+     * answer is on the screen up to three frames sooner (issue #63). */
+    if (s_mode == MODE_LIVE && video_settings_menu_open()) xbox_GpuLateStart();
 }
 D3D_NAMED(001947C0, sub_001947C0_gen, 1, swap(ARG(0)))
 
@@ -2369,4 +2374,25 @@ void sub_001965F0(void)                     /* CreateDevice */
     fprintf(stderr, "[D3D] native library: %s\n", mode == MODE_LIVE ? "in use" : "compared with the game's own");
     if (mode == MODE_LIVE) clear(0, 0, 3, 0, 1.0f, 0);      /* the start-up's own */
     g_eax = result;
+}
+
+/* A quick save's part (quick_save.c). The library's time goes on from the
+ * save's, the host's fences from their own: all before the load is done. */
+void native_d3d_state(XboxState *state)
+{
+    uint32_t time = dev(D_TIME);
+    if (!xbox_StateBlock(state, "d3d", 1)) {
+        xbox_StateRefuse(state, "it was made by another version");
+        return;
+    }
+    xbox_StateValue(state, &time, sizeof time);
+    xbox_StateBytes(state, &s_attributes, sizeof s_attributes);
+    xbox_StateBytes(state, &s_depth_bias, sizeof s_depth_bias);
+    xbox_StateBytes(state, s_strides, sizeof s_strides);
+    xbox_StateBytes(state, &s_formats_lost, sizeof s_formats_lost);
+    xbox_StateBytes(state, &s_unused_commands, sizeof s_unused_commands);
+    xbox_StateBytes(state, &s_movie, sizeof s_movie);
+    if (state->pass != XBOX_STATE_LOAD) return;
+    s_time_base = time - 2u - 2u * xbox_GpuFence();
+    s_since_fence = 0;
 }

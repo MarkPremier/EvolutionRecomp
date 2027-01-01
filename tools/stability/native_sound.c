@@ -11,6 +11,27 @@ int g_dbg_voice_monitor = -1;
 uint64_t g_dbg_muted_voices[4];
 __declspec(thread) uint32_t g_esp;
 ptrdiff_t g_xbox_mem_offset;
+
+/* A quick save of the mixer's alone, in memory (test_saved). */
+#include "kernel/state_save.h"
+static uint8_t s_state[4u << 20];
+void xbox_SoundHold(int on);
+void xbox_SoundState(XboxState *state);
+ptrdiff_t xbox_GetMemoryOffset(void) { return g_xbox_mem_offset; }
+int xbox_StateBlock(XboxState *state, const char *name, uint32_t version) { (void)state; (void)name; (void)version; return 1; }
+void xbox_StateRefuse(XboxState *state, const char *why) { state->refused = why; }
+void xbox_StateValue(XboxState *state, void *data, size_t bytes)
+{
+    assert(state->at + bytes <= sizeof s_state);
+    if (state->pass == XBOX_STATE_SAVE) memcpy(s_state + state->at, data, bytes);
+    else memcpy(data, s_state + state->at, bytes);
+    state->at += bytes;
+}
+void xbox_StateBytes(XboxState *state, void *data, size_t bytes)
+{
+    if (state->pass == XBOX_STATE_CHECK) state->at += bytes;
+    else xbox_StateValue(state, data, bytes);
+}
 static MCPXAPUState *s_chip;
 static float s_chip_bins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME], s_bins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
 
@@ -357,6 +378,103 @@ static void test_fault(void)
 }
 
 /* The title's threads at it while it mixes. */
+static void state_pass(int pass)
+{
+    XboxState state = {0};
+    state.pass = pass;
+    xbox_SoundHold(1);
+    xbox_SoundState(&state);
+    xbox_SoundHold(0);
+    CHECK(!state.refused);
+}
+
+#define AFTER 120                         /* blocks heard after the save */
+
+static void heard(float *out, int bin)
+{
+    for (int n = 0; n < AFTER; n++) {
+        memset(s_bins, 0, sizeof s_bins);
+        xbox_sound_mix(s_bins);
+        memcpy(out + n * NUM_SAMPLES_PER_FRAME, s_bins[bin], sizeof s_bins[bin]);
+    }
+}
+
+/* How far `b`, `lag` samples late, is under `a`, in dB. */
+static double under_at(const float *a, const float *b, double lag)
+{
+    const int whole = (int)floor(lag);
+    double sinc[64], power = 0, apart = 0;
+    for (int t = 0; t < 64; t++) {
+        const double x = t - 31 - (lag - whole), w = cos(3.14159265358979 * x / 66);
+        sinc[t] = (fabs(x) < 1e-9 ? 1 : sin(3.14159265358979 * x) / (3.14159265358979 * x)) * w * w;
+    }
+    for (int k = 10 * NUM_SAMPLES_PER_FRAME; k < (AFTER - 10) * NUM_SAMPLES_PER_FRAME; k++) {
+        double y = 0;
+        for (int t = 0; t < 64; t++) y += sinc[t] * b[k + whole + t - 31];
+        power += (double)a[k] * a[k]; apart += (a[k] - y) * (a[k] - y);
+    }
+    return power < 1e-6 ? -999 : 10 * log10(power / (apart + 1e-30));
+}
+
+/* Saved in the middle and put back over other sounds, with the guest's memory
+ * at another address, each sound goes on where it was. */
+static void test_saved(void)
+{
+    static const Sound k_sounds[] = {
+        {"looping",       100, 0, 16, 1,    0, 0, 0, 0, 5000, 700, 30},
+        {"at 22 kHz",     101, 0, 16, 1, 4596, 0, 0, 0, 6000,   0, 30},
+        {"ADPCM",         105, 1, 16, 2,  500, 0, 0, 0, 6400,   0, 30},
+        {"with low-pass", 107, 0, 16, 1,  500, 1, 0, 0, 6000,   0, 30},
+        {"a stream",      109, 0, 16, 2,  500, 0, 1, 0, 25600, -1, 30},
+        {"placed",         10, 0, 16, 1, 1000, 0, 0, 1, 9000,   0, 25},
+    };
+    static float before[AFTER * NUM_SAMPLES_PER_FRAME], after[AFTER * NUM_SAMPLES_PER_FRAME];
+    static uint8_t moved[sizeof ram];
+    int failed = 0;
+    for (int i = 0; i < (int)(sizeof k_sounds / sizeof *k_sounds); i++) {
+        const Sound *s = &k_sounds[i];
+        const uint16_t other = 120;
+        const int bin = s->place ? 6 : 0;
+        double best = -999, lag_best = 0;
+        uint32_t at;
+        if (s->adpcm) adpcm_blocks(0x80000); else programme(0x80000);
+        g_xbox_mem_offset = (ptrdiff_t)ram;
+        set_both(s);
+        for (int n = 0; n < 60; n++) { memset(s_bins, 0, sizeof s_bins); xbox_sound_mix(s_bins); }
+        at = xbox_SoundPosition(s->voice);
+        state_pass(XBOX_STATE_SAVE);
+        heard(before, bin);
+        xbox_SoundStop(&s->voice, 1);                            /* and something else is playing */
+        flat_voice(other, 48000, 0);
+        xbox_SoundStart(&other, 1, 0, 0, -1);
+        heard(after, 0);
+        CHECK(fabsf(s_bins[0][5] - 0.125f) < 1e-3f);
+        state_pass(XBOX_STATE_CHECK);                            /* changes nothing */
+        heard(after, 0);
+        CHECK(fabsf(s_bins[0][5] - 0.125f) < 1e-3f);
+        memcpy(moved, ram, sizeof ram);
+        memset(ram, 0, sizeof ram);
+        g_xbox_mem_offset = (ptrdiff_t)moved;
+        state_pass(XBOX_STATE_LOAD);
+        CHECK(xbox_SoundPosition(s->voice) == at);
+        heard(after, bin);
+        for (double lag = -96; lag <= 96; lag += 0.25) {         /* the resampler starts afresh: how far off */
+            const double under = under_at(before, after, lag);
+            if (under > best) { best = under; lag_best = lag; }
+        }
+        for (double step = 0.125; step > 0.001; step /= 2) {
+            const double less = under_at(before, after, lag_best - step), more = under_at(before, after, lag_best + step);
+            if (less > best && less >= more) { best = less; lag_best -= step; }
+            else if (more > best) { best = more; lag_best += step; }
+        }
+        printf("  %-26s %6.1f dB apart, %.2f ms off\n", s->name, best, lag_best / 48.0);
+        if (best < s->close || fabs(lag_best) > 48) failed = 1;
+        xbox_sound_reset();
+    }
+    CHECK(!failed);
+    puts("PASS: a saved sound goes on where it was, over whatever played since");
+}
+
 static volatile LONG s_over;
 static DWORD WINAPI title_thread(LPVOID parameter)
 {
@@ -411,6 +529,7 @@ int main(void)
     test_stream();
     test_submix();
     test_fault();
+    test_saved();
     test_threads();
     return 0;
 }

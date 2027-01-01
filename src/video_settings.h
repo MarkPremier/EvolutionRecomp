@@ -74,6 +74,22 @@ int video_settings_subtitles(void);
 int video_settings_centre_dialogue(void);
 int video_settings_playing(void);
 int video_settings_in_cutscene(void);
+int video_settings_menu_open(void);        /* a menu waits for the player */
+void video_settings_pads_before(void);     /* menus act on the press: around the game's input mapper */
+void video_settings_pads_after(void);
+int video_settings_loading_level(void);
+/* Quick saves (quick_save.c): the keys, 1 save, 2 load, in a menu too, or -1
+ * while one is being chosen; the page's part of a save; and nothing here touches the game's memory between
+ * hold(1) and hold(0), after which it is another's. */
+/* For quick_save.c: the game file played (1 to 4, 0 none), the level and its name to read. */
+int video_settings_game_file(void);
+int video_settings_at_title(void);
+const char *video_settings_level_name(void);
+void video_settings_level_title(const char *level, char *title, size_t size);
+int video_settings_quick_keys(void);
+struct XboxState;
+void video_settings_state(struct XboxState *state);
+void video_settings_hold(int on);
 /* Fall damage (issue #40): 0 the game's, 1 half, 2 none. */
 int video_settings_fall_damage(void);
 #define VIDEO_WEAPON_SLOTS 10

@@ -49,6 +49,9 @@
 #include "video_settings.h"
 #include "weapon_wheel.h"
 #include "texture_pack.h"
+#include "pad_pictures.h"
+#include "quick_save.h"
+#include "kernel/state_save.h"
 
 extern ptrdiff_t g_xbox_mem_offset;
 extern void nv2a_gpu_set_render_scale(float scale);
@@ -160,7 +163,10 @@ static const char *const k_shadow_modes[] = {"original", "enhanced"};
  * v0.7.42 called it Character lighting, original / per pixel: still read;
  * the longer name ran into its value in the menu.) */
 static const char *const k_lightings[] = {"off", "on"};
-static const char *const k_icons[] = {"xbox", "pc"};
+/* The disc's own, the keyboard's, those of what is in use, or a pad's by name
+ * ("modern": today's Xbox one). */
+static const char *const k_icons[] = {"xbox", "pc", "auto", "modern", "playstation", "nintendo"};
+enum { ICONS_DISC, ICONS_PC, ICONS_AUTO, ICONS_MODERN, ICONS_PLAYSTATION, ICONS_NINTENDO };
 static const char *const k_mouse_looks[] = {"stick", "raw"};
 static const char *const k_controller_aims[] = {"original", "modern"};
 /* Look limit: how far the view looks up or down -- the game's 70 degrees, or
@@ -358,7 +364,7 @@ static const KeyName k_keys[] = {
  * mouse take it. */
 enum { BIND_FORWARD, BIND_BACK, BIND_LEFT, BIND_RIGHT, BIND_FIRE, BIND_MODE, BIND_JUMP, BIND_DUCK,
        BIND_NEXT, BIND_PREVIOUS, BIND_ZOOM, BIND_PAUSE, BIND_WEAPON_FIRST,
-       BIND_WHEEL = BIND_WEAPON_FIRST + VIDEO_WEAPON_SLOTS, BIND_COUNT };
+       BIND_WHEEL = BIND_WEAPON_FIRST + VIDEO_WEAPON_SLOTS, BIND_QUICK_SAVE, BIND_QUICK_LOAD, BIND_COUNT };
 static const struct {
     const char *key, *label, *target;
     int code;
@@ -375,8 +381,10 @@ static const struct {
     {"weapon_7", "minigun", NULL, '7'}, {"weapon_8", "flamethrower", NULL, '8'},
     {"weapon_9", "gravity disruptor", NULL, '9'}, {"weapon_0", "explosives", NULL, '0'},
     {"weapon_wheel", "weapon wheel", NULL, 'Q'},   /* held, with Weapon wheel on */
+    {"quick_save", "quick save", NULL, VK_F5}, {"quick_load", "quick load", NULL, VK_F9},   /* quick_save.c */
 };
 static int s_binds[BIND_COUNT];       /* each a k_keys index */
+static volatile int s_wheel_asked;    /* a key was chosen for the weapon wheel: it goes on (video_watch) */
 static char s_ini_path[MAX_PATH];
 static volatile int s_front_end = 1;     /* the title is in its 4:3 front end */
 static volatile int s_pause_menu;        /* the last screen up was the pause menu's first */
@@ -990,6 +998,8 @@ static const char *target_of(const Node *event, char *name, size_t size)
 #define OPTIONS_HST   "$\\Data\\History\\Options.hst"
 #define VIDEO_HST     "$\\Data\\History\\Video.hst"
 #define CONTROLS_HST  "$\\Data\\History\\PCControls.hst"
+#define SAVES_HST     "$\\Data\\History\\PCSaves.hst"
+#define PAUSE_TXM     "$\\Data\\Text\\InGamePause.txm"
 #define SCREENS       "data\\levels\\u_jcowlishaw\\screens\\"
 
 /* Where the page goes: the front end's Options and the pause menu's, each
@@ -1018,7 +1028,9 @@ static int values_of(int setting)
     case SET_FLIGHT_MOUSE:
     case SET_FLIGHT_INVERT: return SET_VSYNC;
     case SET_FLIGHT_SPEED: return SET_MOUSE_SPEED;
+    case SET_MENUS: return SET_CUTSCENES;          /* original, wide */
     case SET_SKIP_INTRO:                           /* off, on, in GameOptions.txm as these are */
+    case SET_KEEP_WEAPONS:
     case SET_WEAPON_WHEEL:
     case SET_KEEP_BODIES:
     case SET_TEXTURES: return SET_LADDER_FREELOOK;
@@ -1034,6 +1046,7 @@ static int values_of(int setting)
 #define GAME_TEXT_CONTROLLER_AIM (GAME_TEXT_SHADOWS + 1 + COUNT(k_shadow_modes))
 #define GAME_TEXT_LADDER_FREELOOK 21
 #define GAME_TEXT_KEEP_WEAPONS 24
+#define GAME_TEXT_QUICK_KEYS 25   /* PC Controls' last two rows' labels */
 #define GAME_TEXT_FOLIAGE_AA 27
 #define GAME_TEXT_TAA 30
 #define GAME_TEXT_LOOK_LIMIT 34   /* after Temporal AA's three values */
@@ -1051,7 +1064,7 @@ static int values_of(int setting)
 #define GAME_TEXT_CROSSHAIR_SIZE (GAME_TEXT_CROSSHAIR + 1 + COUNT(k_crosshairs))
 #define GAME_TEXT_SKIP_INTRO (GAME_TEXT_CROSSHAIR_SIZE + 1 + COUNT(k_crosshair_sizes))
 #define GAME_TEXT_MENUS (GAME_TEXT_SKIP_INTRO + 1)
-#define GAME_TEXT_RENDERER (GAME_TEXT_MENUS + 1 + COUNT(k_cutscenes))
+#define GAME_TEXT_RENDERER (GAME_TEXT_MENUS + 1)
 #define GAME_TEXT_EFFECT_ORDER (GAME_TEXT_RENDERER + 1 + COUNT(k_renderers))
 #define GAME_TEXT_WEAPON_WHEEL (GAME_TEXT_EFFECT_ORDER + 1 + COUNT(k_effect_orders))
 #define GAME_TEXT_SUBTITLES (GAME_TEXT_WEAPON_WHEEL + 1)
@@ -1392,7 +1405,7 @@ static int starts_group(int setting)
 }
 #define CONTROLS_STEP  2.05f
 #define CONTROLS_SHOWN 12
-#define PAGE_MAX_ROWS  24
+#define PAGE_MAX_ROWS  28
 
 typedef struct PageSpec {
     const char *history;
@@ -2262,13 +2275,15 @@ static int edit_controls_screen(Node *screen, const char *unused)
         snprintf(page.rows[b].key, sizeof page.rows[b].key, "%s", k_binds[b].key);
         if (b < BIND_WEAPON_FIRST) page.rows[b].label = TEXT_BIND_LABEL(b);
         else {
-            page.rows[b].label = b == BIND_WHEEL ? GAME_TEXT_WHEEL_KEY : GAME_TEXT_WEAPONS + b - BIND_WEAPON_FIRST;
+            page.rows[b].label = b == BIND_WHEEL ? GAME_TEXT_WHEEL_KEY :
+                                 b > BIND_WHEEL ? GAME_TEXT_QUICK_KEYS + b - BIND_QUICK_SAVE :
+                                 GAME_TEXT_WEAPONS + b - BIND_WEAPON_FIRST;
             page.rows[b].text = GAME_TXM;
             page.rows[b].values_text = OPTIONS_TXM;
         }
         page.rows[b].value_text = TEXT_KEYS;
         page.rows[b].last = KEY_COUNT - 1;
-        page.rows[b].group = b == BIND_WEAPON_FIRST || !strcmp(k_binds[b].key, "fire");
+        page.rows[b].group = b == BIND_WEAPON_FIRST || b == BIND_QUICK_SAVE || !strcmp(k_binds[b].key, "fire");
     }
     return make_page(screen, &page);
 }
@@ -2294,6 +2309,261 @@ static int edit_settings_screen(Node *screen, const char *unused)
         page.rows[r].group = starts_group(s);
     }
     return make_page(screen, &page);
+}
+
+/* ── Save and Load (quick_save.c) ─────────────────────────────────
+ *
+ * Two pages of the pause menu, made from its Game Options as the others are:
+ * the quick save and ten more, each a level's name and when it was made. The
+ * game shows texts of a .txm by number; these rows' are made long enough in
+ * InGamePause.txm and written over where the game has them in memory
+ * (saves_frame). Their history items, PCSaves.hst's, stay 0. */
+#define PAUSE_TEXT_SAVE   6
+#define PAUSE_TEXT_LOAD   7
+#define PAUSE_TEXT_LABELS 8
+#define PAUSE_TEXT_VALUES (PAUSE_TEXT_LABELS + SAVE_ROWS)
+#define SAVES_STEP 2.1f
+static const char *const k_save_pages[] = {"InGameSaveList", "InGameLoadList"};
+static const char *const k_text_languages[] = {"french", "german", "italian", "spanish"};
+/* Save and Load, in English and each of k_text_languages. */
+static const char *const k_save_words[][2] = {{"Save", "Load"}, {"Sauvegarder", "Charger"}, {"Speichern", "Laden"},
+                                              {"Salva", "Carica"}, {"Guardar", "Cargar"}};
+
+static int edit_saves_screen(Node *screen, const char *name)
+{
+    PageSpec page = {SAVES_HST, !strcmp(name, k_save_pages[0]) ? PAUSE_TEXT_SAVE : PAUSE_TEXT_LOAD, SAVE_ROWS, SAVES_STEP,
+                     TEXT_SCALE, "$/Data/Fonts/Proportional.fnt", PAUSE_TXM};
+    int r;
+    for (r = 0; r < SAVE_ROWS; r++) {
+        snprintf(page.rows[r].key, sizeof page.rows[r].key, "save%d", r);
+        page.rows[r].label = PAUSE_TEXT_LABELS + r;
+        page.rows[r].value_text = PAUSE_TEXT_VALUES + r;
+        page.rows[r].text = PAUSE_TXM;
+        page.rows[r].group = r == 1;
+    }
+    return make_page(screen, &page);
+}
+
+/* The pause menu: SAVE and LOAD between RESUME and OPTIONS, which are as
+ * OPTIONS is in all else (not in multiplayer, away for the question). */
+static int add_save_entries(Node *screen, const char *unused)
+{
+    static const char *const names[2] = {"savegame", "loadgame"};
+    static const char *const order[] = {"resume", "savegame", "loadgame", "options", "quit"};
+    Node *options = actor_named(screen, "options", NULL), *deity = actor_named(screen, "DeityNoFade", NULL);
+    float top[3], position[3];
+    char target[64], level[MAX_PATH];
+    uint32_t at = 0, i, j;
+    int ids[2], id = 0, e, n;
+    (void)unused;
+    if (!options || !deity || !actor_named(screen, "resume", NULL) ||
+            !get_vector(child(actor_named(screen, "resume", NULL), "POS"), top)) return 0;
+    for (i = 0; i < screen->count; i++)
+        if (actor_id(screen->children[i]) > id) id = actor_id(screen->children[i]);
+    for (e = 0; e < 2; e++) {
+        Node *entry = node_clone(options), *event = event_of(link_named(entry, "options selected"), "Level");
+        if (!event || !child(event, "LN")) { node_free(entry); return 0; }
+        ids[e] = id + 1 + e;
+        set_byte(child(entry, "ID"), ids[e]);
+        set_text(child(entry, "NAME"), names[e]);
+        set_byte(child(child(entry, "ACTOR_VARIABLES"), "W_TMN"), PAUSE_TEXT_SAVE + e);
+        retarget(event, names[e], ids[e]);
+        snprintf(level, sizeof level, "$/Data/Levels/U_JCowlishaw\\Screens\\%s\\%s.atr", k_save_pages[e], k_save_pages[e]);
+        set_text(child(event, "LN"), level);
+        actor_named(screen, "options", &at);
+        node_insert(screen, at + 1, entry);
+    }
+    for (i = 0; i < deity->count; i++) {
+        Node *events = child(deity->children[i], "EVENTS");
+        for (j = 0; events && j < events->count; j++) {
+            const char *name = target_of(events->children[j], target, sizeof target);
+            if (!name || strcmp(name, "options")) continue;
+            for (n = 2; n-- > 0;) event_copy_after(events, j, names[n], ids[n]);
+            j += 2;
+        }
+    }
+    for (e = 0; e < COUNT(order); e++) {
+        Node *entry = actor_named(screen, order[e], NULL);
+        if (!entry || !get_vector(child(entry, "POS"), position)) return 0;
+        position[1] = top[1] - e * 3.2f;
+        set_vector(child(entry, "POS"), position);
+    }
+    return 1;
+}
+
+static void add_save_texts(Buffer *text, int language)
+{
+    char filler[SAVE_LABEL + 1];
+    int r;
+    if (text->size && text->data[text->size - 1] != '\n') buffer_text(text, "\r\n");
+    add_text(text, PAUSE_TEXT_SAVE, k_save_words[language][0]);
+    add_text(text, PAUSE_TEXT_LOAD, k_save_words[language][1]);
+    /* SAVE_LABEL or SAVE_VALUE characters each: a '.' at the end marks them. */
+    for (r = 0; r < 2 * SAVE_ROWS; r++) {
+        int room = r < SAVE_ROWS ? SAVE_LABEL : SAVE_VALUE;
+        snprintf(filler, sizeof filler, "%02d%*s.", r, room - 3, " ");
+        add_text(text, PAUSE_TEXT_LABELS + r, filler);
+    }
+}
+
+static void make_saves_history(Buffer *out)
+{
+    char line[96];
+    int r;
+    buffer_text(out, ";  Save and Load (recompilation)\r\n\r\n*Key   = 0\r\n*Value = \"All\"\r\n\r\n");
+    for (r = 0; r < SAVE_ROWS; r++) {
+        snprintf(line, sizeof line, "*Key   = %d\r\n*Value = \"save%d <0>\"\r\n\r\n", r + 1, r);
+        buffer_text(out, line);
+    }
+}
+
+/* The levels' names: the chapter and the key in LoadingScreens.txm each
+ * level's loading screen names (from the disc's own links between levels),
+ * read in every language. */
+static const struct { const char *level; uint8_t chapter, title; } k_levels[] = {
+    {"pod01_01_ttjungle", 1, 2},
+    {"pod01_02_ttjungle", 1, 4},
+    {"pod01_03_ttjungle", 1, 6},
+    {"pod02_01_pt1_flighttraining", 2, 16},
+    {"pod02_01_pt2_flighttraining", 2, 18},
+    {"pod02_02_flighttraining", 2, 20},
+    {"pod02_03_flighttraining", 2, 22},
+    {"pod02_04_flighttraining", 2, 24},
+    {"pod02_05_flighttraining", 2, 26},
+    {"ep-1-ascent", 3, 9},
+    {"ep-2-bowl", 3, 11},
+    {"ep-3-descent", 3, 13},
+    {"stealthpart1", 4, 29},
+    {"stealthpart2", 4, 31},
+    {"stealthpart3", 4, 33},
+    {"stealthpart4", 4, 35},
+    {"stealthpart4escapecinema", 5, 140},
+    {"rwp1", 5, 38},
+    {"rwp1b", 5, 40},
+    {"rwp2", 5, 42},
+    {"rwp2b", 5, 44},
+    {"rwp3", 5, 46},
+    {"rwp4", 5, 48},
+    {"rwp5", 5, 50},
+    {"rwp6", 5, 52},
+    {"rwp7", 5, 54},
+    {"darkjungle_1", 6, 57},
+    {"darkjungle_2", 6, 59},
+    {"darkjungle_3", 6, 61},
+    {"darkjungle_4", 6, 63},
+    {"darkjungle_5", 6, 65},
+    {"darkjungle_6", 6, 67},
+    {"combatflight_1", 7, 70},
+    {"combatflight_2", 7, 72},
+    {"combatflight_3", 7, 74},
+    {"sc-10-a", 8, 77},
+    {"sc-10-b", 8, 79},
+    {"sc-10-c", 8, 81},
+    {"sc-10-d", 8, 83},
+    {"sc-10-e", 8, 85},
+    {"sc-10-f", 8, 87},
+    {"sc-11-a", 9, 90},
+    {"sc-11-b", 9, 92},
+    {"sc-11-c", 9, 94},
+    {"sc-11-d", 9, 96},
+    {"sc-11-e", 9, 98},
+    {"sc-12-a", 10, 101},
+    {"sc-12-b", 10, 103},
+    {"sc-12-c", 10, 105},
+    {"sc-12-d", 10, 107},
+    {"sc-12-e", 10, 109},
+    {"escapeflight_1", 11, 112},
+    {"escapeflight_2", 11, 114},
+    {"escapeflight_3", 11, 116},
+    {"escapeflight_4", 11, 118},
+    {"escapeflight_5", 11, 120},
+    {"jugg6-bridgeassault", 13, 126},
+    {"bfairattackpt1", 14, 131},
+    {"bfairattackpt2", 14, 133},
+    {"bfbrachiosaurs", 14, 135},
+    {"bfjuggernautpt1", 14, 129},
+    {"bfjuggernautpt2", 12, 123},
+    {"trexarea2", 15, 138},
+};
+#define LEVEL_TITLE 40
+static char s_level_titles[1 + COUNT(k_text_languages)][COUNT(k_levels)][LEVEL_TITLE];
+
+/* One Latin-1 letter of a .txm: a byte or an &entity;. */
+static const char *text_letter(const char *from, const char *end, uint8_t *letter)
+{
+    static const struct { const char *name; uint8_t from_a[6]; } marks[] = {   /* A E I O U, then N or C */
+        {"grave;", {0xC0, 0xC8, 0xCC, 0xD2, 0xD9, 0}}, {"acute;", {0xC1, 0xC9, 0xCD, 0xD3, 0xDA, 0}},
+        {"circ;", {0xC2, 0xCA, 0xCE, 0xD4, 0xDB, 0}}, {"uml;", {0xC4, 0xCB, 0xCF, 0xD6, 0xDC, 0}},
+        {"tilde;", {0xC3, 0, 0, 0xD5, 0, 0xD1}}, {"cedil;", {0, 0, 0, 0, 0, 0xC7}},
+    };
+    static const struct { const char *name; uint8_t letter; } others[] = {
+        {"&iexcl;", 0xA1}, {"&iquest;", 0xBF}, {"&szlig;", 0xDF}, {"&amp;", '&'}, {"&quot;", '"'}};
+    int m;
+    *letter = (uint8_t)*from;
+    if (*from != '&') return from + 1;
+    for (m = 0; m < COUNT(others); m++) {
+        size_t n = strlen(others[m].name);
+        if ((size_t)(end - from) >= n && !memcmp(from, others[m].name, n)) { *letter = others[m].letter; return from + n; }
+    }
+    for (m = 0; m < COUNT(marks) && end - from > 2; m++) {
+        static const char bases[] = "AEIOU";
+        size_t n = strlen(marks[m].name);
+        const char *base = strchr(bases, toupper((unsigned char)from[1]));
+        uint8_t made = marks[m].from_a[base && *base ? base - bases : 5];
+        if (!made || (size_t)(end - from) < n + 2 || memcmp(from + 2, marks[m].name, n)) continue;
+        *letter = (uint8_t)(made + (islower((unsigned char)from[1]) ? 32 : 0));
+        return from + 2 + n;
+    }
+    return from + 1;
+}
+
+/* A Latin-1 letter's number in the game's fonts (its own table of entities,
+ * 0x1FF600 on). */
+static uint8_t font_letter(uint8_t letter)
+{
+    static const uint8_t k_letters[][2] = {
+        {0xC1, 0xA6}, {0xC0, 0xA7}, {0xC4, 0x8E}, {0xC9, 0x90}, {0xC8, 0xA9}, {0xCD, 0xAA}, {0xCC, 0xAB}, {0xD1, 0xA5},
+        {0xD3, 0x9D}, {0xD2, 0x9E}, {0xD6, 0x99}, {0xDA, 0x9B}, {0xD9, 0x9C}, {0xDC, 0x9A}, {0xE1, 0xA0}, {0xE2, 0x83},
+        {0xE0, 0x85}, {0xE4, 0x84}, {0xE7, 0x87}, {0xE9, 0x82}, {0xEA, 0x88}, {0xE8, 0x8A}, {0xED, 0xA1}, {0xEE, 0x8C},
+        {0xA1, 0xAD}, {0xEC, 0x8D}, {0xBF, 0xA8}, {0xEF, 0x8B}, {0xF1, 0xA4}, {0xF3, 0xA2}, {0xF4, 0x93}, {0xF2, 0x95},
+        {0xF6, 0x94}, {0xDF, 0xAF}, {0xFA, 0xA3}, {0xFB, 0x96}, {0xF9, 0x97}, {0xFC, 0x81}};
+    int i;
+    for (i = 0; letter > 0x7F && i < COUNT(k_letters); i++)
+        if (k_letters[i][0] == letter) return k_letters[i][1];
+    return letter > 0x7F ? '?' : letter;
+}
+
+static void read_level_titles(Trees *trees)
+{
+    char path[MAX_PATH], mark[32];
+    int language, k;
+    for (language = 0; language <= COUNT(k_text_languages); language++) {
+        Buffer file = {0};
+        snprintf(path, sizeof path, "data\\text\\%s%sloadingscreens.txm", language ? k_text_languages[language - 1] : "",
+                 language ? "\\" : "");
+        if (!trees_read(trees, path, &file)) { free(file.data); continue; }
+        buffer_put(&file, "", 1);                       /* ends as a string */
+        for (k = 0; k < COUNT(k_levels); k++) {
+            char *out = s_level_titles[language][k];
+            const char *at, *end;
+            int n = 0, first = 1;
+            snprintf(mark, sizeof mark, "*key = %d\r\n", k_levels[k].title);
+            if (!(at = strstr((const char *)file.data, mark)) || !(at = strchr(at, '"')) || !(end = strchr(at + 1, '"')))
+                continue;
+            for (at++; at < end && n < LEVEL_TITLE - 1;) {
+                uint8_t letter;
+                int capital;
+                if (at[0] == '\\' && at[1] == 'n') { at += 2; letter = ' '; }
+                else at = text_letter(at, end, &letter);
+                capital = (letter >= 'A' && letter <= 'Z') || (letter >= 0xC0 && letter <= 0xDE && letter != 0xD7);
+                if (capital && !first) letter += 32;    /* INTO THE JUNGLE: Into The Jungle */
+                first = letter == ' ' || letter == '-' || letter == '(';
+                out[n++] = (char)font_letter(letter);
+            }
+            out[n] = 0;
+        }
+        free(file.data);
+    }
 }
 
 /* PCControls.hst, each item starting at the saved key. */
@@ -2812,7 +3082,6 @@ static const struct TextEdit {
     {"spanish\\pod13-battlefieldflight.txm", 19, 0x9AC4E5E7u, TEXT_EDIT_GAP, 2, "\\n"},
 };
 #define TEXT_EDIT_FILES 11   /* the distinct files above */
-static const char *const k_text_languages[] = {"french", "german", "italian", "spanish"};
 
 static int starts(const uint8_t *data, size_t size, size_t at, const char *text)
 {
@@ -2999,7 +3268,8 @@ static int write_patch(const char *game_dir)
            SOUND_OPTIONS, PAUSE_SOUND_OPTIONS, GAME_OPTIONS, PAUSE_GAME_OPTIONS, BOOT_SCREEN, SPACE_CHECK_SCREEN,
            CONTROL_HISTORY, PC_CONTROLS_HISTORY, GAME_TEXT, CONTROL_SCREENS,
            MOVIE_SCREENS = CONTROL_SCREENS + 4, LANGUAGE_TEXT = MOVIE_SCREENS + COUNT(k_movie_screens), EDITED_TEXT = LANGUAGE_TEXT + 2 * COUNT(k_text_languages),
-           FILE_COUNT = EDITED_TEXT + TEXT_EDIT_FILES + COUNT(k_scene_files) + 3 };
+           FILE_COUNT = EDITED_TEXT + TEXT_EDIT_FILES + COUNT(k_scene_files) + 3 +
+                        6 + 1 + COUNT(k_text_languages) };     /* Save and Load */
     PatchFile files[FILE_COUNT];
     size_t options_text_size, game_text_size, used = EDITED_TEXT;
     Trees trees;
@@ -3114,12 +3384,17 @@ static int write_patch(const char *game_dir)
      * come, and a row whose keys came after higher ones (Foliage AA's 26
      * ahead of Shadows' 14) left Shadows blank. */
     {
-        int key, next, weapons = 0, notes = 0;
+        int key, next, quick = 0, weapons = 0, notes = 0;
         for (key = 0;; key = next) {
             int found = -1;
             next = 1 << 30;
             for (s = 0; s < SETTING_COUNT; s++)
                 if (in_game_text(s) && text_label(s) > key && text_label(s) < next) next = text_label(s), found = s;
+            if (!quick && (found < 0 || next > GAME_TEXT_QUICK_KEYS)) {
+                for (s = BIND_QUICK_SAVE; s <= BIND_QUICK_LOAD; s++)
+                    add_title_text(&files[GAME_TEXT].data, GAME_TEXT_QUICK_KEYS + s - BIND_QUICK_SAVE, k_binds[s].label);
+                quick = 1;
+            }
             /* The weapon rows' labels in their place among them. */
             if (!weapons && (found < 0 || next > GAME_TEXT_WEAPONS)) {
                 for (s = BIND_WEAPON_FIRST; s < BIND_WHEEL; s++)
@@ -3153,6 +3428,31 @@ static int write_patch(const char *game_dir)
             buffer_put(&out->data, from_text->data.data + base, from_text->data.size - base);
         }
     used += edit_texts(&trees, &files[EDITED_TEXT], TEXT_EDIT_FILES);
+    /* The pause menu's Save and Load. German's InGamePause.txm may be among
+     * the edited already. */
+    read_level_titles(&trees);
+    for (i = 0; i < 2; i++) {
+        snprintf(from, sizeof from, SCREENS "ingameoptions\\ingameoptions.ati");
+        snprintf(to, sizeof to, SCREENS "%s\\%s.ati", k_save_pages[i], k_save_pages[i]);
+        if (!patch_screen(&trees, from, to, &files[used++], edit_saves_screen, k_save_pages[i])) goto done;
+        snprintf(from, sizeof from, SCREENS "ingameoptions\\ingameoptions.atr");
+        snprintf(to, sizeof to, SCREENS "%s\\%s.atr", k_save_pages[i], k_save_pages[i]);
+        if (!patch_screen(&trees, from, to, &files[used++], make_video_descriptor, k_save_pages[i])) goto done;
+    }
+    snprintf(from, sizeof from, SCREENS "ingamepause\\ingamepause.ati");
+    if (!patch_screen(&trees, from, from, &files[used++], add_save_entries, NULL)) goto done;
+    files[used].key = tree_key("data\\history\\pcsaves.hst");
+    make_saves_history(&files[used++].data);
+    for (i = 0; i <= COUNT(k_text_languages); i++) {
+        size_t have = EDITED_TEXT;
+        snprintf(path, sizeof path, "data\\text\\%s%singamepause.txm", i ? k_text_languages[i - 1] : "", i ? "\\" : "");
+        while (have < used && files[have].key != tree_key(path)) have++;
+        if (have == used) {
+            files[used].key = tree_key(path);
+            if (!trees_read(&trees, path, &files[used++].data)) goto done;
+        }
+        add_save_texts(&files[have].data, i);
+    }
     for (i = 0; i < COUNT(k_scene_files) && !(getenv("RECOMP_FULL_LINES") && *getenv("RECOMP_FULL_LINES") == '0'); i++)
         if (patch_screen(&trees, k_scene_files[i], k_scene_files[i], &files[used], full_lines, NULL)) used++;
     {
@@ -3188,7 +3488,7 @@ static int write_patch(const char *game_dir)
            (files[HISTORY_LIST].data.data[files[HISTORY_LIST].data.size - 1] == '\r' ||
             files[HISTORY_LIST].data.data[files[HISTORY_LIST].data.size - 1] == '\n'))
         files[HISTORY_LIST].data.size--;
-    buffer_text(&files[HISTORY_LIST].data, "\r\n" VIDEO_HST "\r\n" CONTROLS_HST "\r\n");
+    buffer_text(&files[HISTORY_LIST].data, "\r\n" VIDEO_HST "\r\n" CONTROLS_HST "\r\n" SAVES_HST "\r\n");
 
     make_history(&files[VIDEO_HISTORY].data);
     make_controls_history(&files[PC_CONTROLS_HISTORY].data);
@@ -3299,6 +3599,64 @@ static void follow_menus(void)
     if (!items || !guest_read(items + 5u * 8u, &flag)) return;
     s_in_menu = flag != 0;
     xbox_KbmSetMenuMode(!flag ? 0 : s_pause_menu ? 2 : 1);
+}
+
+/* Menus act on the press (issue #63). Every link of the game's menus waits for
+ * its button to come up (a CoBu cause's C 1), so on the console a choice is
+ * made as late as the player lets go. Here what goes down in a menu is handed
+ * on as come up, and what comes up is not. The button may then still be down when the menu has
+ * gone: until it is let go the game in play is not told of it, neither that
+ * it is held (Resume's would be a jump) nor that it came up.
+ *
+ * A pad's record (0x250BC0, 0x54 bytes): in use at +0, buttons held at +0x18,
+ * not held +0x1C, gone down +0x20, come up +0x24, made by the mapper
+ * (sub_0002F580) each frame from the last one's held. */
+#define PAD_RECORDS 8
+#define PAD_RECORD(pad) (0x250BC0u + (uint32_t)(pad) * 0x54u)
+#define PAD_BUTTONS 0xFFFFFFu
+#define PAD_A       0x1000u
+static uint32_t s_pads_held[PAD_RECORDS], s_pads_owed[PAD_RECORDS];
+static int s_pads_loaded;       /* a quick save was just loaded (video_settings_state) */
+
+static uint32_t *pad_word(int pad, uint32_t offset)
+{
+    return (uint32_t *)((uintptr_t)(PAD_RECORD(pad) + offset) + g_xbox_mem_offset);
+}
+
+/* Before the mapper: the buttons really held in the last frame. */
+void video_settings_pads_before(void)
+{
+    int pad;
+    /* What was held when the save was made (Start, out of the menus to make
+     * it) does not come up in the game now, nor is what chose it pressed. */
+    for (pad = 0; s_pads_loaded && pad < PAD_RECORDS; pad++) {
+        s_pads_held[pad] = *pad_word(pad, 0x18);
+        s_pads_owed[pad] = PAD_BUTTONS;
+    }
+    s_pads_loaded = 0;
+    for (pad = 0; pad < PAD_RECORDS; pad++)
+        if (s_pads_owed[pad]) *pad_word(pad, 0x18) = s_pads_held[pad];
+}
+
+void video_settings_pads_after(void)
+{
+    int pad, menu;
+    follow_menus();         /* now, not at the watch's next look */
+    menu = s_in_menu && !s_loading;
+    for (pad = 0; pad < PAD_RECORDS; pad++) {
+        uint32_t *held = pad_word(pad, 0x18), *up = pad_word(pad, 0x24), down = *pad_word(pad, 0x20);
+        if (!*pad_word(pad, 0) || (!menu && !s_pads_owed[pad])) { s_pads_owed[pad] = 0; continue; }
+        s_pads_held[pad] = *held;
+        if (menu) {
+            s_pads_owed[pad] |= down;
+            *up = down;
+        } else {
+            *up &= ~s_pads_owed[pad];
+            *held &= ~s_pads_owed[pad];
+            *pad_word(pad, 0x1C) = *held ^ PAD_BUTTONS;
+        }
+        s_pads_owed[pad] &= s_pads_held[pad];
+    }
 }
 
 /* The game's language for Options.hst's item 6 (english, french, german,
@@ -3490,6 +3848,49 @@ static int load_pc_icons(void)
     fprintf(stderr, "[VIDEO] PC button icons: %d of %d (%d built-in, %d from PC assets)\n", loaded,
             (int)(sizeof k_pc_icons / sizeof *k_pc_icons), builtin, loaded - builtin);
     return loaded;
+}
+
+/* ── The controllers' pictures ────────────────────────────────────
+ *
+ * Button icons past "pc" (issue #63): Control Setup's pad and buttons and the
+ * menus' A and B drawn as today's pads have them (pad_pictures.c). "auto" goes
+ * by what the player used last: a pad's own, or the keyboard's Enter and Esc
+ * -- but on Control Setup, which is about the pad, the pad's all the same. */
+extern int xbox_InputPadKind(void);         /* 0 none, 1 Xbox, 2 PlayStation, 3 Nintendo by place, 4 by letter */
+extern int xbox_InputKeyboardInUse(void);
+#define PICTURES_DISC     (-1)
+#define PICTURES_KEYBOARD (-2)
+static volatile int s_pad_page;             /* Control Setup is up */
+
+/* A kind of pad_pictures.h, or one of the two above. */
+static int wanted_pictures(void)
+{
+    int pad = xbox_InputPadKind();
+    switch (s_values[SET_ICONS]) {
+    case ICONS_DISC: return PICTURES_DISC;
+    case ICONS_PC: return PICTURES_KEYBOARD;
+    case ICONS_AUTO:
+        if (xbox_InputKeyboardInUse() && !s_pad_page) return PICTURES_KEYBOARD;
+        return pad == 2 ? PAD_PLAYSTATION : pad == 3 ? PAD_NINTENDO : pad == 4 ? PAD_NINTENDO_LABELS : PAD_XBOX;
+    case ICONS_PLAYSTATION: return PAD_PLAYSTATION;
+    case ICONS_NINTENDO: return pad == 4 ? PAD_NINTENDO_LABELS : PAD_NINTENDO;
+    default: return PAD_XBOX;
+    }
+}
+
+/* At start-up, then from video_watch: they follow a pad picked up. */
+static void apply_icons(void)
+{
+    static int shown = PICTURES_DISC;
+    int wanted = wanted_pictures(), i;
+    nv2a_gpu_set_texture_replacements(wanted == PICTURES_KEYBOARD);
+    if (wanted == shown) return;
+    for (i = 0; i < PAD_PICTURES; i++) {
+        uint32_t size = 0, levels = 0, *pixels = wanted >= 0 ? pad_picture(wanted, i, &size, &levels) : NULL;
+        if (pixels || shown >= 0) nv2a_gpu_set_texture_override(k_pad_picture_hashes[i], pixels, size, size, levels);
+        free(pixels);
+    }
+    shown = wanted;
 }
 
 static void item_write(uint32_t items, int item, int value)
@@ -3908,7 +4309,7 @@ static void apply_setting(int setting)
         break;
     case SET_OCCLUSION: nv2a_gpu_set_ambient_occlusion(s_values[SET_OCCLUSION]); break;
     case SET_WATER: nv2a_gpu_set_water(s_values[SET_WATER]); break;
-    case SET_ICONS: nv2a_gpu_set_texture_replacements(s_values[SET_ICONS]); break;
+    case SET_ICONS: apply_icons(); break;
     case SET_TEXTURES: {               /* off and on again: the folder looked through afresh */
         char folder[MAX_PATH];
         texture_pack_use(s_game_dir, video_settings_folder(folder, sizeof folder), s_values[SET_TEXTURES]);
@@ -3957,6 +4358,7 @@ static void apply_setting(int setting)
 static void menu_pointer(void);
 static void controls_frame(void);
 static void menu_scroll(void);
+static void saves_frame(void);
 static uint32_t s_line_frame;          /* "Text that fits its row" */
 
 static float s_mouse_turn[2];          /* yaw, pitch: stick units x seconds, not yet used */
@@ -3992,6 +4394,7 @@ void video_settings_mouse_look(void)
     controls_frame();
     s_line_frame++;
     menu_scroll();
+    saves_frame();
     menu_pointer();
     /* Raw look works through the on-foot turn functions (Mouse look raw), and
      * on the pteranodon through its flight (Flight mouse on: video_settings_
@@ -4139,17 +4542,28 @@ static int s_flying_level;
  * known shadow spill below them fades there too (nv2a_gpu_set_shadow_indoor:
  * the balcony fade) while the reach stays outdoor. */
 static int s_indoor_level;
+static int s_shadow_indoor;
+static char s_level_name[64];           /* pod01_01_ttjungle; saved with a quick save */
+
+const char *video_settings_level_name(void)
+{
+    return s_level_name;
+}
 
 void video_settings_level(const char *path)
 {
-    char lower[160];
+    char lower[160], *name, *dot;
     size_t n;
     for (n = 0; n + 1 < sizeof lower && path[n]; n++)
         lower[n] = (char)(path[n] >= 'A' && path[n] <= 'Z' ? path[n] + 32 : path[n]);
     lower[n] = 0;
+    name = strrchr(lower, '\\');
+    snprintf(s_level_name, sizeof s_level_name, "%s", name ? name + 1 : lower);
+    if ((dot = strrchr(s_level_name, '.')) != NULL) *dot = 0;
     s_flying_level = strstr(lower, "-flight") != NULL;
     s_indoor_level = strstr(lower, "\\pod-06-") || strstr(lower, "-s-city-");
-    nv2a_gpu_set_shadow_indoor(s_indoor_level || strstr(lower, "\\pod-05-") != NULL);
+    s_shadow_indoor = s_indoor_level || strstr(lower, "\\pod-05-") != NULL;
+    nv2a_gpu_set_shadow_indoor(s_shadow_indoor);
     if (s_indoor_level) fprintf(stderr, "[VIDEO] indoor level: shadows reach further around the player\n");
 }
 
@@ -4216,6 +4630,11 @@ int video_settings_playing(void)
 int video_settings_in_cutscene(void)
 {
     return s_cinema;
+}
+
+int video_settings_loading_level(void)
+{
+    return s_loading;
 }
 
 /* Fall damage: 0 the game's, 1 half, 2 none. */
@@ -4447,6 +4866,21 @@ static void find_option_rows(const char *name)
     free(file.data);
 }
 
+static int s_saves_page;            /* SAVE_PAGE_...: the pause menu's Save or Load is up */
+static int s_saves_held;            /* A was down when it came up, or has chosen already */
+static int s_leave;                 /* the way back to play: 1 the page to close, 2 the pause menu */
+static DWORD s_leave_next;
+static int s_new_game;              /* the last screen was New Game */
+
+/* A menu waits for the player: its screen has a focus (a movie's has none). */
+int video_settings_menu_open(void)
+{
+    uint32_t screen = s_menu_screen, focus = 0;
+    if (!s_in_menu || s_loading || !screen) return 0;
+    guest_read(screen + 0x198u, &focus);
+    return focus != 0;
+}
+
 void video_settings_menu_screen(uint32_t screen, const char *name)
 {
     char lower[160], *page, *extension;
@@ -4456,6 +4890,13 @@ void video_settings_menu_screen(uint32_t screen, const char *name)
     s_scroll_page = SCROLL_NONE;
     s_tidy = TIDY_NONE;
     s_prompt_hover = (MenuPrompt){0};
+    s_pad_page = strstr(lower, "\\controlsetup.") != NULL;
+    s_saves_page = strstr(lower, "\\ingamesavelist.") ? SAVE_PAGE_SAVE : strstr(lower, "\\ingameloadlist.") ? SAVE_PAGE_LOAD : SAVE_PAGE_NONE;
+    s_saves_held = 1;
+    quick_save_page(s_saves_page);
+    /* New Game, then the game's start with no other menu between. */
+    if (strstr(lower, "\\gamestart.") && s_new_game) quick_save_new_game();
+    s_new_game = strstr(lower, "\\newgame.") != NULL;
     if (!strstr(lower, "\\screens\\")) {
         s_menu_screen = 0;
         return;
@@ -4467,7 +4908,7 @@ void video_settings_menu_screen(uint32_t screen, const char *name)
     if (!strcmp(page, "options") || !strcmp(page, "ingameoptionsmenu")) s_tidy = TIDY_ENTRIES;
     else if (!strcmp(page, "controlsetup")) s_tidy = TIDY_BUTTONS;
     else if (strstr(page, "gameoptions") || !strcmp(page, "ingameoptions") || strstr(page, "soundvideo") ||
-             strstr(page, "videooptions") || strstr(page, "pccontrols") || strstr(page, "pcsettings") || strstr(page, "controladvanced") || strstr(page, "controlsetup")) s_tidy = TIDY_ROWS;
+             strstr(page, "videooptions") || strstr(page, "pccontrols") || strstr(page, "pcsettings") || strstr(page, "controladvanced") || strstr(page, "controlsetup") || s_saves_page) s_tidy = TIDY_ROWS;
     for (n = 0; n < MENU_COUNT; n++) {
         if (!_stricmp(page, k_menus[n].page)) s_scroll_page = SCROLL_VIDEO;
         if (!_stricmp(page, k_menus[n].controls)) s_scroll_page = SCROLL_CONTROLS;
@@ -5048,6 +5489,9 @@ static void controls_set(int bind, int key)
     int old = s_binds[bind], other;
     if (key < 0 || key >= KEY_PRESS) key = 0;
     controls_show(bind, key);
+    /* The row is there with the wheel off, its key then doing nothing: one
+     * chosen for it turns it on (issue #62). A key swapped to it does not. */
+    if (bind == BIND_WHEEL && key) s_wheel_asked = 1;
     if (key == old) return;
     for (other = 0; key && other < BIND_COUNT; other++)
         if (other != bind && s_binds[other] == key) {
@@ -5130,20 +5574,29 @@ static void capture_step(void)
     }
 }
 
+/* -1 while a row waits for its key: that press is not for the game. */
+int video_settings_quick_keys(void)
+{
+    extern int xbox_KbmKeyDown(int code);
+    if (s_capture) return -1;
+    return (xbox_KbmKeyDown(k_keys[s_binds[BIND_QUICK_SAVE]].code) ? 1 : 0) |
+           (xbox_KbmKeyDown(k_keys[s_binds[BIND_QUICK_LOAD]].code) ? 2 : 0);
+}
+
 /* The rows as the player steps them (left and right, the wheel). */
+static uint32_t s_controls_seen;        /* the history these rows were put into */
 static void controls_watch(void)
 {
     static DWORD next;
-    static uint32_t seen;
     uint32_t items, value;
     int b;
     if ((int32_t)(GetTickCount() - next) < 0) return;
     next = GetTickCount() + 100;
     if (!(items = history_items("pccontrols.hst", BIND_COUNT))) return;
-    if (items != seen) {
+    if (items != s_controls_seen) {
         /* The history starts at the patch's keys; a change since is put back. */
         for (b = 0; b < BIND_COUNT; b++) item_write(items, b + 1, s_binds[b]);
-        seen = items;
+        s_controls_seen = items;
         return;
     }
     for (b = 0; b < BIND_COUNT && guest_read(items + 8u * (uint32_t)b, &value); b++)
@@ -5271,6 +5724,68 @@ static int menu_scroll_by(int notches)
     return 1;
 }
 
+static int save_row(uint32_t actor)
+{
+    char name[32], *end;
+    long row;
+    if (!s_saves_page || !actor || !widget_name(actor, name, sizeof name) || _strnicmp(name, "save", 4) || !name[4]) return -1;
+    row = strtol(name + 4, &end, 10);
+    return !*end && row >= 0 && row < SAVE_ROWS ? (int)row : -1;
+}
+
+/* `text` over a row's filler (add_save_texts): `room` characters, the last a
+ * '.', or it is not one. */
+static void save_row_text(uint32_t widget, const char *text, int room)
+{
+    uint32_t string = guest_call(sub_0004C3E0, widget, 0, NULL), last, end;
+    if (string < 0x10000u || !guest_read((string + room - 1) & ~3u, &last) || !guest_read((string + room) & ~3u, &end) ||
+            (last >> (8 * ((string + room - 1) & 3u)) & 0xFF) != '.' || (end >> (8 * ((string + room) & 3u)) & 0xFF)) return;
+    strncpy((char *)((uintptr_t)string + g_xbox_mem_offset), text, (size_t)room - 2);
+}
+
+static void save_choose(int row)
+{
+    if (!quick_save_choose(row)) return;
+    s_leave = 1;
+    s_leave_next = GetTickCount();
+}
+
+/* The Save and Load pages' rows, a row chosen with A or Enter, and the way
+ * back to play once a save is to be made: the page closed (B), then the pause
+ * menu (Start), each pressed again if it is still there a second later. */
+static void saves_frame(void)
+{
+    uint32_t actor, focus = 0;
+    int pad, n, row, down = 0, focused;
+    if (s_leave) {
+        if (!s_in_menu) s_leave = 0;
+        else if ((int32_t)(GetTickCount() - s_leave_next) >= 0 && video_settings_menu_open()) {
+            if (s_leave == 1 && !s_saves_page) s_leave = s_pause_menu ? 2 : 0;
+            if (s_leave) press(s_leave == 1 ? "B" : "START", 1);
+            s_leave_next = GetTickCount() + 1000;
+        }
+        if (s_leave == 1 && s_pause_menu && video_settings_menu_open()) { s_leave = 2; s_leave_next = GetTickCount() + 150; }
+        return;
+    }
+    if (!s_saves_page || !s_in_menu || !s_menu_screen) return;
+    guest_read(s_menu_screen + 0x198u, &focus);
+    focused = save_row(focus);
+    if (!guest_read(s_menu_screen + 0x9Cu, &actor)) return;
+    for (n = 0; actor && n < 2048; n++, actor = next_actor(actor)) {
+        char name[32], label[SAVE_LABEL], value[SAVE_VALUE];
+        if (!is_widget(actor) || !widget_name(actor, name, sizeof name) || _strnicmp(name, "save", 4)) continue;
+        row = atoi(name + 4);
+        if (row < 0 || row >= SAVE_ROWS) continue;
+        quick_save_row(row, focused, label, value);
+        if (strstr(name, "ValueWidget")) save_row_text(actor, value, SAVE_VALUE);
+        else save_row_text(actor, label, SAVE_LABEL);
+    }
+    for (pad = 0; pad < PAD_RECORDS; pad++)
+        if (*pad_word(pad, 0) && *pad_word(pad, 0x18) & PAD_A) down = 1;
+    if (down && !s_saves_held && focused >= 0) save_choose(focused);
+    s_saves_held = down;
+}
+
 static void menu_pointer(void)
 {
     static int pointer_on, enter_was;
@@ -5359,6 +5874,12 @@ static void menu_pointer(void)
             pressed = 0;
         }
     }
+    if (s_saves_page) {             /* a save row is chosen, not stepped */
+        if ((pressed & 1) && save_row(hovered) >= 0) save_choose(save_row(hovered));
+        else if (pressed & 2) press("B", 1);
+        if (wheel) press(wheel > 0 ? "UP" : "DOWN", wheel > 0 ? wheel : -wheel);
+        return;
+    }
     if (pressed & 1) {
         if (hovered && !wrap_option(hovered, 1)) press(is_option_row(hovered) ? "RIGHT" : "A", 1);
     } else if (pressed & 2) {
@@ -5396,15 +5917,18 @@ static void load_pc_cursor(void)
     free(pixels);
 }
 
+static SRWLOCK s_watch_lock = SRWLOCK_INIT;     /* a look at the game's memory (video_settings_hold) */
+static uint32_t s_video_seen;                   /* the history the settings were put into */
+
 static DWORD WINAPI video_watch(LPVOID unused)
 {
-    uint32_t seen = 0;
     int window_fullscreen = 0;
     (void)unused;
-    for (;;) {
+    for (;; ReleaseSRWLockExclusive(&s_watch_lock)) {
         uint32_t items, value;
         int s, changed = 0, now_fullscreen;
         Sleep(100);
+        AcquireSRWLockExclusive(&s_watch_lock);
 
         /* Alt+Enter: the page follows the window. */
         now_fullscreen = xbox_FramebufferFullscreen();
@@ -5413,19 +5937,28 @@ static DWORD WINAPI video_watch(LPVOID unused)
             if (now_fullscreen != s_values[SET_DISPLAY]) {
                 s_values[SET_DISPLAY] = now_fullscreen;
                 changed = 1;
-                if (seen) item_write(seen, SET_DISPLAY + 1, now_fullscreen);
+                if (s_video_seen) item_write(s_video_seen, SET_DISPLAY + 1, now_fullscreen);
             }
         }
 
         items = history_items("video.hst", SETTING_COUNT);
         follow_menus();
-        if (items != seen && items) {
+        if (s_values[SET_ICONS] == ICONS_AUTO) apply_icons();
+        if (items != s_video_seen && items) {
             fprintf(stderr, "[VIDEO] options page values at 0x%08X\n", items);
             /* The history starts at the saved settings; one changed since
              * (Alt+Enter) is put back on the page. */
             for (s = 0; s < SETTING_COUNT; s++) item_write(items, s + 1, s_values[s]);
         }
-        seen = items;
+        s_video_seen = items;
+        if (s_wheel_asked) {
+            s_wheel_asked = 0;
+            if (!s_values[SET_WEAPON_WHEEL]) {
+                s_values[SET_WEAPON_WHEEL] = 1;
+                changed = 1;
+                if (items) item_write(items, SET_WEAPON_WHEEL + 1, 1);
+            }
+        }
         for (s = 0; items && s < SETTING_COUNT && guest_read(items + 8u * (uint32_t)s, &value); s++) {
             int v = clamp((int)value, 0, k_settings[s].count - 1);
             if ((int)value != v) item_write(items, s + 1, v);
@@ -5443,6 +5976,80 @@ static DWORD WINAPI video_watch(LPVOID unused)
         }
     }
     return 0;
+}
+
+/* The settings stay the player's of now: a load's pages are given them as a
+ * new history's are. */
+void video_settings_hold(int on)
+{
+    if (on) { AcquireSRWLockExclusive(&s_watch_lock); return; }
+    s_video_seen = s_controls_seen = 0;
+    follow_menus();
+    ReleaseSRWLockExclusive(&s_watch_lock);
+}
+
+/* "5. Reactor Core", in the game's language. */
+void video_settings_level_title(const char *level, char *title, size_t size)
+{
+    static const int languages[] = {1, 3, 4, 7, 6};     /* video_settings_language's, as the titles are */
+    int language = video_settings_language(), l, k;
+    for (l = COUNT(languages) - 1; l > 0 && languages[l] != language; l--) {}
+    for (k = 0; k < COUNT(k_levels); k++)
+        if (!_stricmp(level, k_levels[k].level) && s_level_titles[l][k][0]) {
+            snprintf(title, size, "%d. %s", k_levels[k].chapter, s_level_titles[l][k]);
+            return;
+        }
+    snprintf(title, size, "%s", *level ? level : "Saved game");
+}
+
+/* Which of the game's four files is played, 1 to 4, or 0 when nothing is
+ * saved ("continue without saving"): MemoryUnit.hst's "CurrentSaveSlot" (key
+ * 10) and "Continue Without Save" (key 1). */
+int video_settings_game_file(void)
+{
+    uint32_t items = history_items("memoryunit.hst", 10), unsaved, slot;
+    if (!items || !guest_read(items, &unsaved) || unsaved || !guest_read(items + 9u * 8u, &slot) || slot > 3u) return 0;
+    return (int)slot + 1;
+}
+
+/* The title and its menus: no file is chosen yet. */
+int video_settings_at_title(void)
+{
+    return s_front_end;
+}
+
+void video_settings_state(XboxState *state)
+{
+    struct { int front_end, pause_menu, cinema, loading, in_menu, flying, indoor, shadow_indoor; } now = {
+        s_front_end, s_pause_menu, s_cinema, s_loading, s_in_menu, s_flying_level, s_indoor_level, s_shadow_indoor};
+    if (!xbox_StateBlock(state, "screen", 1)) {
+        xbox_StateRefuse(state, "it was made by another version");
+        return;
+    }
+    xbox_StateValue(state, &now, sizeof now);
+    xbox_StateVariable(state, "level_name", s_level_name, sizeof s_level_name);
+    if (state->pass != XBOX_STATE_LOAD) return;
+    s_front_end = now.front_end;
+    s_pause_menu = now.pause_menu;
+    s_cinema = now.cinema;
+    s_loading = now.loading;
+    s_in_menu = now.in_menu;
+    s_flying_level = now.flying;
+    s_indoor_level = now.indoor;
+    s_shadow_indoor = now.shadow_indoor;
+    s_menu_screen = 0;                  /* saves are of play: no menu is up */
+    s_saves_page = SAVE_PAGE_NONE;
+    s_leave = 0;
+    s_pads_loaded = 1;
+    s_option_row_count = 0;
+    s_scroll_page = SCROLL_NONE;
+    s_tidy = TIDY_NONE;
+    s_prompt_hover = (MenuPrompt){0};
+    s_menu_screens++;
+    nv2a_gpu_set_shadow_indoor(s_shadow_indoor);
+    apply_aspect();
+    apply_dlaa_scene();
+    apply_frames();
 }
 
 /* turok_settings.ini's folder, where the player's own files are looked for. */

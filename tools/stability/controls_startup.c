@@ -30,7 +30,7 @@ static void controls_show(int bind, int key) { (void)bind; (void)key; }
 #undef GetModuleFileNameA
 static const int custom[BIND_COUNT] = {
     'I', 'K', 'J', 'L', 'U', 'O', VK_RETURN, VK_SHIFT, 'N', 'M', 'P', VK_TAB,
-    'F', 'R', 'T', VK_F2, KEY_MOUSE_5, KEY_WHEEL_UP, 'H', 'B', VK_F4, 0,
+    'F', 'R', 'T', VK_F2, KEY_MOUSE_5, KEY_WHEEL_UP, 'H', 'B', VK_F4, 0, VK_F6, VK_F7,
 };
 static XBOX_INPUT_STATE poll(void) { XBOX_INPUT_STATE s;kbm_state(&s);return s; }
 static void check_saved(void)
@@ -81,6 +81,13 @@ int main(int argc,char **argv)
     keys['U']=1;assert(video_settings_weapon_input() & (1u<<1));keys['U']=0;
     controls_set(BIND_WEAPON_FIRST + 1, 0);
     keys['U']=1;assert(!(video_settings_weapon_input() & (1u<<1)));keys['U']=0;
+    /* A key chosen for the weapon wheel asks for it to be on; unbinding it, or a key another action's change leaves it, does not. */
+    assert(!s_wheel_asked);
+    controls_set(BIND_WHEEL, 0);assert(!s_wheel_asked);
+    controls_set(BIND_WHEEL, key_index('Y'));assert(s_wheel_asked);s_wheel_asked=0;
+    controls_set(BIND_WHEEL, key_index('Y'));assert(s_wheel_asked);s_wheel_asked=0;
+    controls_set(BIND_JUMP, key_index('Y'));assert(k_keys[s_binds[BIND_WHEEL]].code == VK_RETURN && !s_wheel_asked);
+    controls_set(BIND_WHEEL, 0);controls_set(BIND_JUMP, key_index(VK_RETURN));assert(!s_wheel_asked);
     /* Arrow keys belong to menus, or to the one gameplay action selected. */
     s_binds[BIND_LEFT]=key_index(VK_LEFT);apply_bindings();keys[VK_LEFT]=1;s=poll();
     assert(s.Gamepad.sThumbLX==-32767 && !(s.Gamepad.wButtons & XBOX_GAMEPAD_DPAD_LEFT));
@@ -101,6 +108,6 @@ int main(int argc,char **argv)
     s_binds[BIND_FIRE]=key_index(KEY_MOUSE_4);apply_bindings();mouse[3]=1;s=poll();assert(s.Gamepad.bAnalogButtons[XBOX_BUTTON_RTRIGGER]==255);mouse[3]=0;
     s_binds[BIND_NEXT]=key_index(KEY_WHEEL_DOWN);apply_bindings();wheel=-1;s=poll();assert(s.Gamepad.bAnalogButtons[XBOX_BUTTON_X]==255);
     DeleteFileA(s_ini_path);RemoveDirectoryA(test_directory);
-    puts("PASS: weapon defaults, saved key conflicts, live swaps and unbinding, mouse buttons, wheel and independent menu controls");
+    puts("PASS: weapon defaults, saved key conflicts, live swaps and unbinding, the weapon wheel on with its key, mouse buttons, wheel and independent menu controls");
     return 0;
 }

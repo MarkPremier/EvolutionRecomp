@@ -82,7 +82,12 @@ def game_functions(root, output):
         settings[settings.index("/* ── Crosshair (issue #42)"):settings.index("static void apply_setting(")],
         encoding="utf-8")
     (output / "pc_icons_under_test.inc").write_text(
-        settings[settings.index("/* ── PC button icons"):settings.index("static void item_write(uint32_t items, int item, int value)\n{")], encoding="utf-8")
+        settings[settings.index("/* ── PC button icons"):settings.index("/* ── The controllers' pictures")], encoding="utf-8")
+    (output / "menu_input_under_test.inc").write_text(
+        settings[settings.index("enum { SET_RESOLUTION"):settings.index("/* ── Archives")] +
+        settings[settings.index("/* Menus act on the press (issue #63)"):settings.index("/* The game's language for Options.hst's item 6")] +
+        settings[settings.index("/* ── The controllers' pictures"):settings.index("static void item_write(uint32_t items, int item, int value)\n{")],
+        encoding="utf-8")
     (output / "video_settings_under_test.inc").write_text(
         settings[settings.index("enum { SET_RESOLUTION"):settings.index("/* Mouse look's state")] +
         settings[settings.index("#define TEXT_ENTRY"):settings.index("/* Then the controls page's:")] +
@@ -257,7 +262,9 @@ def main():
         ("game_files.c", ["user32.lib", "gdi32.lib"]),
         ("video_settings.c", ["user32.lib", "gdi32.lib"]),
         ("controls_startup.c", ["user32.lib"]),
+        ("quick_save.c", []),
         ("pc_icons.c", ["user32.lib"]),
+        ("menu_input.c", ["user32.lib"]),
         ("crosshair.c", []),
         ("controller_aim.c", []),
         ("pickup_distance.c", []),

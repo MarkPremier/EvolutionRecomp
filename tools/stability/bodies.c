@@ -15,6 +15,12 @@ _Thread_local uint32_t g_eax, g_ecx, g_edx, g_esp;
 #endif
 #include "bodies_under_test.inc"
 
+/* Quick saves are not tried here (quick_save.c). */
+void xbox_StateVariable(XboxState *state, const char *name, void *data, size_t bytes)
+{
+    (void)state; (void)name; (void)data; (void)bytes;
+}
+
 #define GAME_OBJECT  0x300000u
 #define GAME_TABLE   0x301000u
 #define ACTOR_TABLE  0x302000u

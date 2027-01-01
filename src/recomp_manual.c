@@ -3110,9 +3110,14 @@ static void subtitles(void);   /* below */
 static void mark_voices(void);
 static void sound_fades(void);
 
+extern void quick_save_frame(void);     /* quick_save.c */
+
 void sub_0002F580(void)
 {
+    quick_save_frame();                 /* here only: a load goes on from its save's own */
+    video_settings_pads_before();
     sub_0002F580_body();
+    video_settings_pads_after();
     video_settings_mouse_look();
     subtitles();
     mark_voices();
@@ -3352,9 +3357,9 @@ static float water_heard(float distance)
 }
 
 extern void sub_000D5530(void);
+static struct { uint32_t sound; float near_distance, set; } s_water_known[8];
 static void water_fades(uint32_t actor)
 {
-    static struct { uint32_t sound; float near_distance, set; } known[8];
     static int next, on = -1;
     uint32_t engine = TUROK_MEM32(0x00254530u), sounds = TUROK_MEM32(actor + 0x1E0u), at, end;
     if (on < 0) { const char *text = getenv("RECOMP_WATER_FADE"); on = !text || atoi(text) != 0; }
@@ -3374,12 +3379,12 @@ static void water_fades(uint32_t actor)
             distance += d * d;
         }
         now = guest_float(place + 0x18u);
-        for (i = 0; i < 8 && known[i].sound != sound; i++) {}
-        if (i == 8) { i = next; next = (next + 1) % 8; known[i].sound = sound; known[i].set = -1.0f; }
-        if (now != known[i].set) known[i].near_distance = now;    /* a new sound, or one the game gave its own */
-        set = known[i].near_distance * water_heard(sqrtf(distance));
+        for (i = 0; i < 8 && s_water_known[i].sound != sound; i++) {}
+        if (i == 8) { i = next; next = (next + 1) % 8; s_water_known[i].sound = sound; s_water_known[i].set = -1.0f; }
+        if (now != s_water_known[i].set) s_water_known[i].near_distance = now;    /* a new sound, or one the game gave its own */
+        set = s_water_known[i].near_distance * water_heard(sqrtf(distance));
         if (set < 0.001f) set = 0.001f;
-        known[i].set = set;
+        s_water_known[i].set = set;
         if (set == now) continue;
         eax = g_eax; ecx = g_ecx; edx = g_edx;
         g_esp -= 16;
@@ -3908,16 +3913,17 @@ static uint32_t s_player_path;  /* the local player's path component, last seen 
  * run under a quarter of a second is ignored. At 60 fps and below nothing
  * changes. RECOMP_PATH_RESTART_FIX=0 runs every firing. */
 extern void sub_000A7F50_gen(void);
+static uint32_t s_path_event, s_path_actor;
+
 void sub_000A7F50(void)
 {
     static int enabled = -1;
-    static uint32_t last_event, last_actor;
     uint32_t event = g_ecx, actor = TUROK_MEM32(g_esp + 0xCu);
     if (enabled < 0) enabled = !(getenv("RECOMP_PATH_RESTART_FIX") && *getenv("RECOMP_PATH_RESTART_FIX") == '0');
     if (enabled && event && actor && (TUROK_MEM32(event + 0x28u) & 2u)) {
         uint32_t holder = TUROK_MEM32(actor + 0x1F4u), component = holder ? TUROK_MEM32(holder + 0x20u) : 0u;
         float seconds = frame_seconds(), at = component ? guest_float(component + 8u) : 0.0f;
-        if (event == last_event && actor == last_actor && component && at > 0.0f && at < 0.25f &&
+        if (event == s_path_event && actor == s_path_actor && component && at > 0.0f && at < 0.25f &&
             seconds > 0.0f && seconds < 1.0f / 60.0f) {
             if (fall_trace()) {
                 static unsigned shown;
@@ -3927,8 +3933,8 @@ void sub_000A7F50(void)
             g_esp += 16u;   /* ret 0xC */
             return;
         }
-        last_event = event;
-        last_actor = actor;
+        s_path_event = event;
+        s_path_actor = actor;
     }
     sub_000A7F50_gen();
 }
@@ -5471,26 +5477,55 @@ static float line_heard(uint32_t sound)
     return !(gain > 0) ? 0.0f : gain > 1.0f ? 1.0f : gain;
 }
 
+/* A word from the recompilation itself, in the subtitles' place (quick_save.c). */
+#define NOTICE_MS 1800u
+static const char *s_notice;
+static uint32_t s_notice_at;
+
+void overlay_notice(const char *text)
+{
+    s_notice = text;
+    s_notice_at = video_settings_ticks();
+}
+
+/* What is said, and the notice under it; `lines` has room for one more. */
+static void said_lines(SubtitleLine *lines, int count)
+{
+    uint32_t age = video_settings_ticks() - s_notice_at;
+    if (s_notice && age >= NOTICE_MS) s_notice = NULL;
+    if (s_notice) {
+        lines[count].speaker = "";
+        lines[count].text = s_notice;
+        lines[count].shown = age + 300u > NOTICE_MS ? (float)(NOTICE_MS - age) / 300.0f : 1.0f;
+        lines[count++].story = 0;
+    }
+    overlay_subtitles(count ? (uint32_t)subtitles_build(lines, count, nv2a_gpu_presented_aspect(),
+                                                        /* in the bar, or clear of the wheel's weapons */
+                                                        video_settings_in_cutscene() || s_overlay_wheel, s_subtitles) : 0);
+}
+
+static struct { uint32_t sound, recording, age, quiet; } s_spoken[SPOKEN_MAX];
+static int s_spoken_count;
+
 /* Once a frame (sub_0002F580). */
 static void subtitles(void)
 {
-    static struct { uint32_t sound, recording, age, quiet; } spoken[SPOKEN_MAX];
-    static int spoken_count, trace = -1;
+    static int trace = -1;
     static uint32_t last;
     const int wanted = video_settings_subtitles();
     uint32_t engine = TUROK_MEM32(SOUND_ENGINE), list, node, now = video_settings_ticks(), passed = now - last;
     uint32_t eax = g_eax, ecx = g_ecx, edx = g_edx;
-    SubtitleLine lines[SPOKEN_MAX];
+    SubtitleLine lines[SPOKEN_MAX + 1];
     int i, k, guard, count = 0;
 
     last = now;
     if (trace < 0) trace = getenv("RECOMP_VOICE_TRACE") != NULL;
     if (s_movie && now - s_movie_at < OVERLAY_KEEP_MS) return;           /* the game's frames go on under a video */
     s_movie = 0;
-    if (!wanted || !engine) { spoken_count = 0; overlay_subtitles(0); return; }
-    if (!video_settings_playing()) { overlay_subtitles(0); return; }     /* a menu over it: the clock stops too */
+    if (!wanted || !engine) { s_spoken_count = 0; said_lines(lines, 0); return; }
+    if (!video_settings_playing()) { said_lines(lines, 0); return; }     /* a menu over it: the clock stops too */
     if (passed > 1000u) passed = 0;
-    for (i = 0; i < spoken_count; i++) { spoken[i].age += passed; spoken[i].quiet += passed; }
+    for (i = 0; i < s_spoken_count; i++) { s_spoken[i].age += passed; s_spoken[i].quiet += passed; }
     list = engine + 0x213Cu;
     for (node = TUROK_MEM32(list), guard = 0; node && node != list && guard < 4096; node = TUROK_MEM32(node), guard++) {
         uint32_t sound = TUROK_MEM32(node + 8u), data = TUROK_MEM32(sound + 8u), state = TUROK_MEM32(sound + 0x48u), recording;
@@ -5506,30 +5541,28 @@ static void subtitles(void)
             }
             continue;
         }
-        for (i = 0; i < spoken_count && (spoken[i].sound != sound || spoken[i].recording != recording); i++) {}
-        if (i < spoken_count && spoken[i].quiet > passed + 100u) spoken[i].age = 0;      /* said again */
-        if (i == spoken_count) {
+        for (i = 0; i < s_spoken_count && (s_spoken[i].sound != sound || s_spoken[i].recording != recording); i++) {}
+        if (i < s_spoken_count && s_spoken[i].quiet > passed + 100u) s_spoken[i].age = 0;      /* said again */
+        if (i == s_spoken_count) {
             float heard = line_heard(sound);
             if (heard < 0.2f) continue;
-            if (spoken_count == SPOKEN_MAX) memmove(spoken, spoken + 1, sizeof *spoken * (size_t)--spoken_count);
-            i = spoken_count++;
-            spoken[i].sound = sound;
-            spoken[i].recording = recording;
-            spoken[i].age = 0;
+            if (s_spoken_count == SPOKEN_MAX) memmove(s_spoken, s_spoken + 1, sizeof *s_spoken * (size_t)--s_spoken_count);
+            i = s_spoken_count++;
+            s_spoken[i].sound = sound;
+            s_spoken[i].recording = recording;
+            s_spoken[i].age = 0;
             if (trace) fprintf(stderr, "[VOICE] t %u line %u recording %u heard %.2f\n", now, TUROK_MEM32(data + 4u), recording, heard);
         }
-        spoken[i].quiet = 0;
+        s_spoken[i].quiet = 0;
     }
     g_eax = eax; g_ecx = ecx; g_edx = edx;
-    for (i = k = 0; i < spoken_count; i++) {
-        if (!subtitles_line(spoken[i].recording, spoken[i].age, spoken[i].quiet, &lines[count])) continue;
+    for (i = k = 0; i < s_spoken_count; i++) {
+        if (!subtitles_line(s_spoken[i].recording, s_spoken[i].age, s_spoken[i].quiet, &lines[count])) continue;
         count++;
-        spoken[k++] = spoken[i];
+        s_spoken[k++] = s_spoken[i];
     }
-    spoken_count = k;
-    overlay_subtitles(count ? (uint32_t)subtitles_build(lines, count, nv2a_gpu_presented_aspect(),
-                                                        /* in the bar, or clear of the wheel's weapons */
-                                                        video_settings_in_cutscene() || s_overlay_wheel, s_subtitles) : 0);
+    s_spoken_count = k;
+    said_lines(lines, count);
 }
 
 /* The four story videos run apart from all that, with sound of their own. The
@@ -6044,9 +6077,10 @@ static float frame_seconds(void)
     return timing ? guest_float(timing + 0x5Cu) : 0.0f;
 }
 
+static uint32_t s_climb_player;          /* ... and whose */
+
 void sub_00144B90(void)
 {
-    static uint32_t last_player;
     static float last_head;               /* the head at the last climbing test, still under */
     static clock_t last_time;
     uint32_t player = g_ecx, caller = TUROK_MEM32(g_esp), head = TUROK_MEM32(player + 0x3CCu);
@@ -6059,13 +6093,13 @@ void sub_00144B90(void)
      * test (0x14DA48) also runs when the player falls in or dives, and a
      * lift there kept them on top of the water. */
     if (player != TUROK_MEM32(0x257E90u) || !head || caller != 0x00151D9Du) return;
-    climbing = last_player == player && now - last_time < CLOCKS_PER_SEC / 5 && head_y > last_head;
+    climbing = s_climb_player == player && now - last_time < CLOCKS_PER_SEC / 5 && head_y > last_head;
     step = head_y - last_head;
     if (g_eax) {                          /* still under: remember where */
-        last_player = player; last_head = head_y; last_time = now;
+        s_climb_player = player; last_head = head_y; last_time = now;
         return;
     }
-    last_player = 0;
+    s_climb_player = 0;
     if (!climbing || dt <= 0.0f || dt >= 1.0f / 61.0f || step > 0.3f) return;
     lift = 0.15f - step * 0.5f;
     if (lift <= 0.0f) return;
@@ -6382,10 +6416,11 @@ void sub_0017F8C0(void)
     sub_0017F8C0_gen();
 }
 
+static struct { uint32_t player; float vx, vz, since; } s_bob[4];
+
 void sub_00149BE0(void)
 {
     static int trace = -1, steps = -1;
-    static struct { uint32_t player; float vx, vz, since; } smooth[4];
     uint32_t player = g_ecx, old_x = 0, old_z = 0, new_x = 0, new_z = 0;
     float dt = guest_float(g_esp + 4u), dx = 0, dz = 0, vx = 0, vz = 0;
     float seen = dt, wait = 0;
@@ -6398,12 +6433,12 @@ void sub_00149BE0(void)
     }
     if (player && dt > 0.001f && dt < 0.5f) {
         float x = guest_float(player + 0x38u), z = guest_float(player + 0x40u), speed, k;
-        for (i = 0; i < 4 && smooth[i].player != player; i++) {}
+        for (i = 0; i < 4 && s_bob[i].player != player; i++) {}
         if (i == 4) {   /* a new player: take a free or the first slot, starting from rest */
-            for (i = 0; i < 4 && smooth[i].player; i++) {}
+            for (i = 0; i < 4 && s_bob[i].player; i++) {}
             if (i == 4) i = 0;
-            smooth[i].player = player;
-            smooth[i].vx = smooth[i].vz = smooth[i].since = 0;
+            s_bob[i].player = player;
+            s_bob[i].vx = s_bob[i].vz = s_bob[i].since = 0;
         }
         slot = i;
         dx = x - guest_float(player + 0xACu);
@@ -6413,25 +6448,25 @@ void sub_00149BE0(void)
         speed = sqrtf(vx * vx + vz * vz);
         if (!isfinite(speed) || speed > BOB_MAX_SPEED) vx = vz = 0;
         k = 1.0f - expf(-dt / BOB_SMOOTH_SECONDS);
-        smooth[slot].vx += (vx - smooth[slot].vx) * k;
-        smooth[slot].vz += (vz - smooth[slot].vz) * k;
+        s_bob[slot].vx += (vx - s_bob[slot].vx) * k;
+        s_bob[slot].vz += (vz - s_bob[slot].vz) * k;
         old_x = TUROK_MEM32(player + 0xACu);
         old_z = TUROK_MEM32(player + 0xB4u);
         if (steps && dt < STEP_FRAME) {
             seen = STEP_FRAME;
             if (TUROK_MEM32(player + 0x45Cu) & 0x80u) {   /* wading: a look every 60th */
-                smooth[slot].since += dt;
+                s_bob[slot].since += dt;
                 /* a little early, or 61 fps would look at half its frames and miss steps */
-                if (smooth[slot].since >= 0.9f * STEP_FRAME) smooth[slot].since = 0;
+                if (s_bob[slot].since >= 0.9f * STEP_FRAME) s_bob[slot].since = 0;
                 else seen = STEP_SHORT_FRAME;
             } else {
-                smooth[slot].since = 0;
+                s_bob[slot].since = 0;
             }
             put_guest_float(g_esp + 4u, seen);
             s_bob_seconds = dt;
         }
-        put_guest_float(player + 0xACu, x - smooth[slot].vx * seen);
-        put_guest_float(player + 0xB4u, z - smooth[slot].vz * seen);
+        put_guest_float(player + 0xACu, x - s_bob[slot].vx * seen);
+        put_guest_float(player + 0xB4u, z - s_bob[slot].vz * seen);
         new_x = TUROK_MEM32(player + 0xACu);
         new_z = TUROK_MEM32(player + 0xB4u);
     }
@@ -6450,7 +6485,7 @@ void sub_00149BE0(void)
         fprintf(stderr, "[BOB] dt %.4f move %.4f %.4f (%.2f/s, smoothed %.2f/s) y %.4f x %.4f z %.4f "
                         "second %.4f %.4f state %u t %.3f\n",
                 dt, dx, dz, sqrtf(vx * vx + vz * vz),
-                slot >= 0 ? sqrtf(smooth[slot].vx * smooth[slot].vx + smooth[slot].vz * smooth[slot].vz) : 0.0f,
+                slot >= 0 ? sqrtf(s_bob[slot].vx * s_bob[slot].vx + s_bob[slot].vz * s_bob[slot].vz) : 0.0f,
                 guest_float(player + 0x40Cu), guest_float(player + 0x408u), guest_float(player + 0x410u),
                 guest_float(player + 0x1A70u), guest_float(player + 0x1A74u),
                 state ? TUROK_MEM32(state) : 0u, state ? guest_float(state + 0x10u) : 0.0f);
@@ -7507,6 +7542,7 @@ extern void sub_0014A020_gen(void);
 extern void sub_001425C0_gen(void);
 static float s_move_seconds;
 static uint32_t s_move_frames;        /* on-foot movement updates so far */
+static uint32_t s_window_player;      /* whose stalled frames are being counted, or 0 */
 static float s_last_move_seconds;
 static uint32_t s_stall_player, s_stall_saved, s_stall_set;
 
@@ -7534,15 +7570,15 @@ void sub_001425C0(void)
      * (returning to 0x1573D8, with the movement's 0x14A4CA two slots up). */
     uint32_t caller = TUROK_MEM32(g_esp);
     int from_move = caller == 0x0014A4CAu || (caller == 0x001573D8u && TUROK_MEM32(g_esp + 8u) == 0x0014A4CAu);
-    static uint32_t window_player, window_frame;
+    static uint32_t window_frame;
     static float window_seconds, window_y;   /* the stalled frames so far, and the height before them */
     if (enabled < 0) enabled = !(getenv("RECOMP_FALL_STALL_FIX") && *getenv("RECOMP_FALL_STALL_FIX") == '0');
     if (enabled && from_move && state && TUROK_MEM32(state) == 6u &&
         s_move_seconds > 0.0f && s_move_seconds < 1.0f / 30.0f) {
         float y = guest_float(player + 0x3Cu), last = guest_float(player + 0xB0u);
         if (fabsf(y - last) < 0.0005f) {
-            if (window_player != player || window_frame + 1u != s_move_frames) {
-                window_player = player;
+            if (s_window_player != player || window_frame + 1u != s_move_frames) {
+                s_window_player = player;
                 window_seconds = 0.0f;
                 window_y = last;
             }
@@ -7560,7 +7596,7 @@ void sub_001425C0(void)
                 TUROK_MEM32(player + 0xB0u) = s_stall_set;
             }
         } else {
-            window_player = 0;
+            s_window_player = 0;
         }
     }
     sub_001425C0_gen();
@@ -9574,3 +9610,67 @@ NATIVE_D3D(0019E2E8)
 NATIVE_D3D(0019E3B6)
 NATIVE_D3D(0019E7C8)
 #undef NATIVE_D3D
+
+/* ── A quick save's part of this file (quick_save.c) ───────────────
+ *
+ * What is kept here of the game's own things goes with it: into the save and
+ * back. What only spans a frame, or is remembered by the clock, starts over. */
+#ifdef RECOMP_WEAPON_WHEEL
+#include "kernel/state_save.h"
+#include "shadow_level.h"
+
+void recomp_manual_state(XboxState *state)
+{
+#define KEPT(variable) xbox_StateVariable(state, #variable, (void *)&variable, sizeof variable)
+    KEPT(s_dsound);
+    KEPT(s_shadow_distance); xbox_StateVariable(state, "shadow_game", &s_game_shadow_distance, sizeof s_game_shadow_distance);
+    KEPT(s_flushed); KEPT(s_flushed_next);
+    KEPT(s_wobble_clocks); KEPT(s_fire_clocks);
+    KEPT(s_keep_defs); KEPT(s_keep_count); KEPT(s_keep_applied);
+    xbox_StateVariable(state, "part_stamps", s_particle_stamps, sizeof s_particle_stamps);
+    xbox_StateVariable(state, "part_stamp", &s_particle_stamp, sizeof s_particle_stamp);
+    xbox_StateVariable(state, "part_manager", &s_particle_manager, sizeof s_particle_manager);
+    xbox_StateVariable(state, "part_frame", &s_particle_frame, sizeof s_particle_frame);
+    KEPT(s_player_path); KEPT(s_path_event); KEPT(s_path_actor);
+    KEPT(s_pads_seen);
+    KEPT(s_ladder_yaw); KEPT(s_ladder_turned);
+    KEPT(s_move_frames);
+    xbox_StateVariable(state, "fall_changed", &s_fall_damage_changed, sizeof s_fall_damage_changed);
+    KEPT(s_water_known); KEPT(s_spoken); KEPT(s_spoken_count); KEPT(s_bob);
+#undef KEPT
+    if (state->pass != XBOX_STATE_LOAD) return;
+    s_particle_trim.valid = 0;
+    s_held1.valid = 0;
+    s_dead_count = 0;
+    memset(s_watch, 0, sizeof s_watch);
+    s_level_loading = 0;
+    s_loading_since = 0;
+    s_tick_this = 0;
+    s_minigun = 0;
+    s_stall_player = 0;
+    s_window_player = 0;
+    s_climb_player = 0;
+    s_movie = 0;
+    weapon_wheel_away();
+    overlay_subtitles(0);
+    shadow_level_reset();
+}
+
+/* Whether the game can be saved once the menus are left: one player, alive. */
+int recomp_manual_could_save(void)
+{
+    uint32_t player = TUROK_MEM32(0x257E90u), state;
+    if (!player || video_settings_in_cutscene() || s_movie) return 0;
+    if (TUROK_MEM32(player + 0x39Cu) || TUROK_MEM32(player) == MP_PLAYER_VTABLE) return 0;
+    state = TUROK_MEM32(player + 0x12Cu);
+    return player_health(player) > 0.0f && (!state || TUROK_MEM32(state) != 0x2Au);
+}
+
+/* And whether it can be now, in play. */
+int recomp_manual_can_save(void)
+{
+    return video_settings_playing() && recomp_manual_could_save();
+}
+#else
+void quick_save_frame(void) {}
+#endif

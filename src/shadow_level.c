@@ -187,24 +187,31 @@ static int at_rest(uint32_t object, uint32_t place, uint32_t node)
     return s_rest[i].still == REST_FRAMES && s_rest[i].empty != node;
 }
 
+static uint32_t s_level_hash, s_level_read;     /* what was handed over, and whose */
+
+void shadow_level_reset(void)
+{
+    memset(s_rest, 0, sizeof s_rest);
+    if (s_level_hash) nv2a_gpu_set_shadow_level(NULL, 0);
+    s_level_hash = 0;
+}
+
 void shadow_level_frame(uint32_t level)
 {
-    static uint32_t before, level_before, builds;
+    static uint32_t builds;
     static uint32_t pieces[4096], places[4096];
     static int wanted_before;
     struct timespec began, done;
     uint32_t object, mesh, hash = 2166136261u, i, n, count = 0;
     const int wanted = nv2a_gpu_shadow_level_wanted();
 
-    if (wanted != wanted_before) before = 0;
+    if (wanted != wanted_before) s_level_hash = 0;
     wanted_before = wanted;
     if (!wanted) return;
     /* The front end draws two scenes in turn, a frame each: neither is read. */
-    if (level != level_before) {
-        memset(s_rest, 0, sizeof s_rest);
-        level_before = level;
-        if (before) nv2a_gpu_set_shadow_level(NULL, 0);
-        before = 0;
+    if (level != s_level_read) {
+        s_level_read = level;
+        shadow_level_reset();
         return;
     }
     for (object = word(level + 0x9Cu), n = 0; object && n < 16384u; object = word(object + 0x14u), n++) {
@@ -216,7 +223,7 @@ void shadow_level_frame(uint32_t level)
         pieces[count++] = object;
         hash = mix(mix(mix(hash, object), word(mesh + 0x60u)), place);
     }
-    if (hash == before) return;
+    if (hash == s_level_hash) return;
     timespec_get(&began, TIME_UTC);
     hash = 2166136261u;                 /* of those with something to them, as from the next frame */
     s_count = s_sections = s_bad = s_seethrough = 0;
@@ -241,7 +248,7 @@ void shadow_level_frame(uint32_t level)
         }
     }
     timespec_get(&done, TIME_UTC);
-    before = hash;
+    s_level_hash = hash;
     s_count -= s_count % 3u;                                              /* out of memory within a triangle */
     if (builds++ < 40u)
         fprintf(stderr, "[SHADOW] level surfaces: %u pieces, %u sections (%u see-through left out), %u triangles, %u not understood, %.1f ms\n",

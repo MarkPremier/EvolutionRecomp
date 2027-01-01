@@ -10,6 +10,14 @@ uint64_t g_dbg_muted_voices[4];
 __declspec(thread) uint32_t g_esp;
 ptrdiff_t g_xbox_mem_offset;
 
+/* The library's part of a quick save, which is not tried here (native_sound.c). */
+#include "kernel/state_save.h"
+ptrdiff_t xbox_GetMemoryOffset(void) { return g_xbox_mem_offset; }
+int xbox_StateBlock(XboxState *state, const char *name, uint32_t version) { (void)state; (void)name; (void)version; return 0; }
+void xbox_StateBytes(XboxState *state, void *data, size_t bytes) { (void)state; (void)data; (void)bytes; }
+void xbox_StateValue(XboxState *state, void *data, size_t bytes) { (void)state; (void)data; (void)bytes; }
+void xbox_StateRefuse(XboxState *state, const char *why) { (void)state; (void)why; }
+
 uint8_t *mcpx_apu_ram_address(uint64_t address, uint32_t bytes)
 {
     assert(address + bytes <= sizeof ram);

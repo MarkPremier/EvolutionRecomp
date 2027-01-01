@@ -43,3 +43,9 @@ int video_settings_weapon_wheel(void) { return 0; }
 int video_settings_wheel_key(void) { return 0; }
 void video_settings_wheel_mouse(int open, float *x, float *y) { (void)open; *x = *y = 0.0f; }
 int video_settings_enhanced_shadows(void) { return 0; }
+
+int video_settings_loading_level(void) { return 0; }
+int video_settings_quick_keys(void) { return 0; }
+int video_settings_menu_open(void) { return 0; }
+void video_settings_pads_before(void) {}
+void video_settings_pads_after(void) {}

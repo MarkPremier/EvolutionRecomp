@@ -503,6 +503,19 @@ menu on the next launch. This skips the startup logos, intro video and
 Press Start screen. It defaults to **Off**. The opening movie when starting
 a new game still plays.
 
+### Menu response
+
+On the console the game's menus act when a button is let go: that is how they
+are written on the disc. Here they act as it is pressed. A button still held
+when a menu closes is not passed on to the game until you let it go, so Resume
+does not make you jump.
+
+A menu's answer also reaches the screen in about 13 ms rather than the 60 ms it
+took before: in a menu the game reads the controller just
+before it draws, where it used to run up to three frames ahead of the screen.
+Play itself is unchanged. `RECOMP_LATE_START=0` turns this off, and
+`RECOMP_FRAME_TRACE=1` logs each frame's time from reading to showing.
+
 ### Language
 
 **Options > Game Options > Language** chooses English, French, German,
@@ -539,6 +552,41 @@ pointer and can be clicked. Scroll down with the wheel or move the selection
 with the arrow keys to reach the weapon slots. The choices are kept in `turok_settings.ini`
 under `[controls]` (key names as the page shows them, e.g. `jump=Space`,
 `fire=Mouse 1`).
+
+### Quick save, Save and Load
+
+**F5** saves the game as it stands, anywhere in a level, and **F9** goes back
+to it: the same place, enemies, ammunition and moment. F9 also works from the
+pause menu and after dying. The keys are **Quick Save** and **Quick Load**, the
+last rows of PC Controls.
+
+Each of the game's four files (Game 1 to Game 4) has its own quick save; F5
+replaces it. At the title, where no file is chosen yet, F9 loads the newest
+quick save of all, so after a restart it goes straight back into the level.
+
+The pause menu's **Save** and **Load** list the quick save and ten more places
+for the file being played, each with its level and when it was made. Choosing a
+place on Save closes the menu and saves; one already used asks first (select it
+again to replace it).
+
+- Not in a cutscene, a video or a loading screen, nor in multiplayer: the
+  screen says *Cannot save here*. F5 does not work in menus.
+- The game's own saves and progress are separate and never touched by saving
+  this way. After a load the game goes on from the progress it had then, and
+  its next save writes that.
+- New Game over a used file puts that file's quick save aside
+  (`quick.sav.old`). The places on the Save page stay.
+- Settings stay as they are now, whatever they were at the save.
+- The files are in `saves` beside `turok_settings.ini`, a folder for each game
+  file (`game1` to `game4`, `nofile` for a game played without saving), about
+  55 MB a save: a file with all its places used takes about 650 MB. Delete the
+  ones not wanted there. The quick save before the last is kept as
+  `quick.sav.old`.
+- These saves can stop working in a later version of this program, and one made
+  on Windows does not load on Linux or the other way round, so rely on the
+  game's own saves for keeping. If the menus have changed since the save, a
+  load leaves a small `patch0.tre.saved1` (up to `saved3`) in the game's
+  folder, which can be deleted while the game is closed.
 
 **Options > PC Settings**, under PC Controls, holds the mouse's settings:
 Mouse look, Mouse speed, Flight mouse, Flight speed and Flight invert (see
@@ -620,7 +668,7 @@ effect at once and are kept in `turok_settings.ini` beside the exe:
 | Foliage AA | off, on (on by default; with MSAA, the edges of grass, leaves and other cut-out textures are smoothed too; about 5% of the frame rate when the GPU is the limit) | |
 | Temporal AA | off, on, dlaa (off by default; experimental. "on" steadies the shimmer inside grass, leaves and fine textures that MSAA does not reach by blending each frame with the ones before, then sharpens lightly: a little softer while turning, about 10% of the frame rate. "dlaa" is NVIDIA DLSS as DLAA, on NVIDIA RTX graphics cards: anti-aliasing at native resolution, not an upscaler, so it costs frame rate rather than saving it (more at very high resolutions); MSAA is off while it is chosen, and without an RTX card or its files it falls back to "on". DLSS runs through Direct3D 12 (see NVIDIA DLSS below). The HUD is drawn after either and stays sharp) | `RECOMP_TAA` (1, 2 for DLAA, or 0, at start); `RECOMP_DLSS_PRESET=<letter>` (NVIDIA's model; the NVIDIA App's DLSS Override wins over it), `RECOMP_DLSS_JITTER_SIGN=-1`, `RECOMP_DLSS_NGX_LOG=1` (NVIDIA's own DLSS log lines in the log; 2 verbose), `RECOMP_DLSS_D3D11=1` (DLSS on Direct3D 11, as before Beta v0.7.49), `RECOMP_DLSS_FLUSH=0` (no hand-off of the queued GPU work around DLSS), `RECOMP_DLSS_MV_LIMIT=<screens>` (motion longer than this is not given to DLSS; 2 by default, 0 none at all) and `RECOMP_DLSS_MV_EDGE=0` (motion reaching past the image edge given as drawn), both for testing |
 | 3D width | double, screen (double by default. The game draws its 3D view twice the screen's width and squeezes it, as on the console: two samples per pixel across, its own anti-aliasing, at twice the GPU work for every 3D draw. "screen" draws it at the screen's width, with any anti-aliasing: the render scale, MSAA or temporal AA take the place of the game's two samples, and it is a little softer across, mostly in foliage. Where the GPU is the limit it is much faster: 2160p with 4x MSAA went from 92 to 167 fps, and 1440p with DLAA from 110 to 185. It began as DLAA width, and a saved `dlaa_width` is still read) | `RECOMP_SCENE_HALF_WIDTH=1` (at start) |
-| Button icons | xbox, pc | |
+| Button icons | xbox, pc, auto, modern, playstation, nintendo (xbox by default: the disc's own. The pictures of the controller and its buttons on Control Setup and of the menus' A and B; see Button icons below) | |
 | Audio out | auto, stereo, 5.1, 7.1, mono (stereo by default; on the game's Sound Options page, under music volume; applies at the next start; see below) | `RECOMP_AUDIO_OUTPUT` |
 | Mouse look | raw, stick (raw falls back to stick in vehicles and turrets; on the PC Settings page, kept with these settings) | |
 | Mouse speed | 1 to 10 (5 by default; each step 1.4x; on the PC Settings page, kept with these settings) | |
@@ -741,7 +789,8 @@ view stays still. While the option
 is on, the left bumper does nothing else. The pictures are drawn at start-up
 from the weapon models on your own disc. Single player, on foot: not in the
 flying levels, at a turret or while steering a Spider Mine. The key is
-**Weapon Wheel**, the last row of PC Controls. Saved as `weapon_wheel=on` in
+**Weapon Wheel**, under the weapon slots in PC Controls; choosing one there turns the
+wheel on. Saved as `weapon_wheel=on` in
 `turok_settings.ini`.
 
 **Fall damage.** A landing faster than the player's minimum fall-damage
@@ -883,6 +932,13 @@ past the game's square.
   out. They are in the letters
   of the game's own prompts, above the health and ammunition, or in the black
   bar under a cutscene.
+- **Button icons, auto**: Control Setup shows the kind of controller you use,
+  with its own button names, and the menus' prompts follow whatever you used
+  last: the controller's buttons, or Enter and Esc for the keyboard. It knows
+  Xbox, PlayStation and Nintendo controllers. One that reaches the game through
+  Steam Input or a similar program looks like an Xbox controller to it: choose
+  **playstation** or **nintendo** yourself then (**modern** is today's Xbox
+  controller). The pictures are drawn by the program (`src/pad_pictures.c`).
 - **Button icons, pc**: the menus' A and B prompts become Enter and Esc
   keycaps. Built-in prompts work with an Xbox-only installation. The PC
   release's icons can optionally be read from a PC install, which you name in
@@ -1102,6 +1158,7 @@ and the pickup checks run the original visibility and update-distance gates.
 |------|------------|
 | `src/main.c` | Host entry point: loads the XBE, sets the runtime defaults below, calls the game's entry point |
 | `src/game_files.c` | Finds the player's USA disc files, checks `default.xbe`, and extracts a disc image (XDVDFS) into `game` |
+| `src/quick_save.c` | Quick save and quick load (issue #62): when, where to, and what of this program's own goes with the game's memory (the toolkit's `kernel/state_save.h`) |
 | `src/video_settings.c` | The Video Options page: builds `patch0.tre` from the disc's menus (its `.tre` and screen formats are described there), keeps `turok_settings.ini`, and applies the page's values through the history values the menu writes |
 | `src/subtitles.c`, `src/subtitles_text.inc`, `src/subtitles_french.inc`, `_german`, `_spanish`, `_italian` | The subtitles' text by recording and language, their timing and their rows; `recomp_manual.c` finds what is being said and draws them through the overlay the weapon wheel uses |
 | `src/weapon_wheel.c`, `src/weapon_pictures.c` | The weapon wheel's picking and picture, and the weapons' pictures: each pickup's model and textures read from the archives and drawn once at start-up (the model format is described there) |
