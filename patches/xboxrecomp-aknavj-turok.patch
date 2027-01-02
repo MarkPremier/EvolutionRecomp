@@ -34770,10 +34770,10 @@ index 0000000..bfb7176
 +}  /* namespace gfx */
 diff --git a/src/kernel/nv2a_gpu.cpp b/src/kernel/nv2a_gpu.cpp
 new file mode 100644
-index 0000000..2f07658
+index 0000000..025d3a1
 --- /dev/null
 +++ b/src/kernel/nv2a_gpu.cpp
-@@ -0,0 +1,10027 @@
+@@ -0,0 +1,10076 @@
 +#include "nv2a_gpu.h"
 +#include <d3d11.h>
 +#include <d3d11_1.h>
@@ -35768,6 +35768,7 @@ index 0000000..2f07658
 +    float level_shadow[3][4];   /* level_shadow_rows */
 +    float shadow_near[4];       /* near_shadow.part */
 +    float depth_row[4];         /* depth_row */
++    float world_fog[2][4];      /* decal_fog */
 +};
 +
 +static_assert(sizeof(Constants) % 16 == 0 && sizeof(Constants) <= 65536, "D3D11 constant-buffer extent");
@@ -36295,7 +36296,7 @@ index 0000000..2f07658
 +    source += "Vertex bridge=(Vertex)0; bridge.position=outputs[0]; bridge.diffuse=saturate(outputs[3]); bridge.specular=saturate(outputs[4]); bridge.tex0=outputs[9]; bridge.tex1=outputs[10]; bridge.tex2=outputs[11]; bridge.tex3=outputs[12]; bridge.fogCoordinate=outputs[5].x;\n";
 +    source += "float fogCoordinate=outputs[5].x; float4 previous=outputs[0];\n";
 +    source += "[branch]if(taa.z!=0) { address=0;\n" + reset + previous_body + "previous=outputs[0]; }\n";
-+    source += "Pixel result=vs_core(bridge,previous); result.fog=fog_factor(fogCoordinate);\n";
++    source += "Pixel result=vs_core(bridge,previous); if(worldFog.z==0)result.fog=fog_factor(fogCoordinate);\n";
 +    if (lit) source += "[unroll]for(uint carried=0;carried<8;carried++)result.lightCut[carried]=lightCut[carried];\n";
 +    source += "return result; }\n";
 +    return source;
@@ -43039,9 +43040,56 @@ index 0000000..2f07658
 +    uint64_t recorded, faded;
 +} see_through;
 +
++/* The world's fog on its decals. A title may draw its bullet holes and blood
++ * without the fog all around them, and far off they stood out of it at full
++ * strength (Turok Evolution's do, on the console as well). Where the title
++ * marks its decals' draws, those without fog get the world's: its colour, and
++ * the constant its vertex programs work it out from, both from the frame's
++ * last solid draw with fog. The constant (nv2a_gpu_set_fog_register): x where
++ * the fog starts, z its most, w one over its length, and the distance the
++ * length of x, y and z before the division by w. One that is added to the
++ * picture fades in the fog instead of taking its colour.
++ * RECOMP_DECAL_FOG=0: as the title draws them. */
++static struct {
++    int constant = -1;
++    bool decals = false;     /* the title's decals are drawing */
++    float fog[4], color[3];
++    uint64_t frame = 0;
++} world_fog;
++
++extern "C" void nv2a_gpu_set_fog_register(int constant)
++{
++    world_fog.constant = constant >= 0 && constant < 192 ? constant : -1;
++}
++
++static void decal_fog(const Nv2aGpuDraw &state, const Surface &surface, int projection, float (*constants)[4], float to[2][4])
++{
++    static const char *setting = std::getenv("RECOMP_DECAL_FOG");
++    static const bool wanted = !setting || std::atoi(setting) != 0;
++    if (!wanted || world_fog.constant < 0 || projection < 0 || !state.vertex_program || !state.vertex_constants ||
++            !state.depth_enable || !screen_shaped(surface.width, surface.height)) return;
++    if (state.fog_enable) {
++        if (state.blend_enable || !state.depth_mask || state.fog_mode != 0x2601) return;
++        std::memcpy(world_fog.fog, constants[world_fog.constant], sizeof world_fog.fog);
++        std::memcpy(world_fog.color, state.combiners.fog_color, sizeof world_fog.color);
++        world_fog.frame = surface_frame_serial;
++        return;
++    }
++    const float *fog = world_fog.fog, *scale = constants[58];
++    bool added = state.blend_destination == 1;
++    if (!world_fog.decals || world_fog.frame != surface_frame_serial || !state.blend_enable || state.depth_mask ||
++            !(added || (state.blend_source == 0x302 && state.blend_destination == 0x303)) ||
++            !(std::isfinite(fog[0]) && fog[2] > 0 && std::isfinite(fog[2]) && fog[3] > 0 && std::isfinite(fog[3])) ||
++            !scale[0] || !scale[1] || !scale[2]) return;
++    to[0][0] = fog[0]; to[0][1] = fog[2]; to[0][2] = fog[3];
++    if (!added) std::memcpy(to[1], world_fog.color, sizeof world_fog.color);
++}
++
 +extern "C" void nv2a_gpu_host_marker(uint32_t value)
 +{
 +    switch (value) {
++    case 0x5EE00009u: world_fog.decals = true; break;
++    case 0x5EE0000Au: world_fog.decals = false; break;
 +    case 0x5EE00008u: occlusion_draw(); break;   /* the solid world is drawn */
 +    case 0x5EE00001u: see_through.window = 1; see_through.only = 0; see_through.written = false; break;
 +    case 0x5EE00006u: see_through.only = 1; break;
@@ -43748,6 +43796,7 @@ index 0000000..2f07658
 +     * triangles agree. Not a shadow map's. */
 +    if (projection > 0 && state->vertex_program && depth && screen_shaped(depth->width, depth->height))
 +        depth_row(constants.vertex_constants + projection, constants.depth_row);
++    if (surface) decal_fog(*state, *surface, projection, constants.vertex_constants, constants.world_fog);
 +    bool squeeze_2d = false;
 +    if (widened > 1.001f) {
 +        if (state->fixed_transform) scale_fixed_projection(constants.vertex_constants, 0, 1.0f / widened, constants.viewport);
@@ -44802,10 +44851,10 @@ index 0000000..2f07658
 +}
 +#endif
 diff --git a/src/kernel/nv2a_gpu.h b/src/kernel/nv2a_gpu.h
-index b8d804a..c6b4e40 100644
+index b8d804a..a486832 100644
 --- a/src/kernel/nv2a_gpu.h
 +++ b/src/kernel/nv2a_gpu.h
-@@ -9,14 +9,116 @@ extern "C" {
+@@ -9,14 +9,121 @@ extern "C" {
  #endif
  
  int nv2a_gpu_available(void);
@@ -44841,6 +44890,10 @@ index b8d804a..c6b4e40 100644
 + * kept at 4:3. From the next flip; any thread. */
 +void nv2a_gpu_set_wide_factor(float factor);
 +void nv2a_gpu_set_projection_registers(const int *registers, int count);
++/* The constant the title's vertex programs work its fog out from, for the
++ * decals it draws without (decal_fog, nv2a_gpu.cpp); -1, the default: none.
++ * Before the title draws. */
++void nv2a_gpu_set_fog_register(int constant);
 +/* Draw `bgra` (width x height, B8G8R8A8) wherever the title binds a texture
 + * whose bytes in guest memory hash (FNV-1a 64) to `hash`. Before the title
 + * starts drawing. RECOMP_TEXTURE_DUMP=<dir> writes textures with their hashes. */
@@ -44871,7 +44924,8 @@ index b8d804a..c6b4e40 100644
 + * (0x5EE00005 more of it starts, added to what was recorded; between them
 + * 0x5EE00006 only its water is drawn, 0x5EE00007 only the rest),
 + * 0x5EE00003/4 the particles drawn after it (see_through, nv2a_gpu.cpp),
-+ * 0x5EE00008 its solid world is drawn (ambient occlusion goes here). */
++ * 0x5EE00008 its solid world is drawn (ambient occlusion goes here),
++ * 0x5EE00009/A its decals start/end (decal_fog). */
 +void nv2a_gpu_host_marker(uint32_t value);
 +/* DIAG (RECOMP_DRAW_LOG): log the draws of the frame after the next flip. */
 +void nv2a_gpu_draw_log_ask(void);
@@ -44922,7 +44976,7 @@ index b8d804a..c6b4e40 100644
  void nv2a_gpu_report(void);
  
  #define NV2A_GPU_MAX_VERTICES 65536u
-@@ -42,6 +144,8 @@ typedef struct Nv2aGpuTexture {
+@@ -42,6 +149,8 @@ typedef struct Nv2aGpuTexture {
  	uint32_t color_key;
  	uint32_t mip_levels;
  	uint32_t disabled; /* sampled by the stage program but the texture unit is off */
@@ -44931,7 +44985,7 @@ index b8d804a..c6b4e40 100644
  	float bump_matrix[4], bump_scale, bump_offset;
  	void *decode_context;
  	int (*decode)(void *, uint32_t, uint32_t, uint32_t *);
-@@ -96,6 +200,9 @@ typedef struct Nv2aGpuDraw {
+@@ -96,6 +205,9 @@ typedef struct Nv2aGpuDraw {
  	const uint32_t *vertex_valid;
  	const float (*vertex_constants)[4];
  	uint32_t vertex_start, fixed_transform, flat_shading;
@@ -44941,7 +44995,7 @@ index b8d804a..c6b4e40 100644
  	const uint32_t *indices;
  	uint32_t index_count;
  	uint32_t topology, point_size;
-@@ -111,11 +218,50 @@ typedef struct Nv2aGpuDraw {
+@@ -111,11 +223,50 @@ typedef struct Nv2aGpuDraw {
  	float light_infinite_direction[8][4];
  	float light_infinite_half_vector[8][4];
  	float light_spot_direction[8][4];    /* xyz = direction, w = spot cone parameter */
@@ -48527,10 +48581,10 @@ index 0000000..5aa75f1
 +HRESULT nv2a_native_blob(size_t size, ID3DBlob **blob);
 +#define D3DCreateBlob nv2a_native_blob
 diff --git a/src/kernel/nv2a_gpu_shader.h b/src/kernel/nv2a_gpu_shader.h
-index e27083f..22d9c4a 100644
+index e27083f..d6ae510 100644
 --- a/src/kernel/nv2a_gpu_shader.h
 +++ b/src/kernel/nv2a_gpu_shader.h
-@@ -30,7 +30,24 @@ cbuffer State : register(b0) {
+@@ -30,7 +30,28 @@ cbuffer State : register(b0) {
   float4 lightSpotDirection[8];    /* xyz=direction, w=spot parameter */
   uint4 texgen[4]; uint4 textureMatrixEnable;
   uint4 windowClipControl; uint4 windowClipRects[8];
@@ -48550,12 +48604,16 @@ index e27083f..22d9c4a 100644
 + float4 shadowNearPart;
 + /* depth_row: a clip position's z from its w, x*w+y; z 0: not known. */
 + float4 depthRow;
++ /* A decal the title draws without its world's fog (decal_fog): where that
++    starts, its most, one over its length (z 0: none); and its colour. */
++ float4 worldFog;
++ float4 worldFogColor;
  };
 +cbuffer Previous : register(b2) { float4 previousConstants[192]; };
  #ifndef NV_WINDOW_CLIP_MODE
  #define NV_WINDOW_CLIP_MODE windowClipControl.x
  #endif
-@@ -55,9 +72,76 @@ static const uint4 compiledTextureSigns=NV_TEXTURE_SIGNS;
+@@ -55,9 +76,76 @@ static const uint4 compiledTextureSigns=NV_TEXTURE_SIGNS;
  Texture2D image0 : register(t0); Texture2D image1 : register(t1);
  Texture2D image2 : register(t2); Texture2D image3 : register(t3);
  TextureCube cube0 : register(t4); TextureCube cube1 : register(t5);
@@ -48634,7 +48692,7 @@ index e27083f..22d9c4a 100644
  SamplerState sampler0 : register(s0); SamplerState sampler1 : register(s1);
  SamplerState sampler2 : register(s2); SamplerState sampler3 : register(s3);
  struct Vertex {
-@@ -74,6 +158,14 @@ struct Pixel {
+@@ -74,6 +162,14 @@ struct Pixel {
   noperspective float depthZ:TEXCOORD5;
   float fog:TEXCOORD6;
   nointerpolation float depthSlope:TEXCOORD7;
@@ -48649,7 +48707,7 @@ index e27083f..22d9c4a 100644
  };
  float fog_factor(float distance) {
   if(textureControl.z==0)return 1;
-@@ -93,6 +185,74 @@ float4 guest_multiply(float4 left,float4 right) {
+@@ -93,6 +189,74 @@ float4 guest_multiply(float4 left,float4 right) {
   return float4(left.x==0||right.x==0?0:left.x*right.x,left.y==0||right.y==0?0:left.y*right.y,
                 left.z==0||right.z==0?0:left.z*right.z,left.w==0||right.w==0?0:left.w*right.w);
  }
@@ -48724,7 +48782,7 @@ index e27083f..22d9c4a 100644
  float guest_clip_w(float value) {
   if(!isfinite(value))return value;
   float magnitude=clamp(abs(value),5.421010862427522e-20,1.8446744073709552e19);
-@@ -106,6 +266,37 @@ float4 fixed_matrix(float4 value,uint firstRow) {
+@@ -106,6 +270,37 @@ float4 fixed_matrix(float4 value,uint firstRow) {
   }
   return result;
  }
@@ -48762,7 +48820,7 @@ index e27083f..22d9c4a 100644
  void fixed_eye_transform(Vertex input,out float4 position,out float3 normal) {
   uint mode=lightControl.z;
   uint count=mode==0?1:(mode+3)/2;
-@@ -136,10 +327,16 @@ float4 fixed_texcoord(float4 coordinate,uint stage,float4 objectPosition,float4
+@@ -136,10 +331,16 @@ float4 fixed_texcoord(float4 coordinate,uint stage,float4 objectPosition,float4
  #ifndef NV_FIXED_TRANSFORM
  #define NV_FIXED_TRANSFORM misc.z
  #endif
@@ -48780,20 +48838,30 @@ index e27083f..22d9c4a 100644
    float4 eyeSpacePosition;
    float3 eyeSpaceNormal;
    fixed_eye_transform(input,eyeSpacePosition,eyeSpaceNormal);
-@@ -221,6 +418,7 @@ Pixel vs_main(Vertex input) {
+@@ -221,8 +422,16 @@ Pixel vs_main(Vertex input) {
    transformed.xyz/=transformed.w;
    transformed.xy+=vertexConstants[59].xy;
    input.position=transformed;
 +  if(taa.z==0)previous=transformed;
   }
   input.position.w=guest_clip_w(input.position.w);
++ float fog=fog_factor(distance);
++ /* As the title's own programs work it out: from the length of x, y and z
++    before the division by w and the viewport (c[58], c[59]). */
++ if(worldFog.z!=0) {
++  float3 away=(input.position.xyz-vertexConstants[59].xyz)/vertexConstants[58].xyz*input.position.w;
++  fog=1-min(worldFog.y,(length(away)-worldFog.x)*worldFog.z);
++ }
   output.position=float4((2*input.position.x/viewport.x-1)*input.position.w,
-@@ -230,10 +428,18 @@ Pixel vs_main(Vertex input) {
+                        (1-2*input.position.y/viewport.y)*input.position.w,
+                        ((misc.y&0x10000)?0:input.position.z/viewport.z)*input.position.w,input.position.w);
+@@ -230,10 +439,18 @@ Pixel vs_main(Vertex input) {
   output.tex0=input.tex0; output.tex1=input.tex1; output.tex2=input.tex2; output.tex3=input.tex3;
   output.depthW=input.position.w;
   output.depthZ=input.position.z;
+- output.fog=fog_factor(distance);
 + output.depthClip=input.position.z*input.position.w;
-  output.fog=fog_factor(distance);
++ output.fog=fog;
   output.depthSlope=0;
 + output.motionNow=float4(output.position.xy,0,output.position.w);
 + output.motionBefore=screen_clip(previous);
@@ -48807,7 +48875,7 @@ index e27083f..22d9c4a 100644
  )HLSL" R"HLSL(
  [maxvertexcount(3)]
  void gs_main(triangle Pixel vertices[3],inout TriangleStream<Pixel> stream) {
-@@ -254,8 +460,41 @@ void gs_main(triangle Pixel vertices[3],inout TriangleStream<Pixel> stream) {
+@@ -254,8 +471,41 @@ void gs_main(triangle Pixel vertices[3],inout TriangleStream<Pixel> stream) {
    if(plane.z!=0)slope=max(abs(plane.x),abs(plane.y))/abs(plane.z);
    if(!isfinite(slope))slope=0;
   }
@@ -48849,7 +48917,17 @@ index e27083f..22d9c4a 100644
    result.depthSlope=slope;
    if(misc.w!=0) {result.diffuse=vertices[2].diffuse;result.specular=vertices[2].specular;}
    stream.Append(result);
-@@ -322,7 +561,47 @@ bool compare_alpha(uint function,uint incoming,uint reference) {
+@@ -277,6 +527,9 @@ void gs_lines_main(line Pixel vertices[2],inout LineStream<Pixel> stream) {
+ void gs_points_main(point Pixel vertices[1],inout PointStream<Pixel> stream) {
+  if(all(isfinite(vertices[0].position)))stream.Append(vertices[0]);
+ }
++float3 decal_fogged(float3 color,Pixel input) {
++ return worldFog.z!=0?lerp(worldFogColor.rgb,color,saturate(input.fog)):color;
++}
+ float4 mapped(float4 registers[16], uint encoded, bool alpha) {
+  encoded &=255; float4 value=registers[encoded&15];
+  if(encoded&16) value=value.aaaa; else if(alpha) value=value.bbbb;
+@@ -322,7 +575,47 @@ bool compare_alpha(uint function,uint incoming,uint reference) {
   case 0x206:return incoming>=reference; default:return true;
   }
  }
@@ -48898,7 +48976,7 @@ index e27083f..22d9c4a 100644
  void window_clip_pixel(float2 position) {
   if(NV_WINDOW_CLIP_MODE!=0) {
    float2 coordinate=position-0.5;
-@@ -336,30 +615,115 @@ void window_clip_pixel(float2 position) {
+@@ -336,34 +629,120 @@ void window_clip_pixel(float2 position) {
   }
  }
  PixelOutput finish_pixel(float4 color,Pixel input,bool frontFacing) {
@@ -49024,7 +49102,12 @@ index e27083f..22d9c4a 100644
  #endif
   return output;
  }
-@@ -400,13 +764,389 @@ float4 texture_color_sign(float4 color,uint mask) {
+ PixelOutput ps_uncombined(Pixel input,bool frontFacing:SV_IsFrontFace) {
++ input.diffuse.rgb=decal_fogged(input.diffuse.rgb,input);
+  return finish_pixel(input.diffuse,input,frontFacing);
+ }
+ float2 cube_plane_coordinates(float3 direction) {
+@@ -400,13 +779,389 @@ float4 texture_color_sign(float4 color,uint mask) {
   if(mask&1)color.a=2*color.a-1;
   return color;
  }
@@ -49414,7 +49497,7 @@ index e27083f..22d9c4a 100644
    float4 coordinate=coordinates[stage]; float4 value=float4(0,0,0,1);
    if(mode==4)value=coordinate;
    if(mode==9 || mode==11 || mode==12 || mode==14 || mode==17 || mode==18) {
-@@ -444,14 +1184,48 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -444,14 +1199,48 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
          uint sourceSign=TEXTURE_SIGN(sourceStage);
          if(sourceSign&8)perturbation.x=registers[8+sourceStage].b;
          if(sourceSign&4)perturbation.y=registers[8+sourceStage].g;
@@ -49465,7 +49548,7 @@ index e27083f..22d9c4a 100644
    float2 gradientX=ddx(uv),gradientY=ddy(uv);
    if(textureFlags&4)uv.x=saturate(uv.x);
    if(textureFlags&8)uv.y=saturate(uv.y);
-@@ -471,8 +1245,119 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -471,8 +1260,119 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
    default:value=cube3.Sample(sampler3,direction);break;
     }
    }
@@ -49587,7 +49670,7 @@ index e27083f..22d9c4a 100644
     float3 gradientX=ddx(uvw),gradientY=ddy(uvw);
     if(textureFlags&4)uvw.x=saturate(uvw.x);
     if(textureFlags&8)uvw.y=saturate(uvw.y);
-@@ -517,6 +1402,9 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -517,6 +1417,9 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
    store(registers,COMBINER_STAGES[stage].z,false,rgbAB,rgbCD,rgbSum);
    store(registers,COMBINER_STAGES[stage].w,true,alphaAB,alphaCD,alphaSum);
   }
@@ -49597,19 +49680,21 @@ index e27083f..22d9c4a 100644
   registers[1]=factors[16];registers[2]=factors[17];
   float4 specular=registers[5],temporary=registers[12];
   if(NV_FINAL1&0x40)specular=1-specular;
-@@ -524,12 +1412,19 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
+@@ -524,12 +1427,21 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
   registers[14]=specular+temporary; if(NV_FINAL1&0x80)registers[14]=saturate(registers[14]);
   registers[15]=mapped(registers,NV_FINAL1>>24,false)*mapped(registers,NV_FINAL1>>16,false);
   registers[14].a=0;registers[15].a=0;
 - if(NV_FINAL0==0 && NV_FINAL1==0)return finish_pixel(registers[NV_STAGE_COUNT?12:4],input,frontFacing);
 + if(NV_FINAL0==0 && NV_FINAL1==0) {
 +  float4 result=registers[NV_STAGE_COUNT?12:4];result.a*=hazeCoverage;
++  result.rgb=decal_fogged(result.rgb,input);
 +  return finish_pixel(result,input,frontFacing);
 + }
   float4 aa=mapped(registers,NV_FINAL0>>24,false);
   float4 result=aa*mapped(registers,NV_FINAL0>>16,false)+(1-aa)*mapped(registers,NV_FINAL0>>8,false)+mapped(registers,NV_FINAL0,false);
   result.a=mapped(registers,NV_FINAL1>>8,true).x; result=saturate(result);
 + result.a*=hazeCoverage;
++ result.rgb=decal_fogged(result.rgb,input);
 +#ifdef NV_WATER
 + result=water_surface(result,registers[3],input);
 +#endif
@@ -60240,7 +60325,7 @@ index 734dbc8..90b40b2 100644
          target_compile_options(d3d8_smoke PRIVATE /W3)
      endif()
 diff --git a/tests/d3d8_smoke/test_nv2a_shader.c b/tests/d3d8_smoke/test_nv2a_shader.c
-index 0650472..c541981 100644
+index 0650472..56daf1a 100644
 --- a/tests/d3d8_smoke/test_nv2a_shader.c
 +++ b/tests/d3d8_smoke/test_nv2a_shader.c
 @@ -4,19 +4,27 @@
@@ -60368,15 +60453,7 @@ index 0650472..c541981 100644
  }
  
 -static int invalid_pushbuffer_case(const char *name)
-+/* The pushbuffer: what nv2a_pb_run reads from GET, where the last kick left
-+ * it, to PUT. Its state lives across kicks, so the tests write one after
-+ * another into the same buffer as a title does. */
-+#define PUSHBUFFER 0x10000u
-+#define SUBROUTINE 0x1C000u
-+static uint32_t pushbuffer_put = PUSHBUFFER;
-+
-+static void push(uint32_t word)
- {
+-{
 -    const uint32_t address = 0x18000;
 -    uint32_t *packet = memory + address / 4;
 -    if (!strcmp(name, "--pb-discontinuous")) {
@@ -60398,6 +60475,15 @@ index 0650472..c541981 100644
 -        nv2a_pb_scan(address, address + 4);
 -    } else return 2;
 -    return 0;
++/* The pushbuffer: what nv2a_pb_run reads from GET, where the last kick left
++ * it, to PUT. Its state lives across kicks, so the tests write one after
++ * another into the same buffer as a title does. */
++#define PUSHBUFFER 0x10000u
++#define SUBROUTINE 0x1C000u
++static uint32_t pushbuffer_put = PUSHBUFFER;
++
++static void push(uint32_t word)
++{
 +    memory[pushbuffer_put / 4] = word;
 +    pushbuffer_put += 4;
  }
@@ -60774,7 +60860,7 @@ index 0650472..c541981 100644
      nv2a_gpu_invalidate();
      {
          uint32_t indices[6] = {0,1,2,2,1,3};
-@@ -745,12 +860,83 @@ static void test_gpu_vertex(void)
+@@ -745,12 +860,157 @@ static void test_gpu_vertex(void)
      }
  }
  
@@ -60849,6 +60935,80 @@ index 0650472..c541981 100644
 +    check("a skinned far side stays behind its near one", seen == 8 * 20 * 28 && !through);
 +}
 +
++/* A decal the title draws without its fog takes the world's between the
++ * marks, by the title's own sum (decal_fog): 1 - min(most, (length of the
++ * unprojected x, y, z - start) / length). Walls square to the camera, seen at
++ * the middle of the picture, where that is the distance along the view. */
++static uint32_t fogged_decal(float away, int marked, int fog, uint32_t destination)
++{
++    enum { kWidth = 640, kHeight = 480 };
++    static uint32_t color[kWidth * kHeight], depth[kWidth * kHeight];
++    static const float corners[6][2] = {{-9,-7}, {9,-7}, {-9,7}, {-9,7}, {9,-7}, {9,7}};
++    const uint32_t r12 = (12u << 28) | (1u << 26), constant_b = (0x1Bu << 17) | (3u << 11);
++    uint32_t valid[136] = {15,15,15,15,15,15,15,15};
++    uint32_t program[136][4] = {
++        {0, (7u << 21) | (96u << 13) | 0x1Bu, (2u << 26) | constant_b, (8u << 24) | (12u << 20)},
++        {0, (7u << 21) | (97u << 13) | 0x1Bu, (2u << 26) | constant_b, (4u << 24) | (12u << 20)},
++        {0, (7u << 21) | (98u << 13) | 0x1Bu, (2u << 26) | constant_b, (2u << 24) | (12u << 20)},
++        {0, (7u << 21) | (99u << 13) | 0x1Bu, (2u << 26) | constant_b, (1u << 24) | (12u << 20)},
++        {0, (2u << 21) | (58u << 13) | 0x1Bu, r12 | constant_b, (14u << 24) | (12u << 20)},
++        {0, 3u << 25, (0xFFu << 2) | 3u, (1u << 28) | (1u << 20) | (8u << 16)},
++        {0, (4u << 21) | (59u << 13) | 0x1Bu, r12 | (1u << 13) | (1u << 11) | (0x1Bu << 2), (3u << 28) | (14u << 24) | (12u << 20)},
++        {0, (1u << 21) | (3u << 9) | 0x1Bu, 2u << 26, 0xF800u | (3u << 3) | 1u}
++    };
++    float constants[192][4] = {{0}};
++    Nv2aGpuDraw state = {0};
++    Nv2aGpuVertex vertices[6] = {0};
++    uint32_t vertex, pass;
++    int accepted = 1;
++    state.color = (uint8_t *)color; state.depth = (uint8_t *)depth; state.depth_pitch = kWidth * 4; state.depth_format = 2;
++    state.width = state.clip_width = kWidth; state.height = state.clip_height = kHeight;
++    state.pitch = kWidth * 4; state.bytes_per_pixel = 4; state.color_mask = 0x01010101;
++    state.depth_enable = 1; state.depth_function = 0x203;
++    state.vertex_program = program; state.vertex_valid = valid; state.vertex_constants = constants;
++    state.attribute_mask = (1u << 0) | (1u << 3);
++    state.fog_mode = 0x2601; state.fog_parameters[0] = state.fog_parameters[1] = 1;
++    state.combiners.fog_color[0] = 0; state.combiners.fog_color[1] = 0; state.combiners.fog_color[2] = 1; state.combiners.fog_color[3] = 1;
++    constants[58][0] = 320; constants[58][1] = -320; constants[58][2] = 16777215.0f;
++    constants[59][0] = 320.5f; constants[59][1] = 240.5f;
++    constants[96][0] = constants[97][1] = constants[98][2] = constants[99][2] = 1;
++    constants[98][3] = -0.01f;
++    constants[181][0] = 10; constants[181][1] = 110; constants[181][2] = 0.75f; constants[181][3] = 0.01f;
++    memset(color, 0, sizeof color); memset(depth, 0xFF, sizeof depth);
++    nv2a_gpu_invalidate();
++    for (pass = 0; pass < 2; pass++) {
++        for (vertex = 0; vertex < 6; vertex++) {
++            float (*to)[4] = vertices[vertex].attributes;
++            to[0][0] = corners[vertex][0] * away * (pass ? 0.01f : 1); to[0][1] = corners[vertex][1] * away * (pass ? 0.01f : 1); to[0][2] = away + !pass; to[0][3] = 1;
++            to[3][0] = (float)pass; to[3][1] = to[3][2] = 0; to[3][3] = 1;
++        }
++        state.depth_mask = !pass; state.blend_enable = pass;
++        state.blend_source = 0x302; state.blend_destination = destination; state.blend_equation = 0x8006;
++        state.fog_enable = !pass && fog;
++        if (pass && marked) nv2a_gpu_host_marker(0x5EE00009u);
++        accepted = nv2a_gpu_draw(&state, vertices, 6) && accepted;
++        if (pass && marked) nv2a_gpu_host_marker(0x5EE0000Au);
++    }
++    nv2a_gpu_sync();
++    check("decal in fog accepted", accepted);
++    nv2a_gpu_flip(color, sizeof color, 0, kWidth * 4);
++    nv2a_gpu_invalidate();
++    return color[240 * kWidth + 320];
++}
++
++static void test_gpu_decal_fog(void)
++{
++    nv2a_gpu_set_fog_register(181);
++    check_color_near("a decal before the fog starts", fogged_decal(5, 1, 1, 0x303), 0xFFFF0000);
++    check_color_near("a decal halfway into the fog", fogged_decal(60, 1, 1, 0x303), 0xFF7F0080);
++    check_color_near("a decal in the most of the fog", fogged_decal(300, 1, 1, 0x303), 0xFF4000BF);
++    check_color_near("an added decal fades in the fog", fogged_decal(60, 1, 1, 1), 0xFF7F0000);
++    check_color_near("an unmarked draw stays as it is", fogged_decal(60, 0, 1, 0x303), 0xFFFF0000);
++    check_color_near("no fog in the world, none on its decals", fogged_decal(60, 1, 0, 0x303), 0xFFFF0000);
++    nv2a_gpu_set_fog_register(-1);
++    check_color_near("no fog register, no fog", fogged_decal(60, 1, 1, 0x303), 0xFFFF0000);
++}
++
  static void test_gpu_dot_textures(void)
  {
      const uint32_t expected_texels[4] = {13,9,10,6};
@@ -60859,7 +61019,7 @@ index 0650472..c541981 100644
      Nv2aGpuDraw state = {0};
      Nv2aGpuVertex vertices[3] = {0};
      state.color = (uint8_t *)color; state.width = state.height = state.clip_width = state.clip_height = 8;
-@@ -759,8 +945,9 @@ static void test_gpu_dot_textures(void)
+@@ -759,8 +1019,9 @@ static void test_gpu_dot_textures(void)
      state.combiners.rgb_output[0] = state.combiners.alpha_output[0] = 0xC00;
      state.combiners.final_input[0] = 0xC; state.combiners.final_input[1] = 0x1C80;
      for (uint32_t texel = 0; texel < 16; texel++) texels[texel] = 0xFF000000u | ((texel + 1) * 0x000B0703u);
@@ -60870,7 +61030,7 @@ index 0650472..c541981 100644
          state.textures[stage].width = state.textures[stage].height = 4; state.textures[stage].pitch = 16;
          state.textures[stage].format = 6; state.textures[stage].decode = gpu_decode_grid; state.textures[stage].decode_context = texels;
          state.textures[stage].address_u = state.textures[stage].address_v = 1;
-@@ -777,14 +964,14 @@ static void test_gpu_dot_textures(void)
+@@ -777,14 +1038,14 @@ static void test_gpu_dot_textures(void)
      for (uint32_t mapping = 0; mapping < 4; mapping++) {
          state.shader_dot_mapping = mapping | (mapping << 4);
          check("native dot texture mapping accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
@@ -60887,7 +61047,7 @@ index 0650472..c541981 100644
          }
          for (uint32_t vertex = 0; vertex < 3; vertex++) {
              vertices[vertex].texture[0][0] = 64.0f / 255; vertices[vertex].texture[0][1] = 192.0f / 255;
-@@ -796,7 +983,7 @@ static void test_gpu_dot_textures(void)
+@@ -796,7 +1057,7 @@ static void test_gpu_dot_textures(void)
          vertices[vertex].texture[2][0] = -0.25f; vertices[vertex].texture[2][2] = 0.25f;
      }
      check("multicomponent dot coordinates accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
@@ -60896,7 +61056,7 @@ index 0650472..c541981 100644
      for (uint32_t vertex = 0; vertex < 3; vertex++) {
          vertices[vertex].texture[1][1] = vertices[vertex].texture[1][2] = 0;
          vertices[vertex].texture[2][0] = vertices[vertex].texture[2][2] = 0;
-@@ -805,20 +992,20 @@ static void test_gpu_dot_textures(void)
+@@ -805,20 +1066,20 @@ static void test_gpu_dot_textures(void)
      for (uint32_t vertex = 0; vertex < 3; vertex++) vertices[vertex].texture[3][2] = 1;
      state.stage_program = 4u | (17u << 5) | (17u << 10) | (9u << 15);
      check("dot ST at stage three accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
@@ -60921,7 +61081,7 @@ index 0650472..c541981 100644
      state.shader_other_stage_input = 0; state.stage_program = 4u | (17u << 5) | (17u << 10);
      state.combiners.rgb_input[0] = 0x0A200000; state.combiners.alpha_input[0] = 0x0000201A;
      check("dot product zero output accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
-@@ -848,7 +1035,7 @@ static void test_gpu_dependent_textures(void)
+@@ -848,7 +1109,7 @@ static void test_gpu_dependent_textures(void)
                                                {0.375f,0.625f,0.875f,0.125f},
                                                {0.625f,0.875f,0.125f,0.375f}};
      const uint32_t expected_texels[2][3] = {{3,4,9},{9,14,3}};
@@ -60930,7 +61090,7 @@ index 0650472..c541981 100644
      Nv2aGpuDraw state = {0};
      Nv2aGpuVertex vertices[3] = {0};
      state.color = (uint8_t *)color; state.width = state.height = state.clip_width = state.clip_height = 8;
-@@ -856,8 +1043,9 @@ static void test_gpu_dependent_textures(void)
+@@ -856,8 +1117,9 @@ static void test_gpu_dependent_textures(void)
      state.combiners.control = 1; state.combiners.rgb_output[0] = state.combiners.alpha_output[0] = 0xC00;
      state.combiners.final_input[0] = 0xC; state.combiners.final_input[1] = 0x1C80;
      for (uint32_t texel = 0; texel < 16; texel++) texels[texel] = 0xFF000000u | ((texel + 1) * 0x00090703u);
@@ -60941,7 +61101,7 @@ index 0650472..c541981 100644
          state.textures[stage].width = state.textures[stage].height = 4; state.textures[stage].pitch = 16;
          state.textures[stage].format = 6; state.textures[stage].decode = gpu_decode_grid; state.textures[stage].decode_context = texels;
      }
-@@ -877,7 +1065,7 @@ static void test_gpu_dependent_textures(void)
+@@ -877,7 +1139,7 @@ static void test_gpu_dependent_textures(void)
              for (uint32_t source_stage = 0; source_stage < stage; source_stage++) {
                  state.shader_other_stage_input = stage == 1 ? 0xF000u : source_stage << (stage * 4 + 8);
                  check("native dependent texture read accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
@@ -60950,7 +61110,7 @@ index 0650472..c541981 100644
              }
              for (uint32_t vertex = 0; vertex < 3; vertex++) {
                  if (stage < 3) memcpy(vertices[vertex].texture[stage], producer_coordinates[stage], sizeof producer_coordinates[stage]);
-@@ -891,10 +1079,10 @@ static void test_gpu_dependent_textures(void)
+@@ -891,10 +1153,10 @@ static void test_gpu_dependent_textures(void)
      state.stage_program = 1u | (16u << 5) | (15u << 10); state.shader_other_stage_input = 1u << 16;
      state.combiners.rgb_input[0] = 0x0A200000; state.combiners.alpha_input[0] = 0x0000201A;
      check("chained dependent texture reads accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
@@ -60963,7 +61123,7 @@ index 0650472..c541981 100644
      state.shader_other_stage_input = 2u << 16;
      check("same-stage dependent input rejected", !nv2a_gpu_draw(&state, vertices, 3));
      state.shader_other_stage_input = 15u << 16;
-@@ -1029,10 +1217,13 @@ static void test_gpu(void)
+@@ -1029,10 +1291,13 @@ static void test_gpu(void)
      state.blend_enable = 1; state.blend_source = 0x302; state.blend_destination = 0x303; state.blend_equation = 0x8006;
      for (index = 0; index < 3; index++) { vertices[index].diffuse[0] = 1; vertices[index].diffuse[3] = 0.5f; }
      check("hardware blended triangle accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
@@ -60979,7 +61139,7 @@ index 0650472..c541981 100644
      nv2a_gpu_invalidate();
      for (index = 0; index < 64; index++) { framebuffer[index] = 0xFF000000; depthbuffer[index] = 0xFFFFFF5A; }
      state.color_mask = 0x01010101; texels[0] = 0xFF804020;
-@@ -1096,7 +1287,9 @@ static void test_gpu(void)
+@@ -1096,7 +1361,9 @@ static void test_gpu(void)
      check("multirow upload snapshot observes restoration", resolved[9] == 0xFF204080);
      for (index = 0; index < 3; index++) vertices[index].texture[0][0] = vertices[index].texture[0][1] = 0;
      state.color = (uint8_t *)framebuffer;
@@ -60990,7 +61150,7 @@ index 0650472..c541981 100644
      nv2a_gpu_invalidate();
      state.textures[0].source = (const uint8_t *)texels; state.textures[0].source_bytes = 4;
      state.textures[0].width = state.textures[0].height = 1; state.textures[0].pitch = 4; state.textures[0].decode_context = texels;
-@@ -1128,15 +1321,780 @@ static void test_gpu(void)
+@@ -1128,15 +1395,780 @@ static void test_gpu(void)
      nv2a_gpu_invalidate();
  }
  
@@ -61371,7 +61531,8 @@ index 0650472..c541981 100644
 +static uint32_t see_color[64], see_depth[64];
 +
 +static int see_volume(void *context, uint32_t level, uint32_t x, uint32_t y, uint32_t z, uint32_t *color)
-+{
+ {
+-    TestVertex *vertices = (TestVertex *)((uint8_t *)memory + 0x4000);
 +    (void)context; (void)level; (void)x; (void)y; (void)z;
 +    *color = 0xFFFFFFFF;
 +    return 1;
@@ -61443,8 +61604,7 @@ index 0650472..c541981 100644
 +}
 +
 +static void test_gpu_see_through(void)
- {
--    TestVertex *vertices = (TestVertex *)((uint8_t *)memory + 0x4000);
++{
 +    static const char *const kinds[] = {"smoke", "sparks", "smoke times its alpha", "a solid piece"};
 +    uint32_t kind;
 +    for (kind = 0; kind < 4; kind++) {
@@ -61774,7 +61934,7 @@ index 0650472..c541981 100644
      check("DMA rejects overflowing address",
            xbox_DmaPhysicalPointer(UINT64_MAX, 4) == NULL);
      check("register aperture resolves DMA registers",
-@@ -1145,7 +2103,6 @@ int main(int argument_count, char **arguments)
+@@ -1145,7 +2177,6 @@ int main(int argument_count, char **arguments)
            xbox_Nv2aRegisterPointer(1, 4) == NULL);
      check("register aperture rejects out-of-bounds span",
            xbox_Nv2aRegisterPointer(sizeof nv2a_registers - 4, 8) == NULL);
@@ -61782,7 +61942,7 @@ index 0650472..c541981 100644
      if (getenv("NV2A_GPU_DEPTH_ONLY")) {
          _putenv_s("RECOMP_GPU_EXPERIMENTAL_DEPTH", "1");
          check("minimal D3D11 device", nv2a_gpu_available());
-@@ -1153,31 +2110,33 @@ int main(int argument_count, char **arguments)
+@@ -1153,31 +2184,34 @@ int main(int argument_count, char **arguments)
          printf("nv2a_shader_depth: %s\n", failures ? "FAILED" : "ALL PASS");
          return failures ? 1 : 0;
      }
@@ -61805,6 +61965,7 @@ index 0650472..c541981 100644
 +    check("hardware shader compilation", nv2a_gpu_compile());
 +    test_gpu_vertex();
 +    test_gpu_depth_skinned();
++    test_gpu_decal_fog();
 +    test_gpu_cube();
 +    test_gpu_dxt();
 +    test_gpu_clip_planes();
@@ -61837,7 +61998,7 @@ index 0650472..c541981 100644
      method(0x1D90, 0xFF000000);
      method(0x1D8C, 0xFFFFFF00);
      method(0x1D94, 0xF3);
-@@ -1206,13 +2165,13 @@ int main(int argument_count, char **arguments)
+@@ -1206,13 +2240,13 @@ int main(int argument_count, char **arguments)
      method(0x0288, 0x0000000C);
      method(0x028C, 0x00001C80);
      draw(5, 3);
@@ -61854,7 +62015,7 @@ index 0650472..c541981 100644
      method(0x1E70, 1);
      method(0x0AC0, 0x08040000);
      method(0x030C, 1);
-@@ -1226,7 +2185,7 @@ int main(int argument_count, char **arguments)
+@@ -1226,7 +2260,7 @@ int main(int argument_count, char **arguments)
          vertices[index].diffuse[0] = 1;
      }
      draw(5, 3);
@@ -61863,7 +62024,7 @@ index 0650472..c541981 100644
      method(0x0300, 1);
      method(0x033C, 0x0204);
      method(0x0340, 128);
-@@ -1236,7 +2195,7 @@ int main(int argument_count, char **arguments)
+@@ -1236,7 +2270,7 @@ int main(int argument_count, char **arguments)
      }
      draw(5, 3);
      check("alpha discard preserves depth", (memory[0x2000 / 4 + 3 * 8 + 3] >> 8) == 100);
@@ -61872,7 +62033,7 @@ index 0650472..c541981 100644
      method(0x0300, 0);
      method(0x030C, 0);
      method(0x1D94, 0xF0);
-@@ -1252,12 +2211,15 @@ int main(int argument_count, char **arguments)
+@@ -1252,12 +2286,15 @@ int main(int argument_count, char **arguments)
      vertices[2].position[0] = 8;
      vertices[3].position[1] = 8;
      draw(8, 4);
@@ -61891,7 +62052,7 @@ index 0650472..c541981 100644
      vertices[1].position[3] = 1;
      method(0x0304, 0);
      method(0x1D94, 0xF0);
-@@ -1271,7 +2233,8 @@ int main(int argument_count, char **arguments)
+@@ -1271,7 +2308,8 @@ int main(int argument_count, char **arguments)
      float_method(0x0A20, 2); float_method(0x0A24, 2);
      float_method(0x0A28, 0); float_method(0x0A2C, 0);
      draw(5, 3);
@@ -61901,7 +62062,7 @@ index 0650472..c541981 100644
      method(0x1D94, 0xF0);
      method(0x1E9C, 0);
      method(0x0B00, 0);
-@@ -1306,7 +2269,7 @@ int main(int argument_count, char **arguments)
+@@ -1306,7 +2344,7 @@ int main(int argument_count, char **arguments)
      method(0x0AC0, 0x08040000);
      memory[0x3000 / 4] = 0xFFFFFFFF;
      draw(5, 3);
@@ -61910,7 +62071,7 @@ index 0650472..c541981 100644
      memory[0x1000 / 4 + 48] = 0x12345678;
      method(0x020C, 24u | (32u << 16));
      method(0x1D94, 0xF0);
-@@ -1314,7 +2277,7 @@ int main(int argument_count, char **arguments)
+@@ -1314,7 +2352,7 @@ int main(int argument_count, char **arguments)
      check("surface format is independent of clip-to-pitch ratio", memory[0x1000 / 4 + 3 * 6 + 3] == 0xFF204080);
      check("narrow render target preserves following memory", memory[0x1000 / 4 + 48] == 0x12345678);
      method(0x020C, 32u | (32u << 16));
@@ -61919,7 +62080,7 @@ index 0650472..c541981 100644
          for (index = 0; index < 6; index++) memory[0x6000 / 4 + index * 32] = 0xFF804020;
          for (index = 0; index < 3; index++) {
              vertices[index].texture0[0] = 1; vertices[index].texture0[1] = vertices[index].texture0[2] = 0;
-@@ -1322,22 +2285,22 @@ int main(int argument_count, char **arguments)
+@@ -1322,22 +2360,22 @@ int main(int argument_count, char **arguments)
          method(0x1B00, 0x6000); method(0x1B04, (6u << 8) | (1u << 16) | 4u);
          method(0x1E70, 3); method(0x0AC0, 0x08200000); method(0x1D94, 0xF0);
          draw(5, 3);
@@ -61947,7 +62108,7 @@ index 0650472..c541981 100644
          method(0x1E60, 1); method(0x0288, 0xC); method(0x028C, 0x1C80); method(0x1E70, 1);
          {
              uint32_t texels[16];
-@@ -1355,13 +2318,13 @@ int main(int argument_count, char **arguments)
+@@ -1355,13 +2393,13 @@ int main(int argument_count, char **arguments)
              method(0x0AC0, 0x0A200000); method(0x0260, 0x0000201A);
              method(0x1E70, 1u | (4u << 5) | (15u << 10)); method(0x1E78, 0); method(0x1D94, 0xF0);
              draw(5, 3);
@@ -61964,7 +62125,7 @@ index 0650472..c541981 100644
              {
                  const uint32_t expected_dot_texels[4] = {13,9,10,6};
                  uint32_t mapping;
-@@ -1374,14 +2337,17 @@ int main(int argument_count, char **arguments)
+@@ -1374,14 +2412,17 @@ int main(int argument_count, char **arguments)
                  for (mapping = 0; mapping < 4; mapping++) {
                      method(0x1E74, mapping | (mapping << 4)); method(0x1D94, 0xF0);
                      draw(5, 3);
@@ -61985,7 +62146,7 @@ index 0650472..c541981 100644
                  method(0x1E74, 0); float_method(0x1AB4, 0); float_method(0x1ABC, 1);
              }
              for (index = 0; index < 3; index++) memcpy(vertices[index].texture1, saved_texture1[index], sizeof saved_texture1[index]);
-@@ -1434,6 +2400,7 @@ int main(int argument_count, char **arguments)
+@@ -1434,6 +2475,7 @@ int main(int argument_count, char **arguments)
          draw(5, 3);
          check("affine modulation preserves diffuse-only alpha", memory[0x8000 / 4 + 3 * 128 + 3] == 0xFF401020);
      }

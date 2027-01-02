@@ -691,7 +691,7 @@ effect at once and are kept in `turok_settings.ini` beside the exe:
 | Draw distance | normal, 2x, 4x, 8x (2x by default) | |
 | LOD range | original, 2x, 4x, max (original by default: characters and other models switch to their less detailed versions at the game's own distances. 2x and 4x keep the detailed ones twice or four times as far, max at any distance, for a little frame rate: about 8% at max in the Chapter 1 jungle. A model with only one version does not change; issue #34's distant guard was one, its lighting coarse because the game lights per vertex. `RECOMP_LOD_TRACE=1` logs what the two detail choices see) | |
 | Heat haze | off, xbox, enhanced, gamecube (enhanced by default; off removes distortion; xbox keeps the original effect; enhanced refracts the full-resolution scene with filtered offsets and feathered edges; gamecube recreates the GameCube release's haze, see below) | |
-| Effect order | original, fixed (fixed by default: what is in front covers what is behind it. The game draws its lamps after its explosions and its particles after its water, so wall lamps showed through rocket fire, and blood, bullet holes, gibs and dust showed crisp over rivers, waterfalls and mist, as they do on the Xbox. "original" keeps that) | `RECOMP_PARTICLES_LAST` (`0` original, `1` fixed), `RECOMP_SEE_THROUGH_FADE=0` (only the fade behind water off) |
+| Effect order | original, fixed (fixed by default: what is in front covers what is behind it. The game draws its lamps after its explosions and its particles after its water, so wall lamps showed through rocket fire, and blood, bullet holes, gibs and dust showed crisp over rivers, waterfalls and mist, as they do on the Xbox; it also draws blood and bullet holes without the level's fog, so far off they stood out of it, and here they fade with the ground they lie on. "original" keeps all that) | `RECOMP_PARTICLES_LAST` (`0` original, `1` fixed), `RECOMP_SEE_THROUGH_FADE=0` (only the fade behind water off), `RECOMP_DECAL_FOG=0` (only the fog on blood and bullet holes off) |
 | Keep bodies | off, on (off by default, as on the Xbox; always off in the flying levels) | `RECOMP_KEEP_BODIES`, `RECOMP_BODIES` (how many, default 40) |
 | Keep decals | original, 1 min, 10 min (1 min by default; the game's own in the flying levels) | |
 | Shadows | original, enhanced (default; sharper, farther, and they stop at floors and walls). Settings saved as xbox or enhanced+ carry over | `RECOMP_SHADOW_LEVEL`, `RECOMP_SHADOW_EXACT`, `RECOMP_SHADOW_SCALE`, `RECOMP_SHADOW_FAR_LIT` override parts |
@@ -1133,6 +1133,11 @@ beside `turok_settings.ini`, in `~/.config/evolutionrecomp`.
   pack BC7 needs a quarter of the graphics memory.
 - **Transparency.** A PNG saved without an alpha channel keeps the
   original's, enlarged to fit. Some textures use alpha for shine instead.
+- **Crosshair and scopes.** Your own `osg_dl_maintarget`, `osg_bg_rocketret`,
+  `osg_dl_sniperview` and `osg_sb_tekbowview` are used at every Crosshair size
+  and on wide screens (issue #64), where the game draws a resized copy. Save
+  these as PNG: a BC7 DDS cannot be resized, and is used only where no copy is
+  needed. A drawn Crosshair style (cross, dot and so on) replaces yours.
 - **Memory.** When the pictures drawn at once do not fit, the rest stay
   the game's own, and the log says so.
 - A file that matches no texture, or cannot be read, is named in the log

@@ -37,13 +37,15 @@ static int trees_read(Trees *trees, const char *path, Buffer *out)
     return 1;
 }
 
-static struct { uint64_t hash; uint32_t width, height, levels, pixels[128 * 128 * 4 / 3 + 1]; int set; } overrides[2];
+static float aspect = 16.0f / 9;
+static float aspect_ratio(void) { return aspect; }
+static struct { uint64_t hash; uint32_t width, height, levels, pixels[2048 * 1024 * 4 / 3 + 1]; int set; } overrides[4];
 void nv2a_gpu_set_texture_override(uint64_t hash, const uint32_t *bgra, uint32_t width, uint32_t height, uint32_t levels)
 {
-    int at = hash == 0x447D2701C6F881E5ull ? 0 : 1;
+    int at = hash == 0x447D2701C6F881E5ull ? 0 : hash == 0xA94D30216BDA9B4Cull ? 1 : hash == 0x517D9416F4268B99ull ? 2 : 3;
     size_t count = 0;
     uint32_t level;
-    assert(hash == 0x447D2701C6F881E5ull || hash == 0xA94D30216BDA9B4Cull);
+    assert(at < 3 || hash == 0xC660B80E4148D4F0ull);
     for (level = 0; bgra && level < levels; level++)
         count += (size_t)(width >> level ? width >> level : 1) * (height >> level ? height >> level : 1);
     overrides[at].hash = hash; overrides[at].set = bgra != NULL;
@@ -60,6 +62,16 @@ void nv2a_gpu_overlay_image(const uint32_t *bgra, uint32_t width, uint32_t heigh
 
 static uint32_t at(int which, int x, int y) { return overrides[which].pixels[y * overrides[which].width + x]; }
 static unsigned alpha_at(int which, int x, int y) { return at(which, x, y) >> 24; }
+
+/* A player's picture: `colour` in the middle half, clear outside, for own_picture to free. */
+static uint32_t *own_image(int width, int height, uint32_t colour)
+{
+    uint32_t *pixels = (uint32_t *)calloc((size_t)width * height, 4);
+    int x, y;
+    for (y = height / 4; y < height * 3 / 4; y++)
+        for (x = width / 4; x < width * 3 / 4; x++) pixels[y * width + x] = colour;
+    return pixels;
+}
 
 static uint32_t sheet[5 * 136 * 4 * 136];
 static void preview(int style, int size)
@@ -118,6 +130,39 @@ int main(void)
     apply_crosshair();
     assert(alpha_at(0, 64, 64) == 255 && alpha_at(0, 64, 40) == 0 && alpha_at(0, 64, 56) == 255);
 
+    /* The player's own picture (issue #64): at a smaller size it is theirs that
+     * is made small, in a square that keeps its detail; at full size the
+     * renderer draws their file; a drawn style is still that; gone, the game's. */
+    s_values[SET_CROSSHAIR] = 0; s_values[SET_CROSSHAIR_SIZE] = 1;
+    own_picture(CROSSHAIR_HASH, own_image(256, 256, 0xFF00FF00u), 256, 256);
+    assert(overrides[0].set && overrides[0].width == 512 && overrides[0].levels == 10);
+    assert(at(0, 256, 256) == 0xFF00FF00u && alpha_at(0, 180, 256) == 0 && alpha_at(0, 200, 256) == 255);
+    assert(at(1, 64, 64) == 0xFFFF0000u);                          /* the reticle has no file */
+    own_picture(ROCKET_RETICLE_HASH, own_image(2048, 1024, 0xFF0000FFu), 2048, 1024);   /* halved to 512x256 */
+    assert(overrides[1].width == 1024 && at(1, 512, 512) == 0xFF0000FFu && alpha_at(1, 300, 512) == 0);
+    s_values[SET_CROSSHAIR_SIZE] = COUNT(k_crosshair_sizes) - 1;
+    apply_crosshair();
+    assert(!overrides[0].set && !overrides[1].set);
+    s_values[SET_CROSSHAIR] = 2;
+    apply_crosshair();
+    assert(overrides[0].width == 128 && at(0, 64, 64) == 0xFFFF0000u);
+    s_values[SET_CROSSHAIR] = 0; s_values[SET_CROSSHAIR_SIZE] = 1;
+    own_picture(CROSSHAIR_HASH, NULL, 0, 0); own_picture(ROCKET_RETICLE_HASH, NULL, 0, 0);
+    assert(overrides[0].width == 128 && at(0, 64, 64) == 0xFFFF0000u && at(1, 64, 64) == 0xFFFF0000u);
+
+    /* A scope on a wide screen: theirs, in the middle three quarters, black
+     * beside it; on a 4:3 one the renderer draws the file itself. */
+    own_picture(0x517D9416F4268B99ull, own_image(1024, 1024, 0xFF00FF00u), 1024, 1024);
+    assert(overrides[2].set && overrides[2].width == 2048 && overrides[2].height == 1024);
+    assert(at(2, 1024, 512) == 0xFF00FF00u && at(2, 100, 512) == 0xFF000000u && alpha_at(2, 400, 512) == 0);
+    assert(at(2, 1024 - 380, 512) == 0xFF00FF00u && alpha_at(2, 1024 - 390, 512) == 0);   /* a circle stays one */
+    aspect = 4.0f / 3; apply_scopes();
+    assert(!overrides[2].set);
+    aspect = 16.0f / 9; own_picture(0x517D9416F4268B99ull, NULL, 0, 0);
+    assert(!overrides[2].set);                                     /* no game's here to widen */
+    s_values[SET_CROSSHAIR] = 1; s_values[SET_CROSSHAIR_SIZE] = 0;
+    apply_crosshair();
+
     /* Mip levels: halves down to 1x1, alpha averaged, never wrongly clear. */
     {
         const uint32_t *level_pixels = overrides[0].pixels;
@@ -143,7 +188,8 @@ int main(void)
             s_values[SET_CROSSHAIR] = style; s_values[SET_CROSSHAIR_SIZE] = size;
             apply_crosshair();
             if (!overrides[0].set) {   /* the game's own: shown as the decoded original */
-                crosshair_image(0, 1.0f, s_crosshair_original, 32, overrides[0].pixels);
+                Picture game = {s_crosshair_original, 32, 32};
+                crosshair_image(0, 1.0f, &game, 128, overrides[0].pixels);
                 overrides[0].width = 128; overrides[0].set = 1;
             }
             if (overrides[0].width != 128) overrides[0].set = 0;

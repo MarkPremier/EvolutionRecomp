@@ -378,11 +378,55 @@ int texture_pack_export(const char *game_dir, const char *folder, int lightmaps,
 
 /* ---- import ---- */
 
+#define WATCH_MAX 8
+typedef struct Own { uint32_t *pixels, width, height; } Own;
 typedef struct Found {
     uint64_t *hashes;
     char **paths;
     uint32_t count, room, unknown;
+    Own own[WATCH_MAX];            /* the watched ones' pictures (texture_pack_watch) */
 } Found;
+static const uint64_t *s_watched;
+static uint32_t s_watched_count;
+static TexturePackOwn s_own;
+
+void texture_pack_watch(const uint64_t *hashes, uint32_t count, TexturePackOwn own)
+{
+    s_watched = hashes; s_watched_count = count < WATCH_MAX ? count : WATCH_MAX; s_own = own;
+}
+
+/* A file's picture as the renderer's loader has it (texture_loader.cpp): saved
+ * without transparency, it keeps that of the game's `texture`. */
+static void read_own(Own *own, const char *path, const Texture *texture)
+{
+    size_t size;
+    uint8_t *file = whole_file(path, &size);
+    TextureImage image;
+    const char *why = "it cannot be read";
+    free(own->pixels);
+    memset(own, 0, sizeof *own);
+    if (!file) return;             /* the renderer says so, when it is drawn */
+    if (texture_image_read(file, size, &image, &why)) {
+        uint32_t *pixels = NULL, *original;
+        if (image.format == TEXTURE_IMAGE_BGRA) {
+            pixels = (uint32_t *)image.data;
+            if (!image.has_alpha && (original = texture_pixels(texture)) != NULL) {
+                texture_image_take_alpha(&image, original, texture->width, texture->height);
+                free(original);
+            }
+        } else if (image.format == TEXTURE_IMAGE_BC7)
+            fprintf(stderr, "[TEXTURES] %s: this one is best a PNG: a BC7 file cannot be resized, and is not used with a "
+                    "smaller crosshair or for a scope on a wide screen\n", path);
+        else if ((pixels = (uint32_t *)malloc((size_t)image.width * image.height * 4)) != NULL &&
+                 !texture_image_unblock(image.format, image.data, image.size, image.width, image.height, pixels)) {
+            free(pixels);
+            pixels = NULL;
+        }
+        if (pixels != (uint32_t *)image.data) free(image.data);
+        if (pixels) { own->pixels = pixels; own->width = image.width; own->height = image.height; }
+    }
+    free(file);
+}
 
 static int match_name(Archives *archives, Found *found, const char *path, const char *stem, size_t length)
 {
@@ -405,8 +449,13 @@ static int match_name(Archives *archives, Found *found, const char *path, const 
                 if (!paths) { free(data); return 1; }
                 found->paths = paths; found->room = room;
             }
-            if ((found->paths[found->count] = _strdup(path)) != NULL)
-                found->hashes[found->count++] = nv2a_gpu_texture_hash(texture.data, texture.size);
+            if ((found->paths[found->count] = _strdup(path)) != NULL) {
+                uint64_t hash = nv2a_gpu_texture_hash(texture.data, texture.size);
+                uint32_t watched;
+                found->hashes[found->count++] = hash;
+                for (watched = 0; watched < s_watched_count; watched++)
+                    if (s_watched[watched] == hash) read_own(&found->own[watched], path, &texture);
+            }
         }
         free(data);
         if (good) return 1;
@@ -475,6 +524,14 @@ typedef struct Search {
     long turn;
 } Search;
 static volatile long s_turn;       /* the latest ask: an earlier search's end is not used */
+static volatile long s_on;
+
+static void use_none(void)
+{
+    uint32_t index;
+    nv2a_gpu_set_texture_files(NULL, NULL, 0);
+    for (index = 0; index < s_watched_count; index++) s_own(s_watched[index], NULL, 0, 0);
+}
 
 #ifdef _WIN32
 static DWORD WINAPI search_thread(void *context)
@@ -485,6 +542,7 @@ static void *search_thread(void *context)
     Search *search = (Search *)context;
     Archives archives;
     Found found = {0};
+    uint32_t index;
     if (archives_open(&archives, search->game_dir)) {
         look_in(&archives, &found, search->folder, "", 0);
         archives_close(&archives);
@@ -492,7 +550,15 @@ static void *search_thread(void *context)
     if (found.count || found.unknown)
         fprintf(stderr, "[TEXTURES] %s: %u textures of the game's have a file there, %u files match none\n",
                 search->folder, found.count, found.unknown);
-    if (search->turn == s_turn) nv2a_gpu_set_texture_files(found.hashes, (const char *const *)found.paths, found.count);
+    if (search->turn == s_turn) {
+        nv2a_gpu_set_texture_files(found.hashes, (const char *const *)found.paths, found.count);
+        for (index = 0; index < s_watched_count; index++) {
+            s_own(s_watched[index], found.own[index].pixels, found.own[index].width, found.own[index].height);
+            found.own[index].pixels = NULL;
+        }
+        if (!s_on) use_none();     /* turned off meanwhile */
+    }
+    for (index = 0; index < s_watched_count; index++) free(found.own[index].pixels);
     while (found.count) free(found.paths[--found.count]);
     free(found.paths); free(found.hashes); free(search);
     return 0;
@@ -508,7 +574,8 @@ void texture_pack_use(const char *game_dir, const char *folder, int on)
     long turn = __sync_add_and_fetch(&s_turn, 1);
     pthread_t thread;
 #endif
-    if (!on) { nv2a_gpu_set_texture_files(NULL, NULL, 0); return; }
+    s_on = on;
+    if (!on) { use_none(); return; }
     if (!(search = (Search *)calloc(1, sizeof *search))) return;
     snprintf(search->game_dir, sizeof search->game_dir, "%s", game_dir);
     snprintf(search->folder, sizeof search->folder, "%s" SEP "textures", folder);

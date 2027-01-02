@@ -1779,7 +1779,11 @@ static void draw_decals(void)
     s_mesh_pass_done = 0;
     s_meshes_first = 1;
     s_held1.valid = 0;
+    /* The game draws them without fog: in the swamp, blood far off stood out
+     * of it at full strength. Between the marks the renderer adds the world's. */
+    push_marker(0x5EE00009u);
     sub_00096630_gen();
+    push_marker(0x5EE0000Au);
     s_meshes_first = 0;
     s_groups = GROUPS_ALL;
     s_mesh_pass_done = 0;

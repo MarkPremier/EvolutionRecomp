@@ -60,6 +60,7 @@ extern int xbox_FramebufferFullscreen(void);
 extern void xbox_SetPresentInterval(int interval);
 extern void nv2a_gpu_set_wide_factor(float factor);
 extern void nv2a_gpu_set_projection_registers(const int *registers, int count);
+extern void nv2a_gpu_set_fog_register(int constant);
 extern void shader_seed_start(void);   /* shader_seed.c */
 extern void xbox_Nv2aSetVblankRate(double hz);
 extern void xbox_SetFlipUnlimited(int on);
@@ -3979,9 +3980,16 @@ static void apply_frames(void)
 #define CROSSHAIR_HASH 0x447D2701C6F881E5ull
 #define ROCKET_RETICLE_HASH 0xA94D30216BDA9B4Cull
 #define CROSSHAIR_CANVAS 128   /* drawn and resized crosshairs: 4x the game's 32 */
-#define CROSSHAIR_PIXELS (CROSSHAIR_CANVAS * CROSSHAIR_CANVAS * 4 / 3 + 1)
+#define CROSSHAIR_CANVAS_MAX 1024   /* the player's own, finer ones */
 static uint32_t s_crosshair_original[32 * 32], s_rocket_original[64 * 64];   /* BGRA, the top level */
 static int s_crosshair_loaded, s_rocket_loaded;
+/* The player's own pictures (issue #64): a file of theirs in textures\ for a
+ * texture changed here, which the renderer would draw the game's changed copy
+ * over. The copy is made of theirs instead. */
+enum { OWN_CROSSHAIR, OWN_ROCKET, OWN_SCOPES, OWN_COUNT = OWN_SCOPES + 2 };
+typedef struct Picture { uint32_t *pixels; int width, height; } Picture;   /* BGRA, one level */
+static Picture s_own_pictures[OWN_COUNT];
+static SRWLOCK s_picture_lock = SRWLOCK_INIT;   /* them, and the copies being made */
 static int s_wheel_font;               /* the weapon wheel can be drawn (load_wheel_font) */
 static uint32_t s_crosshair_colour = 0xFFE02020u;   /* the original's, once read */
 
@@ -4098,19 +4106,19 @@ static void load_crosshairs(const char *game_dir)
     if (n) s_crosshair_colour = bgra(r / n, g / n, b / n, 255);
 }
 
-/* `image` (side x side, BGRA) at texture coordinate (u, v), bilinear on
- * premultiplied colour; outside it, clear. */
-static uint32_t crosshair_sample(const uint32_t *image, int side, float u, float v)
+/* `picture` at texture coordinate (u, v), bilinear on premultiplied colour;
+ * outside it, clear. */
+static uint32_t crosshair_sample(const Picture *picture, float u, float v)
 {
-    float x = u * side - 0.5f, y = v * side - 0.5f, sum[4] = {0}, alpha;
+    float x = u * picture->width - 0.5f, y = v * picture->height - 0.5f, sum[4] = {0}, alpha;
     int x0 = (int)floorf(x), y0 = (int)floorf(y), dx, dy, c;
     for (dy = 0; dy < 2; dy++)
         for (dx = 0; dx < 2; dx++) {
             int sx = x0 + dx, sy = y0 + dy;
             float w = (dx ? x - x0 : 1 - (x - x0)) * (dy ? y - y0 : 1 - (y - y0)), a;
             uint32_t p;
-            if (sx < 0 || sy < 0 || sx >= side || sy >= side) continue;
-            p = image[sy * side + sx];
+            if (sx < 0 || sy < 0 || sx >= picture->width || sy >= picture->height) continue;
+            p = picture->pixels[sy * picture->width + sx];
             a = (p >> 24) / 255.0f;
             for (c = 0; c < 3; c++) sum[c] += w * a * (p >> (16 - 8 * c) & 255);
             sum[3] += w * a;
@@ -4142,43 +4150,67 @@ static int crosshair_inside(int style, float x, float y, float scale)
     return 0;
 }
 
-/* Each level after the one before, half its size, down to 1x1; premultiplied
- * box filter. `image` holds the top level and room for the rest. Returns the
- * level count. */
+/* `from` (width x height) at half its size into `to`, which may be the same;
+ * premultiplied box filter. */
+static void picture_half(const uint32_t *from, int width, int height, uint32_t *to)
+{
+    int across = width > 1 ? width / 2 : 1, down = height > 1 ? height / 2 : 1, x, y, dx, dy, c;
+    for (y = 0; y < down; y++)
+        for (x = 0; x < across; x++) {
+            float sum[4] = {0};
+            for (dy = 0; dy < 2; dy++)
+                for (dx = 0; dx < 2; dx++) {
+                    int px = 2 * x + dx, py = 2 * y + dy;
+                    uint32_t p = from[(py < height ? py : height - 1) * width + (px < width ? px : width - 1)];
+                    float a = (p >> 24) / 255.0f;
+                    for (c = 0; c < 3; c++) sum[c] += a * (p >> (16 - 8 * c) & 255);
+                    sum[3] += a;
+                }
+            to[y * across + x] = sum[3] <= 0.0f ? 0 :
+                bgra((int)(sum[0] / sum[3] + 0.5f), (int)(sum[1] / sum[3] + 0.5f), (int)(sum[2] / sum[3] + 0.5f),
+                     (int)(sum[3] / 4 * 255 + 0.5f));
+        }
+}
+
+/* A picture halved until neither side is over `most`, for it to be drawn no
+ * smaller than half its size: bilinear would skip some of it. */
+static void picture_within(Picture *picture, int most)
+{
+    while (picture->width > most || picture->height > most) {
+        picture_half(picture->pixels, picture->width, picture->height, picture->pixels);
+        picture->width = picture->width > 1 ? picture->width / 2 : 1;
+        picture->height = picture->height > 1 ? picture->height / 2 : 1;
+    }
+}
+
+/* Each level after the one before, half its size, down to 1x1. `image` holds
+ * the top level and room for the rest. Returns the level count. */
 static uint32_t crosshair_mips(uint32_t *image, int side)
 {
     uint32_t levels = 1;
-    uint32_t *from = image;
-    while (side > 1) {
-        int half = side / 2, x, y, dx, dy, c;
-        uint32_t *to = from + side * side;
-        for (y = 0; y < half; y++)
-            for (x = 0; x < half; x++) {
-                float sum[4] = {0};
-                for (dy = 0; dy < 2; dy++)
-                    for (dx = 0; dx < 2; dx++) {
-                        uint32_t p = from[(2 * y + dy) * side + 2 * x + dx];
-                        float a = (p >> 24) / 255.0f;
-                        for (c = 0; c < 3; c++) sum[c] += a * (p >> (16 - 8 * c) & 255);
-                        sum[3] += a;
-                    }
-                to[y * half + x] = sum[3] <= 0.0f ? 0 :
-                    bgra((int)(sum[0] / sum[3] + 0.5f), (int)(sum[1] / sum[3] + 0.5f), (int)(sum[2] / sum[3] + 0.5f),
-                         (int)(sum[3] / 4 * 255 + 0.5f));
-            }
-        from = to;
-        side = half;
-        levels++;
+    for (; side > 1; side /= 2, levels++) {
+        picture_half(image, side, side, image + side * side);
+        image += side * side;
     }
     return levels;
 }
 
-/* The crosshair image for `style` (k_crosshairs, 0 to 4) at `scale` of the
- * game's square, into `out` (CROSSHAIR_PIXELS) with its mip levels; 0 when
- * there is nothing to draw it from. */
-static uint32_t crosshair_image(int style, float scale, const uint32_t *original, int original_side, uint32_t *out)
+/* The side of the square a crosshair at `scale` is drawn in: the player's
+ * own picture keeps its detail in it. */
+static int crosshair_canvas(const Picture *picture, float scale)
 {
-    const int side = CROSSHAIR_CANVAS, samples = 4;
+    float wanted = (picture->width > picture->height ? picture->width : picture->height) / scale;
+    int side = CROSSHAIR_CANVAS;
+    while (side < wanted && side < CROSSHAIR_CANVAS_MAX) side *= 2;
+    return side;
+}
+
+/* The crosshair image for `style` (k_crosshairs, 0 to 4) at `scale` of the
+ * game's square, into `out` (side x side, and its mip levels: 4/3 of that);
+ * 0 when there is nothing to draw it from. */
+static uint32_t crosshair_image(int style, float scale, const Picture *original, int side, uint32_t *out)
+{
+    const int samples = 4;
     int x, y, sx, sy;
     if (!style && !original) return 0;
     for (y = 0; y < side; y++)
@@ -4186,8 +4218,7 @@ static uint32_t crosshair_image(int style, float scale, const uint32_t *original
             float u = (x + 0.5f) / side, v = (y + 0.5f) / side;
             int covered = 0;
             if (!style) {
-                out[y * side + x] = crosshair_sample(original, original_side, 0.5f + (u - 0.5f) / scale,
-                                                     0.5f + (v - 0.5f) / scale);
+                out[y * side + x] = crosshair_sample(original, 0.5f + (u - 0.5f) / scale, 0.5f + (v - 0.5f) / scale);
                 continue;
             }
             for (sy = 0; sy < samples; sy++)
@@ -4202,23 +4233,31 @@ static uint32_t crosshair_image(int style, float scale, const uint32_t *original
     return crosshair_mips(out, side);
 }
 
+/* One of them as `style` at `scale`, of the player's picture or the game's;
+ * style 0 at scale 1 is theirs or the game's unchanged, without our help. */
+static void override_crosshair(uint64_t hash, int style, float scale, int own, uint32_t *original, int original_side)
+{
+    Picture game = {original, original_side, original_side};
+    const Picture *picture = s_own_pictures[own].pixels ? &s_own_pictures[own] : original ? &game : NULL;
+    int side = !style && picture ? crosshair_canvas(picture, scale) : CROSSHAIR_CANVAS;
+    uint32_t *image = !style && scale >= 1.0f ? NULL : (uint32_t *)malloc(((size_t)side * side * 4 / 3 + 1) * sizeof *image);
+    uint32_t levels = image ? crosshair_image(style, scale, picture, side, image) : 0;
+    if (levels) nv2a_gpu_set_texture_override(hash, image, side, side, levels);
+    else nv2a_gpu_set_texture_override(hash, NULL, 0, 0, 0);
+    free(image);
+}
+
 /* From the menu or the ini, any thread (the renderer takes it at a flip). */
 static void apply_crosshair(void)
 {
-    static uint32_t image[CROSSHAIR_PIXELS];
-    int style = s_values[SET_CROSSHAIR], size = s_values[SET_CROSSHAIR_SIZE];
-    float scale = (size + 1) / (float)COUNT(k_crosshair_sizes);
-    uint32_t levels;
-    /* The game's own images where nothing changes them. */
-    if (!style && size == COUNT(k_crosshair_sizes) - 1) nv2a_gpu_set_texture_override(CROSSHAIR_HASH, NULL, 0, 0, 0);
-    else if ((levels = crosshair_image(style, scale, s_crosshair_loaded ? s_crosshair_original : NULL, 32, image)))
-        nv2a_gpu_set_texture_override(CROSSHAIR_HASH, image, CROSSHAIR_CANVAS, CROSSHAIR_CANVAS, levels);
-    else nv2a_gpu_set_texture_override(CROSSHAIR_HASH, NULL, 0, 0, 0);
+    float scale;
+    AcquireSRWLockExclusive(&s_picture_lock);
+    scale = (s_values[SET_CROSSHAIR_SIZE] + 1) / (float)COUNT(k_crosshair_sizes);
+    override_crosshair(CROSSHAIR_HASH, s_values[SET_CROSSHAIR], scale, OWN_CROSSHAIR,
+                       s_crosshair_loaded ? s_crosshair_original : NULL, 32);
     /* The rocket reticle keeps its look and takes the size. */
-    if (size == COUNT(k_crosshair_sizes) - 1 || !s_rocket_loaded)
-        nv2a_gpu_set_texture_override(ROCKET_RETICLE_HASH, NULL, 0, 0, 0);
-    else if ((levels = crosshair_image(0, scale, s_rocket_original, 64, image)))
-        nv2a_gpu_set_texture_override(ROCKET_RETICLE_HASH, image, CROSSHAIR_CANVAS, CROSSHAIR_CANVAS, levels);
+    override_crosshair(ROCKET_RETICLE_HASH, 0, scale, OWN_ROCKET, s_rocket_loaded ? s_rocket_original : NULL, 64);
+    ReleaseSRWLockExclusive(&s_picture_lock);
 }
 
 /* ── Scopes in widescreen ── RECOMP_WIDE_SCOPE=0 for the stretched ones.
@@ -4229,8 +4268,8 @@ static void apply_crosshair(void)
  * instead: the game's picture at its 4:3 shape in the middle, black beside
  * it. The copy depends on the chosen aspect alone, so it is made once. */
 #define SCOPE_SIDE 256   /* DXT3 */
-#define SCOPE_WIDE 1024
-#define SCOPE_HIGH 512
+#define SCOPE_HIGH 512   /* the copy's height, half its width; the player's own finer ones: */
+#define SCOPE_HIGH_MAX 2048
 static const struct { uint64_t hash; const char *path; } k_scopes[] = {
     {0x517D9416F4268B99ull, "data\\textures\\onscreengraphics\\weapons\\sniper\\osg_dl_sniperview.tgax"},
     {0xC660B80E4148D4F0ull, "data\\textures\\onscreengraphics\\weapons\\sniper\\osg_sb_tekbowview.tgax"},
@@ -4257,25 +4296,51 @@ static void apply_scopes(void)
 {
     const char *value = getenv("RECOMP_WIDE_SCOPE");
     float wide = aspect_ratio() * 3 / 4;
-    uint32_t *image = wide > 1.001f && !(value && *value == '0') ?
-        (uint32_t *)malloc(SCOPE_WIDE * SCOPE_HIGH * sizeof *image) : NULL;
     int i, x, y;
+    AcquireSRWLockExclusive(&s_picture_lock);
     for (i = 0; i < COUNT(k_scopes); i++) {
-        if (!image || !s_scopes[i]) {
+        Picture game = {s_scopes[i], SCOPE_SIDE, SCOPE_SIDE};
+        const Picture *picture = s_own_pictures[OWN_SCOPES + i].pixels ? &s_own_pictures[OWN_SCOPES + i] : &game;
+        uint32_t *image = NULL;
+        int high = SCOPE_HIGH, across;
+        float half_x, half_y;   /* the outer half texels, as the clamp drew them */
+        while (high < picture->height && high < SCOPE_HIGH_MAX) high *= 2;
+        across = high * 2;
+        if (picture->pixels && wide > 1.001f && !(value && *value == '0'))
+            image = (uint32_t *)malloc((size_t)across * high * sizeof *image);
+        if (!image) {
             nv2a_gpu_set_texture_override(k_scopes[i].hash, NULL, 0, 0, 0);
             continue;
         }
-        for (y = 0; y < SCOPE_HIGH; y++)
-            for (x = 0; x < SCOPE_WIDE; x++) {
-                float u = 0.5f + ((x + 0.5f) / SCOPE_WIDE - 0.5f) * wide, v = (y + 0.5f) / SCOPE_HIGH;
-                const float texel = 0.5f / SCOPE_SIDE;   /* the outer half texels, as the clamp drew them */
-                image[y * SCOPE_WIDE + x] = u < 0 || u > 1 ? 0xFF000000u :
-                    crosshair_sample(s_scopes[i], SCOPE_SIDE, fminf(fmaxf(u, texel), 1 - texel),
-                                     fminf(fmaxf(v, texel), 1 - texel));
+        half_x = 0.5f / picture->width; half_y = 0.5f / picture->height;
+        for (y = 0; y < high; y++)
+            for (x = 0; x < across; x++) {
+                float u = 0.5f + ((x + 0.5f) / across - 0.5f) * wide, v = (y + 0.5f) / high;
+                image[y * across + x] = u < 0 || u > 1 ? 0xFF000000u :
+                    crosshair_sample(picture, fminf(fmaxf(u, half_x), 1 - half_x), fminf(fmaxf(v, half_y), 1 - half_y));
             }
-        nv2a_gpu_set_texture_override(k_scopes[i].hash, image, SCOPE_WIDE, SCOPE_HIGH, 1);
+        nv2a_gpu_set_texture_override(k_scopes[i].hash, image, across, high, 1);
+        free(image);
     }
-    free(image);
+    ReleaseSRWLockExclusive(&s_picture_lock);
+}
+
+/* The player's file for one of them found, or none (texture_pack_watch). */
+static const uint64_t k_own_hashes[OWN_COUNT] = {CROSSHAIR_HASH, ROCKET_RETICLE_HASH, 0x517D9416F4268B99ull, 0xC660B80E4148D4F0ull};
+static void own_picture(uint64_t hash, uint32_t *pixels, uint32_t width, uint32_t height)
+{
+    Picture picture = {pixels, (int)width, (int)height};
+    int i, before = 0;
+    for (i = 0; i < OWN_COUNT && k_own_hashes[i] != hash; i++) ;
+    if (i == OWN_COUNT) { free(pixels); return; }
+    if (pixels) picture_within(&picture, i < OWN_SCOPES ? CROSSHAIR_CANVAS_MAX / 2 : SCOPE_HIGH_MAX);
+    AcquireSRWLockExclusive(&s_picture_lock);
+    before = s_own_pictures[i].pixels != NULL;
+    free(s_own_pictures[i].pixels);
+    s_own_pictures[i] = picture;
+    ReleaseSRWLockExclusive(&s_picture_lock);
+    if (!pixels && !before) return;
+    if (i < OWN_SCOPES) apply_crosshair(); else apply_scopes();
 }
 
 static char s_game_dir[MAX_PATH];
@@ -6072,6 +6137,7 @@ void video_settings_start(const char *game_dir)
     snprintf(s_game_dir, sizeof s_game_dir, "%s", game_dir);
     write_patch(game_dir);
     nv2a_gpu_set_projection_registers(projections, 2);
+    nv2a_gpu_set_fog_register(181);
     shader_seed_start();
     apply_aspect();
     xbox_FramebufferSetWindowAspect(aspect_ratio());
@@ -6082,6 +6148,7 @@ void video_settings_start(const char *game_dir)
     load_scopes(game_dir);
     apply_scopes();
     apply_crosshair();
+    texture_pack_watch(k_own_hashes, OWN_COUNT, own_picture);
     apply_setting(SET_ANISOTROPY);
     apply_setting(SET_MSAA);
     apply_setting(SET_FOLIAGE_AA);

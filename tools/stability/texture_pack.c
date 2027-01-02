@@ -96,6 +96,27 @@ static uint64_t hash_of(const char *end)
     return 0;
 }
 
+/* The pictures the settings change a copy of (issue #64). */
+static uint32_t *own_pixels[2], own_width[2];
+static int own_calls;
+static uint64_t own_hashes[2];
+static void own(uint64_t hash, uint32_t *pixels, uint32_t width, uint32_t height)
+{
+    int at = hash == own_hashes[0] ? 0 : 1;
+    assert(hash == own_hashes[at] && (pixels ? width && height : !width && !height));
+    free(own_pixels[at]);
+    own_pixels[at] = pixels; own_width[at] = width; own_calls++;
+}
+
+static void copy_file(const char *from, const char *to)
+{
+    size_t size;
+    uint8_t *data = whole_file(from, &size);
+    FILE *out = fopen(to, "wb");
+    assert(data && out && fwrite(data, 1, size, out) == size);
+    fclose(out); free(data);
+}
+
 #define E "texture_export" SEP "textures" SEP
 int main(void)
 {
@@ -143,6 +164,28 @@ int main(void)
     given_count = -1;
     texture_pack_use("texture_test_game", ".", 0);
     assert(given_count == 0);
+
+    /* A watched texture's file is handed over as its picture; one that cannot
+     * be read, or none, as no picture; and none once turned off. */
+    copy_file("texture_export" SEP "hud" SEP "clear.png", "textures" SEP "My pack" SEP "hud" SEP "clear.png");
+    remove("textures" SEP "My pack" SEP "hud" SEP "clear.dds");
+    own_hashes[0] = clear; own_hashes[1] = rock;
+    texture_pack_watch(own_hashes, 2, own);
+    given_count = -1;
+    texture_pack_use("texture_test_game", ".", 1);
+    wait_for_files();
+    { int turns = 0; while (own_calls < 2 && turns++ < 500)
+#ifdef _WIN32
+        Sleep(10);
+#else
+        usleep(10000);
+#endif
+    }
+    assert(own_calls == 2 && own_pixels[0] && own_width[0] == 8 && !own_pixels[1]);
+    assert(own_pixels[0][0] >> 24 == (files[4][32] & 15u) * 17u);
+    texture_pack_use("texture_test_game", ".", 0);
+    assert(own_calls == 4 && !own_pixels[0] && !own_pixels[1]);
+    remove("textures" SEP "My pack" SEP "hud" SEP "clear.png");
 
     /* A damaged texture is no texture. */
     { Texture texture; uint32_t cut; for (cut = 0; cut < sizes[0]; cut++) texture_open(files[0], cut, &texture);
