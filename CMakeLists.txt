@@ -47,7 +47,7 @@ if(NOT EXISTS "${XBOXRECOMP_DIR}/src/kernel/nv2a_gpu.cpp")
 "
         "  git clone -b turok-evolution https://github.com/MarkPremier/xboxrecomp.git xboxrecomp_fork
 "
-        "and configure with -DXBOXRECOMP_DIR=../xboxrecomp_fork (see README, Setup).")
+        "and configure with -DXBOXRECOMP_DIR=../xboxrecomp_fork (see docs/BUILDING.md, Setup).")
 endif()
 
 # Add xboxrecomp as a subdirectory -- this builds all 6 runtime libraries
@@ -255,7 +255,7 @@ if(MSVC)
     endif()
     # Microsoft's DXC beside the program, for the Vulkan renderer (Video
     # Options > Renderer): it makes the shaders' SPIR-V. From the toolkit's
-    # XBOXRECOMP_DEPS_DIR (README, "What you need to build it"); without it
+    # XBOXRECOMP_DEPS_DIR (docs/BUILDING.md, "What you need to build it"); without it
     # the program starts on Direct3D 11 when Vulkan is chosen.
     foreach(dxc_dll dxcompiler.dll dxil.dll)
         if(EXISTS "${XBOXRECOMP_DEPS_DIR}/dxc/bin/x64/${dxc_dll}")
@@ -268,7 +268,7 @@ if(MSVC)
     # NVIDIA DLSS, the Temporal AA setting's "dlaa": dlss_bridge.dll,
     # which the renderer loads only when DLSS is chosen. Built only when
     # NVIDIA's DLSS SDK is found -- it is NVIDIA's, under NVIDIA's license,
-    # and not part of this repository (README, "NVIDIA DLSS"). NVIDIA's
+    # and not part of this repository (docs/BUILDING.md, "NVIDIA DLSS"). NVIDIA's
     # runtime, nvngx_dlss.dll, is copied beside the program.
     set(DLSS_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/dlss/v310.9.16"
         CACHE PATH "NVIDIA DLSS SDK: include/, lib/nvsdk_ngx_d.lib, bin/nvngx_dlss.dll")
@@ -303,7 +303,7 @@ if(MSVC)
         target_link_options(${PROJECT_NAME} PRIVATE $<$<CONFIG:Release>:/LTCG>)
     endif()
     # A build laid out for what the game really runs: build one that counts (generate),
-    # play it, and build again (use). README, "Profile-guided build".
+    # play it, and build again (use). docs/BUILDING.md, "Profile-guided build".
     set(RECOMP_PROFILE "" CACHE STRING "Profile-guided Release build: generate, use or nothing")
     set(RECOMP_PROFILE_DATA "${CMAKE_BINARY_DIR}/turok_evolution.pgd" CACHE FILEPATH "Its counts")
     if(RECOMP_PROFILE AND NOT RECOMP_LTCG)

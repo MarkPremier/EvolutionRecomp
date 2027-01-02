@@ -1,7 +1,7 @@
 # Native Linux port
 
 Turok: Evolution also builds as a native Linux program, from the same source
-as the Windows one (whose instructions and figures are in README.md). It uses
+as the Windows one (whose instructions and figures are in [the player guide](docs/GUIDE.md)). It uses
 the fork's renderer on its own Vulkan backend (with Microsoft's DirectX Shader Compiler),
 SDL2 for the window, sound and input, and the DSP56300 audio engine.
 
@@ -152,7 +152,7 @@ again to recapture. Keys are read only while the window has the focus.
 | Space / Enter | Jump, menu select (A) |
 | Backspace | Menu back (B) |
 | Wheel down / up | Next / previous weapon (X / Y) |
-| Q (hold) | Weapon wheel, with PC Settings > Weapon wheel on (see README.md) |
+| Q (hold) | Weapon wheel, with PC Settings > Weapon wheel on (see the [player guide](docs/GUIDE.md#video-options)) |
 | Ctrl or C | Duck (white) |
 | Middle mouse or Z | Zoom (right stick click) |
 | Esc or Tab | Pause (Start); Esc is Back in menus |
@@ -192,7 +192,7 @@ stops and the `[VULKAN]` and `[GPU]` lines of `turok_linux.log` say why.
 
 `./play.sh --export-textures` writes the game's textures as PNG files to
 `~/.config/evolutionrecomp/texture_export`; changed ones go in
-`~/.config/evolutionrecomp/textures` (README, "Custom textures").
+`~/.config/evolutionrecomp/textures` ([player guide](docs/GUIDE.md#custom-textures)).
 
 Sound Options > Audio out takes effect at the next start. Linux supports
 stereo, mono and 5.1/7.1 PCM. Surround falls back to a layout that SDL can

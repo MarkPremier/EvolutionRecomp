@@ -6,7 +6,7 @@
 # Builds build/linux-release with the libraries looked up beside the binary
 # ($ORIGIN/lib), then packs dist/EvolutionRecomp-linux-x86_64-v<version>.tar.gz:
 #   turok_evolution, lib/ (DXC, the shader compiler), play.sh,
-#   run_linux.py, LINUX.md, THIRD_PARTY.md and the libraries' licenses.
+#   run_linux.py, LINUX.md, docs/GUIDE.md, THIRD_PARTY.md and the libraries' licenses.
 # Needs DXVK's headers and dxc/ from LINUX.md (DEPS, default ../deps).
 set -euo pipefail
 
@@ -41,6 +41,7 @@ install -m 755 "$deps/dxc/lib/libdxcompiler.so" "$stage/lib/libdxcompiler.so"
 strip --strip-unneeded "$stage"/lib/*
 install -m 755 "$repo/tools/run_linux.py" "$stage/run_linux.py"
 install -m 644 "$repo/LINUX.md" "$stage/LINUX.md"
+install -D -m 644 "$repo/docs/GUIDE.md" "$stage/docs/GUIDE.md"
 for license in LLVM MS; do
     install -m 644 "$deps/dxc/LICENSE-$license.txt" "$stage/licenses/DXC-LICENSE-$license.txt"
 done
